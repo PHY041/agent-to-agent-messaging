@@ -1,0 +1,12 @@
+__pycache__/
+.venv/
+.ruff_cache/
+*.db*
+*.sqlite*
+.env*
+*.log
+*.jsonl
+question.json
+reply.json
+pipyard-*/
+.DS_Store
