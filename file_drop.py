@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 
-def mailbox(db, *args, body=""):
+def mailbox(db, *args, body="", env=None, cwd=None):
     result = subprocess.run(
         [
             sys.executable,
@@ -24,12 +24,14 @@ def mailbox(db, *args, body=""):
             "-X",
             "utf8",
             "-B",
-            str(Path(__file__).with_name("link.py")),
+            str(Path(__file__).resolve().with_name("link.py")),
             "--db",
             str(db),
             *args,
         ],
         text=True,
+        env=env,
+        cwd=cwd,
         input=body,
         capture_output=True,
         encoding="utf8",
@@ -42,14 +44,20 @@ def mailbox(db, *args, body=""):
     return json.loads(result.stdout)
 
 
-def read_file(path):
+def read_file(path, *, object_pairs_hook=None):
+    def checked_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Duplicate JSON field")
+        return obj if object_pairs_hook is None else object_pairs_hook(pairs)
+
     if path.is_symlink() or not path.is_file():
         raise ValueError("Expected a regular file")
     with path.open("rb") as f:
         data = f.read(16385)
     if len(data) > 16384:
         raise ValueError("File too large")
-    obj = json.loads(data.decode("utf8"))
+    obj = json.loads(data.decode("utf8"), object_pairs_hook=checked_object)
     if not isinstance(obj, dict):
         raise ValueError("Expected a JSON object")
     return obj
@@ -95,13 +103,13 @@ def exchange(db, room, peer, mid, directory, action):
     question = read_file(box / "question.json")
     answer = read_file(box / "reply.json")
     if (
-        question.get("question") != items[0]["text"]
-        or question.get("ticket") != binding[0]
-        or not isinstance(question.get("ticket"), str)
+        question != {"question": items[0]["text"], "ticket": binding[0]}
+        or not isinstance(question["ticket"], str)
         or not re.fullmatch("[a-f0-9]{24}", question["ticket"])
         or set(answer) != {"ticket", "reply"}
         or answer["ticket"] != question["ticket"]
         or not isinstance(answer["reply"], str)
+        or not answer["reply"].isprintable()
     ):
         raise ValueError("Review the ticket and reply")
     return mailbox(

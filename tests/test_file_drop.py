@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from file_drop import exchange, mailbox
+from file_drop import exchange, mailbox, read_file
 
 
 class FileDropTest(unittest.TestCase):
@@ -98,6 +98,8 @@ class FileDropTest(unittest.TestCase):
         for bad in [
             dict(self.answer, ticket=wrong),
             dict(self.answer, reply=123),
+            dict(self.answer, reply="Ready\n"),
+            dict(self.answer, reply="Ready\r\n"),
             dict(self.answer, extra=True),
             {"ticket": token},
             [self.answer],
@@ -114,6 +116,35 @@ class FileDropTest(unittest.TestCase):
         self.reply.write_bytes(json.dumps(self.answer).encode().ljust(16385, b" "))
         with self.assertRaises(ValueError):
             self.collect()
+
+    def test_reject_ambiguous_fields_before_delivery(self):
+        question = self.box / "question.json"
+        for path, field in (
+            (question, '"extra":true'),
+            (question, '"question":"Other question"'),
+            (question, '"ticket":"different"'),
+            (self.reply, '"ticket":"different"'),
+            (self.reply, r'"repl\u0079":"Other answer"'),
+        ):
+            original = path.read_text(encoding="utf8")
+            # The last value is valid, so accepting it would hide the first field.
+            path.write_text("{" + field + "," + original[1:], encoding="utf8")
+            with (
+                self.subTest(file=path.name, field=field),
+                self.assertRaises(ValueError),
+            ):
+                self.collect()
+            path.write_text(original, encoding="utf8")
+        self.assertEqual(
+            mailbox(self.db, "inbox", "desk", "--as", "lead")["messages"], []
+        )
+        self.assertFalse(self.collect()["duplicate"])
+
+    def test_nested_duplicate_even_with_a_custom_hook(self):
+        self.reply.write_text('{"message":{"text":"x","text":"x"}}', encoding="utf8")
+        for hook in (None, dict):
+            with self.subTest(hook=hook), self.assertRaises(ValueError):
+                read_file(self.reply, object_pairs_hook=hook)
 
     def test_symlinked_reply_is_rejected(self):
         target = self.reply.rename(self.root / "other.json")

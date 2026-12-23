@@ -1,3 +1,4 @@
-# SDK versions used by the integration tests. The core CLI needs neither.
+# Integration test dependencies. The core CLI needs none of these.
 mcp==1.30.0
-a2a-sdk==1.4.1
+-r requirements-a2a.txt
+-r requirements-poppy.txt

@@ -19,6 +19,37 @@ from a2a.types import (
 from google.protobuf.json_format import MessageToDict
 
 
+def peer_context(scope: UUID | str, peer: str) -> UUID:
+    """Stable context shared with a paired recipient. Keep the scope private."""
+    namespace = UUID(str(scope))
+    if not namespace.int:
+        raise ValueError("Use a unique private UUID for this room")
+    return uuid5(namespace, "peer:" + peer)
+
+
+def direct_text(message: Message, role: Role) -> str:
+    """Validate the paired loopback profile, a subset of A2A messages."""
+    if not (
+        isinstance(message, Message)
+        and message.role == role
+        and message.message_id.strip()
+        and message.context_id.strip()
+        and not message.task_id
+        and len(message.parts) == 1
+    ):
+        raise ValueError("Expected an identified A2A message without a task")
+    part = message.parts[0]
+    if not (
+        part.WhichOneof("content") == "text"
+        and part.media_type in ("", "text/plain")
+        and part.text.strip()
+        and part.text.isprintable()
+        and len(part.text) <= 2000
+    ):
+        raise ValueError("Expected one printable A2A text line")
+    return part.text
+
+
 def to_request(message: dict, *, peer: str, scope: UUID | str) -> SendMessageRequest:
     """Build a single addressed request, without exporting the local envelope."""
     targets, mid, body = message["to"], message["id"], message["text"]
@@ -39,10 +70,7 @@ def to_request(message: dict, *, peer: str, scope: UUID | str) -> SendMessageReq
         and len(body) <= 2000
     ):
         raise ValueError("Expected a single printable text message")
-    namespace = UUID(str(scope))
-    if not namespace.int:
-        raise ValueError("Use a unique private UUID for this room")
-    context = uuid5(namespace, "peer:" + peer)
+    context = peer_context(scope, peer)
     return SendMessageRequest(
         message=Message(
             context_id=str(context),
