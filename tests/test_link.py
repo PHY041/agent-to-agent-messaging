@@ -72,6 +72,34 @@ class RoomTest(unittest.TestCase):
         self.assertEqual(len(self.call("thread work")["messages"]), 2)
         self.assertEqual(len(self.call("thread other")["messages"]), 1)
 
+    def test_details_correlate_only_direct_replies_per_recipient(self):
+        mid = self.call("send work --from lead --to dev docs extra --key a", "Ready?")[
+            "id"
+        ]
+        self.call(f"ack work {mid} --as docs")
+        self.call("send work --from dev --to lead --key b", "Unrelated")
+        command = f"status work {mid} --details"
+        self.assertEqual(
+            self.call(command)["reply_ids"], {"docs": [], "dev": [], "extra": []}
+        )
+        reply = f"reply work {mid} --as dev --key"
+        first = self.call(reply + " c", "Partial")["id"]
+        self.call(reply + " c", "Partial")
+        self.call(f"reply work {first} --as lead --key d", "Follow-up")
+        second = self.call(reply + " e", "Done")["id"]
+        self.assertEqual(
+            self.call(command),
+            dict(
+                id=mid,
+                recipients={
+                    "docs": "acknowledged",
+                    "dev": "answered",
+                    "extra": "pending",
+                },
+                reply_ids={"docs": [], "dev": [first, second], "extra": []},
+            ),
+        )
+
     def test_fixed_membership_and_delivery_scope(self):
         self.call("create other lead docs")
         mid = self.call("send work --from lead --to docs --key x", "Check")["id"]
