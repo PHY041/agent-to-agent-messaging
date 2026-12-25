@@ -548,6 +548,78 @@ class RoomTest(unittest.TestCase):
         self.assertEqual(len(self.call("thread work")["messages"]), 2)
         self.assertEqual(len(self.call("thread other")["messages"]), 1)
 
+    def test_repeated_selector_fails_before_reading_input_or_mailbox(self):
+        cases = (
+            ("lookup work --as lead", "--key", "-私信", "second", "lookup-many"),
+            ("lookup work --as lead", "--key", "", "second", "lookup-many"),
+            ("inbox work --as lead", "--only", "321", "654", "--ids"),
+            ("inbox work --as lead", "--only", "0", "654", "--ids"),
+            ("inbox work --as lead", "--replies-to", "321", "654", "statuses"),
+            (
+                "inbox work --as lead",
+                "--replies-to-key",
+                "first",
+                "second",
+                "lookup-many",
+            ),
+            ("send work --from lead --to dev", "--key", "first", "second", "original"),
+            ("reply work 1 --as dev", "--key", "first", "first", "original"),
+        )
+        for command, flag, first, second, hint in cases:
+            with self.subTest(command=command, flag=flag, first=first):
+                with (
+                    patch("link.read_note", side_effect=AssertionError),
+                    patch("link.run_mailbox_command", side_effect=AssertionError),
+                    self.assertRaises(link.CliError) as error,
+                ):
+                    self.call(f"{command} {flag}={first} {flag} {second}")
+                report = error.exception.report
+                self.assertEqual(report["code"], "repeated_selector")
+                self.assertEqual(report["option"], flag)
+                self.assertIn(hint, report["hint"])
+                for value in ("私信", "first", "second", "321", "654", str(self.path)):
+                    self.assertNotIn(value, json.dumps(report, ensure_ascii=False))
+
+    def test_invalid_selector_ids_do_not_echo_input(self):
+        for option in ("--only", "--replies-to"):
+            stderr = io.StringIO()
+            with (
+                self.subTest(option=option),
+                redirect_stderr(stderr),
+                self.assertRaises(SystemExit) as error,
+            ):
+                self.call(f"inbox work --as dev {option} private-token")
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn(option, stderr.getvalue())
+            self.assertNotIn("private-token", stderr.getvalue())
+
+    def test_repeated_write_keys_cannot_turn_a_retry_into_a_new_message(self):
+        send = "send work --from lead --to dev --key=--key"
+        reply = "reply work 1 --as dev --key=-答复"
+        for command, mid in ((send, 1), (reply, 2)):
+            self.assertEqual(self.call(command, "Note")["id"], mid)
+            before = self.path.read_bytes()
+            with self.assertRaises(link.CliError):
+                self.call(command + " --key=other", "Note")
+            self.assertEqual(self.path.read_bytes(), before)
+            self.assertEqual(self.call(command, "Note"), dict(id=mid, duplicate=True))
+        self.assertEqual(len(self.call("thread work")["messages"]), 2)
+
+    def test_explicit_batches_keep_order_and_single_selectors_reset_between_calls(self):
+        for key in ("a", "b"):
+            self.call(f"send work --from lead --to dev --key {key}", "Question")
+        self.call("reply work 2 --as dev --key r2", "Answer B")
+        self.call("reply work 1 --as dev --key r1", "Answer A")
+        rows = self.call("lookup-many work --as lead --key a --key=b --details")
+        ids = [row["reply_ids"]["dev"][0] for row in rows["statuses"]]
+        self.assertEqual(ids, [4, 3])
+        page = self.call(f"inbox work --as lead --ids {ids[0]} --ids={ids[1]}")
+        self.assertEqual([row["reply_to"] for row in page["messages"]], [1, 2])
+        parser = link.cli()
+        for mid in ids:
+            args = parser.parse_args(f"inbox work --as lead --only={mid}".split())
+            self.assertEqual(args.only, mid)
+
     def test_lookup_recovers_a_receipt_by_room_sender_and_exact_key(self):
         token = "--key=-审查:1"
         question = self.call(f"send work --from lead --to dev docs {token}", "Ask")

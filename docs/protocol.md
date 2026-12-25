@@ -99,6 +99,14 @@ python3 link.py --db "$batch_db" inbox review --as lead --ids 6 4
 
 Check each answer's `reply_to` against its question ID. The note stays pending. This second read has its own snapshot. Skip it if no IDs were returned, or split more than 100 reply IDs into batches. Repeat the lookup for later arrivals. The [read-only MCP workflow](adapters.md#how-can-i-recover-several-replies-with-only-retry-keys) uses the same selection.
 
+### Why did the CLI reject a repeated option?
+
+Use `--key` once per `send`, `reply` or `lookup`. In `inbox`, pick one message with `--only` or one parent with `--replies-to` or `--replies-to-key`. Giving the same option two valid values, even identical ones, stops the command before it reads stdin or opens the mailbox. The CLI exits with status 1 and empty stdout. The JSON on stderr includes `code` set to `repeated_selector`, the `option` name, an `error` and a `hint`. It omits the supplied values.
+
+- **Lost a write result?** [Check the original key](#how-can-i-recover-a-lost-message-id) first. If you retry, supply that key once and keep the message, recipients and parent unchanged.
+- **Have several questions?** Repeat `--key` in [`lookup-many` with `--details`](#how-can-i-recover-several-sent-messages-by-key), or pass question IDs to [`statuses` with `--details`](#how-can-i-check-several-sent-messages-at-once).
+- **Ready to read the answers?** Use the returned `reply_ids`. In the example above, `--ids 6 4` and `--ids 6 --ids 4` both read reply 6 first, then reply 4.
+
 ### Which replies did my role send?
 
 Continue the [lost ID example](#how-can-i-recover-a-lost-message-id) as the reviewer. You have question 1 but no longer know the key for your reply. This works even if the lead has acknowledged your answer.
