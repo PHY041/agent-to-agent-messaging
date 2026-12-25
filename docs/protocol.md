@@ -35,6 +35,7 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 | `ack-many ROOM ID [ID ...] --as ROLE` | Acknowledges 1–100 distinct addressed IDs in one transaction. Returns `receipts` in request order, each with the same fields as `ack`. If any ID is invalid, missing, outside the room or addressed only to others, no delivery changes. |
 | `reply ROOM ID --as ROLE --key KEY [--if-unanswered]` | Stores a reply and marks the parent delivery answered in one transaction. Additional replies require fresh keys and omission of the flag. |
 | `lookup ROOM --as SENDER --key KEY [--details]` | Finds a sent message or reply by its exact retry key. Returns `id`, `reply_to` and `recipients`. Add `--details` for direct `reply_ids`. No text or key is returned. |
+| `lookup-many ROOM --as SENDER --key KEY [--key KEY ...] [--details]` | Returns one indexed row per key in `statuses`. Use 1–100 distinct keys. [Recover several sent messages](#how-can-i-recover-several-sent-messages-by-key) in one read-only snapshot. |
 | `status ROOM ID [--details] [--as SENDER]` | Returns `id` and a `recipients` object keyed by role. With `--details`, `reply_ids` lists each recipient's direct replies in ID order, excluding unrelated sends and subsequent follow-ups. No bodies are returned. Optional `--as` requires that role to have sent the selected message. [MCP always applies that check for details](adapters.md#how-do-i-recover-a-reply-after-acknowledging-it). |
 | `status ROOM ID --as RECIPIENT --own-replies` | [Find only this recipient's receipt and direct reply IDs](#which-replies-did-my-role-send) using the original message ID. Requires one addressed message. Omit `--details`. |
 | `statuses ROOM ID [ID ...] --as SENDER [--details]` | Checks 1–100 distinct IDs sent by one role in a single read transaction. Returns a `statuses` list in request order, even for one ID. Any invalid, missing, out-of-room or other sender's ID rejects the entire batch. |
@@ -63,6 +64,40 @@ python3 link.py --db "$db" lookup review --as reviewer --key check-1
 The reviewer can see that reply 2 was stored against question 1 and the lead has yet to acknowledge it. The same lookup with `--as lead --details` returns question 1, `reply_to: null` and the direct reply ID 2. Lookup never reads the body, creates a message or records a receipt.
 
 Keys are case-sensitive. If a key starts with a hyphen, use `--key=-example`. A missing match and a key that exists only under another sender or room give the same lookup error. Check the database, room, sender and exact key before [retrying](#delivery-and-retries). A stored message proves local delivery only.
+
+### How can I recover several sent messages by key?
+
+Suppose the lead saved three retry keys and lost the local IDs. Two answers arrived in reverse order, with a separate note between them. This example uses a fresh mailbox and acknowledges both answers before the lead reconnects.
+
+```sh
+batch_db="$(mktemp -d)/review.db"
+python3 link.py --db "$batch_db" create review lead reviewer
+printf '%s\n' 'Tests passing?' | python3 link.py --db "$batch_db" send review --from lead --to reviewer --key check-1
+printf '%s\n' 'Guide ready?' | python3 link.py --db "$batch_db" send review --from lead --to reviewer --key check-2
+printf '%s\n' 'Approved?' | python3 link.py --db "$batch_db" send review --from lead --to reviewer --key check-3
+printf '%s\n' 'Guide ready.' | python3 link.py --db "$batch_db" reply review 2 --as reviewer --key guide
+printf '%s\n' 'Meeting moved.' | python3 link.py --db "$batch_db" send review --from reviewer --to lead --key note
+printf '%s\n' 'Tests passed.' | python3 link.py --db "$batch_db" reply review 1 --as reviewer --key tests
+python3 link.py --db "$batch_db" ack-many review 4 6 --as lead
+python3 link.py --db "$batch_db" lookup-many review --as lead --key check-1 --key missing --key check-2 --key check-3 --details
+```
+
+The last command returns `statuses` in input order. Each zero-based `index` refers to the key at that position. The keys and message bodies stay out of the result.
+
+| Index | Key supplied | Result |
+| --- | --- | --- |
+| 0 | `check-1` | Question 1 has reply 6. |
+| 1 | `missing` | `{"index":1,"code":"lookup_not_found"}` means this sender has no match in this snapshot. |
+| 2 | `check-2` | Question 2 has reply 4. |
+| 3 | `check-3` | Question 3 exists. Its reviewer is pending and `reply_ids.reviewer` is empty. |
+
+Use the returned IDs to read just the two answers in question order.
+
+```sh
+python3 link.py --db "$batch_db" inbox review --as lead --ids 6 4
+```
+
+Check each answer's `reply_to` against its question ID. The note stays pending. This second read has its own snapshot. Skip it if no IDs were returned, or split more than 100 reply IDs into batches. Repeat the lookup for later arrivals. The [read-only MCP workflow](adapters.md#how-can-i-recover-several-replies-with-only-retry-keys) uses the same selection.
 
 ### Which replies did my role send?
 
@@ -93,7 +128,9 @@ The [same paging rules](#how-do-i-read-direct-replies-to-one-question) apply. Ke
 
 ### Did the lookup fail or is the key missing?
 
-For a valid key lookup, the CLI reports either failure with exit status 1, empty stdout and a JSON object on stderr. Read `code` there or in the [MCP error result](adapters.md#can-i-check-what-i-sent-if-i-lost-the-message-id).
+For a valid single-key lookup, the CLI reports either failure with exit status 1, empty stdout and a JSON object on stderr. Read `code` there or in the [MCP error result](adapters.md#can-i-check-what-i-sent-if-i-lost-the-message-id).
+
+`lookup-many` exits successfully after a complete read even if some or all keys are missing. Each missing key has its own `lookup_not_found` row. If the mailbox cannot be checked, the entire operation fails with `lookup_unavailable` and no rows.
 
 | Code | What the reader learned | Next step |
 | --- | --- | --- |

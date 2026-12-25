@@ -212,7 +212,7 @@ As the reviewer, reconnect to the same mailbox and room. Call `status` with `{"m
 
 For multiple questions, call `status` with `{"message_ids":[2,1],"own_replies":true}`. In the [recipient example](protocol.md#which-questions-did-my-role-answer), `docs` sees question 2 first and finds its answer to question 1 second. Supply 1–100 distinct IDs addressed to your role. The response has a `statuses` list even for one ID. An invalid selection yields no partial results. Run `python link.py check --write --batch` to test recovery after a restart. Look for `batch_mcp.own_replies` set to `verified`.
 
-Choose either `message_id` or `message_ids`. Omit `details` and `key`. An empty reply list in a successful result means no stored answer from this role for that question in this snapshot. On `lookup_unavailable`, check the mailbox and role before repeating the read. Neither outcome authorizes a resend. Only the original sender can use `inbox(replies_to=1)` to read those reply bodies through MCP.
+Choose either `message_id` or `message_ids`. Omit `details`, `key` and `keys`. An empty reply list in a successful result means no stored answer from this role for that question in this snapshot. On `lookup_unavailable`, check the mailbox and role before repeating the read. Neither outcome authorizes a resend. Only the original sender can use `inbox(replies_to=1)` to read those reply bodies through MCP.
 
 The read-only `python link.py check` reports `independent_mcp.own_replies` as `advertised` after inspecting the tool schema. With `--reply-only` or `--write`, the check also recovers the stored reply ID after a conflict and reports `verified`. To exercise a file answer followed by a read-only reconnect, run `python -B -m unittest tests.test_mcp.StdioTest.test_status_own_replies_after_a_file_answer_and_reconnect`.
 
@@ -220,7 +220,7 @@ The read-only `python link.py check` reports `independent_mcp.own_replies` as `a
 
 Reconnect with the same room and sending role, even in read-only mode. Using the [lost ID example](protocol.md#how-can-i-recover-a-lost-message-id), call MCP `status` as the reviewer with `{"key":"check-1"}`. The result includes the reply ID, the original question ID in `reply_to` and each recipient's current status. It omits the text and key. Use `details=true` to include direct replies to that message.
 
-Choose one selector per call, either `key`, `message_id` or `message_ids`. The server supplies the role. Keep the original key in your own workflow state and avoid putting secrets in it.
+Choose one selector per call from `key`, [`keys`](#how-can-i-recover-several-replies-with-only-retry-keys), `message_id` and `message_ids`. The server supplies the role. Keep the original key in your own workflow state and avoid putting secrets in it.
 
 When a key lookup reports `isError=true`, inspect `structuredContent.code` if present. [Distinguish a completed read with no match from an unavailable mailbox](protocol.md#did-the-lookup-fail-or-is-the-key-missing). Invalid arguments and transport failures may have no structured code. In that case delivery is still unknown. A mailbox that becomes inaccessible during a session produces this result in `structuredContent`.
 
@@ -230,6 +230,26 @@ When a key lookup reports `isError=true`, inspect `structuredContent.code` if pr
   "error": "Could not verify the message in the mailbox",
   "hint": "Restore access and repeat the lookup before considering a resend."
 }
+```
+
+### How can I recover several replies with only retry keys?
+
+Use the [three-question example](protocol.md#how-can-i-recover-several-sent-messages-by-key) and reconnect as the lead with read-only access. Call `status` with 1–100 distinct keys that you used to send messages or replies.
+
+```json
+{"keys":["check-1","missing","check-2","check-3"],"details":true}
+```
+
+Match each row of `statuses` to its input key by zero-based `index`. The first and third rows give reply IDs 6 and 4. The second row has `code=lookup_not_found`. The fourth row shows that question 3 is still pending. A failed read returns `lookup_unavailable` without partial results. Check again before considering a resend.
+
+Call `inbox` with `{"only":[6,4]}`. Verify each `reply_to` against the corresponding `id` in the first result. This reads both acknowledged answers and skips the unrelated note. Only request IDs you received, up to 100 per call. Both reads leave delivery states unchanged.
+
+If the server rejects `keys`, inspect the `status` input schema from `tools/list`. An older server can pass the ID-based batch check while accepting only one key. Use `mailbox_mcp.py` and `link.py` from the same checkout and restart the server.
+
+With the MCP dependencies installed, reproduce the restart and out-of-order replies in a disposable room.
+
+```sh
+python -B -m unittest tests.test_mcp.StdioTest.test_recover_out_of_order_replies_by_keys_after_restart
 ```
 
 ### How do I recover a reply after acknowledging it?

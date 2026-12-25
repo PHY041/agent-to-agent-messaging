@@ -166,7 +166,9 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **只记得重试键，怎么确认回信已经保存？** 运行 `python3 link.py --db "$db" lookup 发布 --as 复核 --key 复核回信`，或以“复核”身份给 MCP 的 `status` 传入 `{"key":"复核回信"}`。这个例子会查到回信编号 2、原信编号 1 和负责人的收件状态。[按键找回编号](docs/protocol.md#how-can-i-recover-a-lost-message-id)无需重新生成或发送正文。
 
-**查不到就能重发吗？** 先看[错误码](docs/protocol.md#did-the-lookup-fail-or-is-the-key-missing)。`lookup_not_found` 表示本次查询还没看到匹配记录，原来的写入可能尚未提交。`lookup_unavailable` 表示无法核实。等写入结束或信箱恢复后，用同一键再查一次。CLI 从标准错误读取 `code`，MCP 从 `structuredContent.code` 读取。
+**会话重开后，只剩一批发信时的重试键，怎么找回对应的答复？** 以原发件人身份给 [MCP `status`](docs/adapters.md#how-can-i-recover-several-replies-with-only-retry-keys) 传入 `{"keys":["check-1","check-2"],"details":true}`，再把查到的回信编号交给 `inbox`，一次最多读 100 封。即使回信顺序颠倒，也能按原信核对。[命令行示例](docs/protocol.md#how-can-i-recover-several-sent-messages-by-key)还展示了如何区分查不到键和原信尚未收到答复。
+
+**查不到就能重发吗？** 先看[错误码](docs/protocol.md#did-the-lookup-fail-or-is-the-key-missing)。`lookup_not_found` 表示本次查询还没看到匹配记录，原来的写入可能尚未提交。批量查询时，查不到的键在对应行返回 `statuses[i].code`。整次查询失败时，CLI 从标准错误读取 `code`，MCP 从 `structuredContent.code` 读取。`lookup_unavailable` 表示无法核实。等写入结束或信箱恢复后，用同一键再查一次。
 
 **原信编号丢了，只记得发信时的重试键，能直接读回信吗？** 以负责人身份运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --replies-to-key 首轮`，或给 MCP 的 `inbox` 传入 `{"replies_to_key":"首轮"}`。一次查收就能取回第 2 条答复，确认收件后也能找回。[不同发件人可以用同一键](docs/protocol.md#can-i-read-answers-using-only-the-retry-key)。空列表表示这条原信在当前游标之后没有直接回信，查不到键会返回错误。
 

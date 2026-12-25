@@ -600,6 +600,105 @@ class RoomTest(unittest.TestCase):
             ),
         )
 
+    def test_lookup_many_recovers_only_this_sender_in_key_order(self):
+        self.call("send work --from lead --to docs dev --key=-问题", "Private")
+        self.call("send work --from lead --to dev --key Q", "Still open")
+        self.call("reply work 1 --as dev --key=-问题", "First reply")
+        self.call("reply work 1 --as docs --key foreign", "Second reply")
+        self.call("reply work 3 --as lead --key follow", "Nested")
+        self.call("ack work 4 --as lead")
+        self.call("create other lead dev")
+        self.call("send other --from lead --to dev --key elsewhere", "Other room")
+        before = self.path.read_bytes()
+        keys = ["follow", "foreign", "Q", "q", "-问题", "elsewhere"]
+        query = "lookup-many work --as lead " + " ".join("--key=" + k for k in keys)
+        for flag in ("", " --details"):
+            expected = []
+            for i, key in enumerate(keys):
+                if i in (1, 3, 5):
+                    expected.append(dict(index=i, code="lookup_not_found"))
+                else:
+                    row = self.call(f"lookup work --as lead --key={key}{flag}")
+                    expected.append(dict(index=i, **row))
+            data = self.call(query + flag)
+            self.assertEqual(data, {"statuses": expected})
+        self.assertEqual(expected[0]["reply_to"], 3)
+        self.assertEqual(expected[2]["reply_ids"], {"dev": []})
+        self.assertEqual(expected[4]["reply_ids"], {"docs": [4], "dev": [3]})
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_lookup_many_is_bounded_and_reads_no_bodies(self):
+        base = "lookup-many work --as lead"
+        for extra in (
+            "--key=x --key=x",
+            "--key=",
+            "--key=bad!",
+            "--key=" + "x" * 129,
+            " ".join(f"--key=k{i}" for i in range(101)),
+        ):
+            with self.subTest(extra=extra), patch("link.read_snapshot") as opened:
+                with self.assertRaises(ValueError):
+                    self.call(f"{base} {extra}")
+                opened.assert_not_called()
+        self.call("send work --from lead --to docs --key k99", "Private")
+        args = link.cli().parse_args(
+            (base + " --details").split() + [f"--key=k{i}" for i in range(100)]
+        )
+        with link.read_snapshot(self.path) as db:
+            statements = []
+            db.set_trace_callback(statements.append)
+
+            def deny_body(action, table, column, *_):
+                if action == sqlite3.SQLITE_READ and (table, column) == (
+                    "messages",
+                    "body",
+                ):
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            db.set_authorizer(deny_body)
+            rows = link.handle(db, args)["statuses"]
+        self.assertEqual(len(rows), 100)
+        self.assertEqual(rows[-1]["id"], 1)
+        self.assertEqual(rows[-1]["index"], 99)
+        reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+        self.assertEqual(len(reads), 4)
+        self.assertEqual(
+            self.call(base + " --key=none"),
+            {"statuses": [{"index": 0, "code": "lookup_not_found"}]},
+        )
+
+    def test_lookup_many_keeps_one_snapshot_and_fails_as_a_unit(self):
+        self.call("send work --from lead --to docs --key first", "Ready?")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+        query = "lookup-many work --as lead --key first --key later --details"
+        read = link._status_rows
+
+        def change_after_selection(*args):
+            self.call("reply work 1 --as docs --key answer", "Yes")
+            self.call("send work --from lead --to docs --key later", "Next?")
+            return read(*args)
+
+        with patch("link._status_rows", new=change_after_selection):
+            before = self.call(query)["statuses"]
+        self.assertEqual(before[0]["reply_ids"], {"docs": []})
+        self.assertEqual(before[1]["code"], "lookup_not_found")
+        after = self.call(query)["statuses"]
+        self.assertEqual(after[0]["reply_ids"], {"docs": [2]})
+        self.assertEqual(after[1]["id"], 3)
+        with patch(
+            "link._status_rows", side_effect=sqlite3.OperationalError("private")
+        ):
+            with self.assertRaises(link.CliError) as failure:
+                self.call(query)
+            self.assertEqual(failure.exception.report, link.LOOKUP_UNAVAILABLE)
+        self.path.rename(self.path.with_suffix(".offline"))
+        with self.assertRaises(link.CliError) as unavailable:
+            self.call(query)
+        self.assertEqual(unavailable.exception.report, link.LOOKUP_UNAVAILABLE)
+        self.assertFalse(self.path.exists())
+
     def test_lookup_requires_a_sender_and_never_falls_back_to_another_scope(self):
         self.call("send work --from lead --to dev --key Private", "Secret")
         self.call("create other lead dev")

@@ -85,6 +85,8 @@ The planner can now read the reviewer's answer. It can ask the editor a follow-u
 
 **Did my reply get saved? I only kept the retry key.** Run `python3 link.py --db "$db" lookup launch --as reviewer --key review-1` or call MCP `status` as the reviewer with `{"key":"review-1"}`. In this example, message 2 replies to question 1. [Look it up by key](docs/protocol.md#how-can-i-recover-a-lost-message-id) without regenerating the answer or sending it again.
 
+**I kept several retry keys. Can I recover the replies together?** Reconnect as the sender and call [MCP `status`](docs/adapters.md#how-can-i-recover-several-replies-with-only-retry-keys) with `{"keys":["check-1","check-2"],"details":true}`. Use the returned reply IDs in one `inbox` call for up to 100 answers. The [CLI example](docs/protocol.md#how-can-i-recover-several-sent-messages-by-key) distinguishes a missing key from a question still awaiting a reply.
+
 If lookup fails, [check the error code](docs/protocol.md#did-the-lookup-fail-or-is-the-key-missing) before resending. `lookup_not_found` means no matching record was visible yet. `lookup_unavailable` means the mailbox could not be checked. Repeat the read after the original write finishes or access returns.
 
 **I lost the question ID. Can I still read the answers?** As the planner, run `python3 link.py --db "$db" inbox launch --as planner --replies-to-key release-1` or call MCP `inbox` with `{"replies_to_key":"release-1"}`. One read uses the key you sent with the question and returns reply 2, even after acknowledgment. [See how the same key works for two senders](docs/protocol.md#can-i-read-answers-using-only-the-retry-key).
