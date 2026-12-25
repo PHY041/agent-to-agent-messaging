@@ -164,6 +164,8 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **谁还欠一封回信？** 运行 `python3 link.py --db "$db" resume 发布 --as 负责人 --explain zh`，可以看到开发已确认收件、尚未回复，复核的第 2 条回信对应第 1 条原信。这个命令不读取正文，也不会自动确认收件。
 
+**我还有哪些原信没回？** 运行 `python3 link.py --db "$db" resume 发布 --as 开发 --explain zh`。开发已确认第 1 条原信，仍需回复。在同一个 `python3 link.py --db "$db"` 后接上提示中的 `inbox 发布 --as 开发 --ids 1`，即可[一次读取本页待回复原信](docs/handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer)，收件状态保持不变。
+
 **查收回信用哪个编号？** 每封待查看的回信右边都有[单独读取这封信的命令](docs/handoff.md#which-id-opens-the-reply)。保留同一个信箱路径，接上右侧的 `inbox` 部分。这个例子中运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --only 2` 即可读取回信。编号 1 是负责人发出的原信，用它查投递状态。
 
 **只记得重试键，怎么确认回信已经保存？** 运行 `python3 link.py --db "$db" lookup 发布 --as 复核 --key 复核回信`，或以“复核”身份给 MCP 的 `status` 传入 `{"key":"复核回信"}`。这个例子会查到回信编号 2、原信编号 1 和负责人的收件状态。[按键找回编号](docs/protocol.md#how-can-i-recover-a-lost-message-id)无需重新生成或发送正文。

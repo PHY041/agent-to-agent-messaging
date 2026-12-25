@@ -34,6 +34,35 @@ The editor's new question #3 leaves #1 open. Only the reviewer replied directly 
 
 For the room in the walkthrough, run `python3 link.py --db "$db" resume launch --as planner --explain`. This reads only delivery metadata and leaves all states unchanged. Each section gives the number of rows on this page and the total across pages. If a `--cursor` appears, append that option and its value to the same command to continue. Omit `--explain` for JSON. MCP always returns structured data.
 
+## How do I read only the questions I still need to answer?
+
+Run `resume --explain` as the recipient. In this fresh mailbox, the reviewer acknowledged question 1, answered question 2 and has yet to acknowledge question 3.
+
+```sh
+review_db="$(mktemp -d)/review.db"
+python3 link.py --db "$review_db" create review lead reviewer
+printf '%s\n' 'Tests passing?' | python3 link.py --db "$review_db" send review --from lead --to reviewer --key tests
+printf '%s\n' 'Guide ready?' | python3 link.py --db "$review_db" send review --from lead --to reviewer --key guide
+printf '%s\n' 'Build ready?' | python3 link.py --db "$review_db" send review --from lead --to reviewer --key build
+python3 link.py --db "$review_db" ack review 1 --as reviewer
+printf '%s\n' 'Guide ready.' | python3 link.py --db "$review_db" reply review 2 --as reviewer --key answer
+python3 link.py --db "$review_db" resume review --as reviewer --explain
+```
+
+Under **Awaiting your reply**, the summary offers one command for the visible `incoming` IDs, even if only one remains.
+
+```text
+  Read questions on this page | inbox review --as reviewer --ids 1 3
+```
+
+Copy the part starting with `inbox` after the same interpreter and database prefix.
+
+```sh
+python3 link.py --db "$review_db" inbox review --as reviewer --ids 1 3
+```
+
+This second command reads the text of questions 1 and 3 in order. It skips the answered question and leaves receipts unchanged. The IDs reflect the earlier snapshot. If another session may have replied, refresh `resume` before acting. An empty `incoming` page and the disposable `demo` omit this command.
+
 ## Which ID opens the reply?
 
 With the database from the [CLI walkthrough](../README.md#try-a-round-trip-without-a-model-or-account), `resume launch --as planner --explain` shows this line for the reviewer's answer.
