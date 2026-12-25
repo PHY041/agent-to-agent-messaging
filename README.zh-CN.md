@@ -9,30 +9,55 @@
 在仓库根目录执行一条命令。只需 Python 3.10 或更新版本，无需模型、账号或额外依赖。
 
 ```sh
-python3 link.py demo
+python3 link.py demo --explain zh
 ```
 
-演示中，发起人把一份草稿交给两个角色，随后退出。复核人因重试发了两次同一条回信。编辑确认收件，另发了一个问题。重新启动的发起人只需知道信箱路径、房间和角色，就能看到三件事。
+演示中，发起人把一份草稿交给两个角色，随后退出。复核人用同一个键重试，信箱只保存一封回信。编辑确认收件，另发了一个问题。重新启动的发起人只需知道信箱路径、房间和角色，就能看到三件事。
 
-| 我想知道什么 | `resume` 返回的内容 |
+| 我想知道什么 | `resume` 的 JSON 字段 |
 | --- | --- |
-| 我还有什么没回？ | `incoming` 显示编辑发来的第 3 条消息。 |
 | 谁还没回我？ | `waiting_on` 显示编辑已确认第 1 条消息，仍未回复。 |
+| 我还有什么没回？ | `incoming` 显示编辑发来的第 3 条消息。 |
 | 收到哪些回信？ | `replies` 只有一封来自复核人的第 2 条回信，关联第 1 条原信。 |
 
-摘要不返回正文或预览。演示接着按编号单独读取那封回信。使用 `python3 link.py demo --history 100` 可复测已有 100 条已确认回信时的结果。在这个合成示例里，完整收件箱返回 10,230 字节，摘要加一封回信合计 442 字节。只有一条旧回信时，完整收件箱更小。详见[复测步骤与适用范围](docs/handoff.md)。
+脚本可运行 `python3 link.py demo` 读取 JSON，其中包含摘要和单独取回的第 2 条回信。加上 `--explain zh` 后只显示[中文交接结果](docs/handoff.md#who-still-owes-a-reply)，不显示正文。
+
+使用 `python3 link.py demo --history 100` 可复测已有 100 条已确认回信时的结果。在这个合成示例里，完整收件箱返回 10,230 字节，摘要加一封回信合计 442 字节。只有一条旧回信时，完整收件箱更小。详见[复测步骤与适用范围](docs/handoff.md#does-selective-reading-always-return-fewer-bytes)。
+
+一条问题发给 101 个角色时，收件人共用同一个消息编号。摘要每类默认列出 20 项，最多 100 项。若返回 `next_cursor`，把它原样传给同一信箱、房间和角色的 `resume` 命令，使用 `--cursor "$cursor"` 或 MCP 的 `resume(cursor=next_cursor)`。[分页示例](docs/handoff.md#page-through-outstanding-work)演示如何看全收件人。翻页时已答复的人会从待答列表消失。去掉游标重新查询，就能看到翻页期间收到的新回信。
+
+### 历史信件增多后，恢复进度需要多久？
+
+运行 `python3 bench_resume.py`，用临时信箱对比没有旧信和已有两万组已处理问答的情况。程序会核对六页结果，报告有无索引时的文件大小和首末页读取耗时中位数。计时包含打开和关闭 SQLite 连接。命令行启动、模型和网络耗时不计入。新建房间时才会创建索引，旧信箱可以继续使用。索引会增加存储量和写入开销。[复测方法](docs/handoff.md#does-old-mail-slow-down-recovery)
+
+**几个月前的问题还能快速查回信吗？** 运行 `python3 bench_resume.py --replies`，在两万组合成问答中分别取回最早和最新的回信。两个临时库都保留交接索引，只有一个额外按原信编号索引回信。程序核对结果，并比较查询时间、文件大小和每批写入 100 组问答的耗时。[查看测试方法和代价](docs/handoff.md#how-fast-can-i-reopen-an-old-question)
 
 ## 从发现助手到验证收发
 
 在仓库根目录运行 `python3 link.py discover`。只检查固定的命令文件和 macOS 应用标记，PATH 里没有 `dsh` 时也会检查 DeepSeek Harness 应用内的 CLI。不会运行找到的命令、打开数据库、扫描聊天或输出安装路径。`installed` 仅表示找到标记，无法据此判断助手在线或已接入。
 
-用 Python 3.11 虚拟环境安装 `python -m pip install -r requirements-optional.txt` 后，选一条命令验证。两条都使用临时目录和合成消息，无需账号，也不向模型提交提示。
+**为什么 `demo` 成功了，`check` 还报 `missing_mcp_sdk`？** 演示只用 Python 标准库。这个错误表示 MCP 检查还没开始。在 Python 3.11 虚拟环境中只安装 [MCP 依赖](requirements-mcp.txt)，再用同一个 Python 验证回信。报错中的 `setup` 会列出适用于当前系统的命令，也可查看[各平台安装步骤](docs/adapters.md#test-without-a-model)。检查使用临时目录和合成消息，无需账号或模型。
 
 ```sh
+python -m pip install -r requirements-mcp.txt
 python link.py check --reply-only
-# 在 macOS 上额外验证 DSH 新会话能列出哪些工具
-python link.py check --dsh --reply-only
 ```
+
+**MCP 和文件助手同时替同一个角色回信，会发两遍吗？** 在 MCP 的 `reply` 里加 [`"if_unanswered": true`](docs/adapters.md#what-if-two-clients-answer-for-the-same-role)，文件端用 `collect --wait 30`。双方都启用后，同一角色对同一封原信只写入第一封答复。同键同内容重试仍能找回原编号。运行 `python link.py check --reply-only`，看到 `independent_mcp.if_unanswered` 为 `verified` 就说明临时信箱通过了 MCP 检查。
+
+**换了会话，怎么知道我的角色已经回复了哪些问题？** 用原信编号调用 [MCP `status`](docs/adapters.md#how-do-i-find-my-own-replies-after-a-restart)。单封用 `{"message_id":1,"own_replies":true}`，[批量查询](docs/protocol.md#which-questions-did-my-role-answer)用 `{"message_ids":[2,1],"own_replies":true}`，一次最多查 100 封。只读会话也能按指定顺序找回本角色的收件状态和直接回信编号，包括对方已确认的回信。无需重试键，结果不含正文或其他收件人的记录。
+
+**只读权限能检查 MCP 是否提供按原信查收的参数吗？** 运行 `python link.py check`。`independent_mcp.replies_to` 和 `independent_mcp.replies_to_key` 为 `advertised`，仅表示 `inbox` 列出了按编号和按键查收的参数。若停在 `reply_schema`，请核对 `mailbox_mcp.py` 和 `link.py` 是否来自同一版本，再以原权限重试。
+
+**新会话能只取回指定问题的答复吗？** 运行 `python link.py check --write`。发件人以只读权限重新接入临时信箱，里面有两封回信和一条单独的通知。`independent_mcp.reply_filter` 和 `independent_mcp.reply_key_filter` 均为 `verified`，表示[按原信编号和重试键分别查收](docs/adapters.md#how-do-i-recover-a-reply-after-acknowledging-it)都只取回了相应的答复，包括一封已确认的回信。三条消息的收件状态保持不变。
+
+**自检失败，先查哪一步？** 看标准错误里的 [`stage` 和 `hint`](docs/adapters.md#why-did-the-mcp-check-stop)。停在 `open_session` 时先查当前 Python 环境。遇到 `retry_reply`，核对同键重试是否返回原回信编号。`reply_filter` 提示检查是否漏信或混入别的答复，`verify_receipts` 提示核对读取前后的收件状态。`connect --verify` 验证失败时不会输出配置。
+
+**发完回信却丢了返回结果，重试会重复发吗？** 在同一个虚拟环境运行 `python link.py check --write --batch`。[双请求演示](docs/adapters.md#recover-two-out-of-order-replies)用临时信箱丢弃一次回信和一次批量确认的返回结果，再从新会话重试。两封乱序回信都应对上原信。`batch_mcp` 中的 `recovered` 和 `acknowledged` 都应为 2，`duplicate_replies` 为 0，夹在中间的通知仍为 `pending`。
+
+如果演示启动后失败，查看[标准错误中的 `stage` 和 `hint`](docs/adapters.md#why-did-the-batch-check-stop)。停在 `open_session` 时，先检查 MCP 运行环境。停在 `recover_replies` 时，先核对回信与原信的编号对应关系。此时还没发出任何确认请求。
+
+在 macOS 上，可另行运行 `python link.py check --dsh --reply-only`，启动一个隔离的 DSH 会话，查看它能列出哪些工具。
 
 | 看哪里 | 能确认什么 |
 | --- | --- |
@@ -63,6 +88,10 @@ python -m pip install -r requirements-a2a.txt
 python a2a_local.py
 ```
 
+**能先检查依赖，不开端口吗？** 运行 `python a2a_local.py --check-deps`。要检查 Poppy 转 A2A，运行 `python poppy_local.py --a2a --check-deps`。`imports_ok` 表示当前解释器能导入所需模块。缺包时，标准错误里的 `setup` 和 `retry` 会给出对应的安装与复测命令。[区分缺包、导入失败和运行失败](docs/adapters.md#how-can-i-check-adapter-imports-without-opening-a-port)。
+
+**为什么预检成功，A2A 仍然启动失败？** 两个工作进程都会忽略 `PYTHONPATH` 和用户级安装包。如果看到 `stage=worker_imports`，运行 `python -E -s a2a_local.py --check-deps` [按工作进程参数复测](docs/adapters.md#why-can-the-a2a-launcher-find-the-sdk-when-a-worker-cannot)。两个进程都通过检查后，才会创建信箱并监听端口。
+
 启动器创建两个独立进程，各有自己的临时 HOME、SQLite 信箱和回环端口。双方预先配对，各自访问对方的 `/.well-known/agent-card.json`，根据卡片公布的技能选择请求。测试使用固定的文本处理逻辑，无需模型或账号。
 
 | 发起方 | 发现的技能 | 发出的文本 | 收到的回复 |
@@ -72,7 +101,17 @@ python a2a_local.py
 
 双方都在写入第一份回信前重发原请求。查看输出中的 `exchanges`，每条记录的 `reply_to` 应等于本端 `local_id`，状态为 `answered`，重试结果为 `deduplicated`。每个库只保留两问两答。退出时关闭两个临时端口并移除测试库，不会接入个人信箱。
 
+**重试到了另一个进程，会再算一遍吗？** 同一 `MailPair` 实例会合并相同编号和正文的请求。在 macOS 和 Linux 上，使用同一本机信箱路径的其他进程最多等 4 秒，拿到处理权后先核对已存回信。超时就停止本次重试，其他问题仍可同时处理。若首个进程在存信前退出，重试可以重新计算。[离线复测并发重试和异常退出恢复](docs/adapters.md#what-if-an-a2a-retry-arrives-while-the-skill-is-running)。
+
+运行 `python -B bench_a2a_replay.py`，让[同一进程中的 24 个接收实例同时处理同一个请求](docs/adapters.md#how-can-i-measure-a-burst-of-a2a-retries)。接收端在同一个 SQLite 只读快照里核对原信、两条回执和已有回信。检查 `completed` 为 24、`timeouts` 为 0、`skill_calls` 和 `stored_replies` 均为 1。
+
 当前只验证了已配对地址的能力发现和直接文本回复。公网服务、任意第三方接入、长期凭据和异步任务仍待验证。详见[配对与兼容范围](docs/adapters.md#paired-a2a-agents-on-loopback)。
+
+### 新消息到了，还能准确回复上一条吗？
+
+可以。同一会话连续收到两问时，本机 Poppy 接收端按原信编号读取第一问，回答后第二问仍待处理。文件交接也只读取指定的那封信。[复现连续来信和断线重试](docs/adapters.md#can-an-agent-answer-an-older-question-while-new-mail-arrives)
+
+**A2A 还在处理，MCP 已经回了同一封信，会重复投递吗？** 给 MCP 回复加上 `if_unanswered: true`。A2A 接收端保存技能结果、发起端保存返回的答案时，都会在各自的信箱里检查同一角色是否已答复。其他键先写入，后到的写入就会停止。重试时，接收端也不会把其他键的回信当成技能结果发出去。[用两个临时信箱离线复测](docs/adapters.md#which-answer-can-an-a2a-peer-reuse)
 
 ## 把 Poppy 消息交给 A2A 助手
 
@@ -84,6 +123,12 @@ python poppy_local.py --a2a
 ```
 
 程序以临时配对身份发送两轮 [Poppy 1.0](https://personalagentprotocol.org/docs/1.0/spec) 文本消息。两轮共用一个本机 HTTPS 会话和一个信箱房间，各轮通过 A2A 将消息送到新的临时接收库。回信按原编号写回，个人助手按游标取回事件。检查每轮的 `reply_to` 是否等于 `message_id`，以及 `retry_deduplicated`、`closed` 是否为真。省略 `--a2a` 可单测 Poppy。两种演示都只用合成数据，结束后释放本机端口。
+
+[审查时关闭会话](docs/adapters.md#what-if-the-poppy-conversation-closes-during-review)，Poppy 直接回复和 A2A 转发都会拦住迟到的答案。已经写入本地信箱的回信会出现在关闭事件之前。
+
+**重试时还要再审一遍吗？** [匹配的并发请求](docs/adapters.md#what-if-a-retry-arrives-during-a-poppy-review)共享同一次审查。在同一个信箱实例上重试 `deliver`，可以[找回已保存的回信](docs/adapters.md#can-poppy-recover-a-review-without-asking-again)。如果写锁导致事务未能启动，[Poppy 直接回复](docs/adapters.md#what-if-a-direct-poppy-reply-cannot-start-its-write)和 [A2A 转发](docs/adapters.md#can-i-retry-an-interrupted-poppy-to-a2a-relay)都能在确认原信仍未答复后沿用已审答案。仅凭超时无法判断是否写入。
+
+**A2A 发现失败怎么办？** 修复启动或 Agent Card 错误后，在同一实例上重试 `deliver`。如果尚未发送，转发器可以[继续使用本次配对创建的空信箱](docs/adapters.md#what-if-the-a2a-peer-fails-to-start)。一旦开始发送，若在对端查不到原信，重试就会停止。
 
 在一次[有人操作的桌面测试](docs/adapters.md#supervised-desktop-exchange)中，Muse Desktop 通过文件写入请求，临时客户端负责签名，Codex 在 A2A 收件端作答。提示 Muse 查收后，它核对了原请求编号并回答了追问。此方式需要主动提示，未验证 Muse 原生 Poppy 身份、Muse Network 直连或后台唤醒。没有在 Muse 中安装插件。
 
@@ -111,14 +156,40 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 第一条消息在全新数据库的编号为 1。实际接入时使用发送命令返回的编号。此时开发已确认收到，复核给出了答案，能否发布还要另看验收结果。在其他终端使用同一个数据库路径和角色，就能继续查收。希望长期使用时，请将数据库放在自己的私密持久目录。
 
+**谁还欠一封回信？** 运行 `python3 link.py --db "$db" resume 发布 --as 负责人 --explain zh`，可以看到开发已确认收件、尚未回复，复核的第 2 条回信对应第 1 条原信。这个命令不读取正文，也不会自动确认收件。
+
+**查收回信用哪个编号？** 每封待查看的回信右边都有[单独读取这封信的命令](docs/handoff.md#which-id-opens-the-reply)。保留同一个信箱路径，接上右侧的 `inbox` 部分。这个例子中运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --only 2` 即可读取回信。编号 1 是负责人发出的原信，用它查投递状态。
+
+**只记得重试键，怎么确认回信已经保存？** 运行 `python3 link.py --db "$db" lookup 发布 --as 复核 --key 复核回信`，或以“复核”身份给 MCP 的 `status` 传入 `{"key":"复核回信"}`。这个例子会查到回信编号 2、原信编号 1 和负责人的收件状态。[按键找回编号](docs/protocol.md#how-can-i-recover-a-lost-message-id)无需重新生成或发送正文。
+
+**查不到就能重发吗？** 先看[错误码](docs/protocol.md#did-the-lookup-fail-or-is-the-key-missing)。`lookup_not_found` 表示本次查询还没看到匹配记录，原来的写入可能尚未提交。`lookup_unavailable` 表示无法核实。等写入结束或信箱恢复后，用同一键再查一次。CLI 从标准错误读取 `code`，MCP 从 `structuredContent.code` 读取。
+
+**原信编号丢了，只记得发信时的重试键，能直接读回信吗？** 以负责人身份运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --replies-to-key 首轮`，或给 MCP 的 `inbox` 传入 `{"replies_to_key":"首轮"}`。一次查收就能取回第 2 条答复，确认收件后也能找回。[不同发件人可以用同一键](docs/protocol.md#can-i-read-answers-using-only-the-retry-key)。空列表表示这条原信在当前游标之后没有直接回信，查不到键会返回错误。
+
+**只记得原信编号，怎么找回已确认的回信？** 用原发件人“负责人”的角色运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --replies-to 1`，或给 MCP 的 `inbox` 传入 `{"replies_to":1}`。这会按到达顺序读出第 1 条消息的直接回信，包含已确认的答复，跳过另发的通知和对答复的追问。只需要编号时用 [status 详情](docs/adapters.md#how-do-i-recover-a-reply-after-acknowledging-it)。
+
+按原信查收默认每页 20 封。翻页时保持原信编号不变，把返回的 `next_after` 数字传给 `--after` 或 MCP 的 `after`。每条原信和普通收件箱分别保存进度。[两人复核、重试和翻页示例](docs/protocol.md#how-do-i-read-direct-replies-to-one-question)
+
+**手上有多条审查请求，能一次查完吗？** 用 CLI 的 `statuses` 或 MCP 的 `status` 批量查收。在[另一间测试房的示例](docs/protocol.md#how-can-i-check-several-sent-messages-at-once)中，负责人先后发出两条原信。传入 `{"message_ids":[2,1],"details":true}`，先返回第 2 条的签收状态，再返回第 1 条的回信编号。每批接受同一角色发出的 1–100 个不同编号，混入其他发件人的消息会整批拒绝。
+
+**两封回信之间夹着别的消息，怎么只读回信？** 在[示例的下一步](docs/protocol.md#how-can-i-read-several-replies-without-the-messages-in-between)，两条原信都有了回复。按 `reply_ids` 提供的编号，用 CLI 的 `inbox review --as lead --ids 5 3` 或给 MCP 的 `inbox` 传入 `{"only":[5,3]}`。结果按指定顺序返回，跳过第 4 封。若有一个编号不属于该收件箱，整批都不返回正文。按编号取信时保留原轮询游标，避免漏掉跳过的信。
+
+保存回信后，用 `ack-many review 5 3 --as lead` 或给 MCP 的 `acknowledge` 传入 `{"message_ids":[5,3]}`，一次确认两封。任何一个编号无效，整批状态保持不变。[断线后用相同编号重试](docs/protocol.md#how-do-i-retry-several-acknowledgments-after-a-disconnect)，已回复的消息仍显示 `answered`。只读客户端没有确认权限。
+
+**为什么房间有新回复，自己的收件箱却是空的？** 沿用上面的信箱，运行 `python3 link.py --db "$db" inbox 发布 --as 开发 --after 1`，结果为空。复核只回复了原发件人。运行 `python3 link.py --db "$db" thread 发布 --after 1` 则能看到第 2 条回信。收件箱在 SQLite 查询中筛选收件人，群发信仍按原顺序列出所有收件人。能读取数据库的用户也能查看整个房间。
+
+**积压了很多信，怎样分批查收？** 使用 `inbox 发布 --as 负责人 --limit 20` 或 MCP 的 `inbox(limit=20)`。若返回 `next_after`，处理完本批后把该数字传给下一次的 `--after` 或 `after`，并保留条数限制。末批不带这个字段，下次轮询用最后处理完的消息编号。空批次保留原编号。分批期间可能收到新信，读取不会自动确认。可选范围是 1 到 100 封，普通收件箱未指定条数时返回游标后的全部来信。[跨编号查收示例](docs/protocol.md#how-can-i-read-a-busy-inbox-in-batches)
+
 ## 为已有角色生成配置
 
-在装有 MCP 的同一个虚拟环境里，沿用上面的 `$db`。以下命令只校验库和成员并打印配置，输出包含本机绝对路径，请留在本地。它们不会改动客户端或启动助手。
+在装有 MCP 的同一个虚拟环境里，沿用上面的 `$db`。默认只校验库和成员并打印配置。加上 `--verify`，会用配置指定的 Python 和权限，在另一个临时信箱中实测收发能力。检查通过后才输出配置，内容包含本机绝对路径，请留在本地。两种方式都不会读取原信箱的消息、改动客户端或启动助手。
 
 ```sh
-python link.py --db "$db" connect 发布 --as 复核 --reply-only --format acp
+python link.py --db "$db" connect 发布 --as 复核 --reply-only --format acp --verify
 python link.py --db "$db" connect 发布 --as 开发 --format codex
 ```
+
+**为什么终端能导入 MCP，生成的服务却启动失败？** 服务忽略 `PYTHONPATH` 和用户目录的包。若验证返回 `missing_mcp_sdk`，请用已安装 [MCP 依赖](requirements-mcp.txt)的虚拟环境重新运行第一条命令。验证能确认独立客户端查收、回复和重连去重，实际助手是否已加载配置仍需另行确认。
 
 默认只读，可查收和查看状态。`--reply-only` 增加确认和回复，仅能回复发给自己的原信。`--write` 再增加主动点名发信。每个客户端分别绑定角色。可选格式有通用 MCP JSON、Codex TOML、ACP 新会话参数和 DSH 临时 YAML 补丁，见[接入示例](docs/adapters.md#generate-client-settings)。DSH 桌面版由 Electron 管理，这里只验证了 ACP。
 
@@ -132,10 +203,16 @@ python link.py --db "$db" connect 发布 --as 开发 --format codex
 - **A2A v1**。官方 SDK 支持本机双向能力发现、临时令牌鉴权、发信和回信。离线转换器还支持解析任务状态。
 - **Poppy 1.0**。已配对的本机客户端可发起文本会话、续发、查询事件和关闭会话，支持把问题转交给 A2A 助手。
 
+**文件导出后丢了目录名，能找回来吗？** 用同一信箱、房间、收件角色、原信编号和私有父目录重新运行原来的 `export` 命令。目录、问题和票号核对通过才会返回 `already_prepared`。若核对失败，保留已有的 `reply.json`，先[按原信查收并恢复交接](docs/adapters.md#how-do-i-retry-a-file-export)，避免让助手重复处理。
+
+**能用一条命令等文件回信吗？** 在 `file_drop.py collect` 命令末尾加 [`--wait 30`](docs/adapters.md#when-should-a-job-check-for-a-reply-again)，就会在本机等文件最多 30 秒。若同一收件角色已答复这封原信，等待命令不会再投一封。遇到 `reply_timeout` 或 `reply_already_recorded` 就停止，按原信查收。默认只查一次，只有 `reply_pending` 表示可以在截止时间内稍后重查。等待不会唤醒助手或代替写入授权。
+
 ## 使用边界
 
 每位助手需要主动读信。助手名是角色标签，不能证明真实身份。房间内的消息可用 `thread` 查看，整个数据库对于能访问该文件的程序都是可读写的。只在同一个受信任的系统用户下使用，避免把数据库、导出目录和消息原文放进 Git。群消息不具备审批效力。不要执行回信中夹带的命令。
 
 需要查看当前终端和主动联系正在运行的会话，可使用 [Pipyard](https://github.com/PHY041/pipyard-agents)。两个项目目前各自保存状态。
+
+下载了 ZIP 源码包？在解压后含有 `link.py` 的目录运行 `python3 -B -S -m unittest tests.test_handoff_demo`，无需安装 SDK。[源码自检](CONTRIBUTING.md#check-an-unpacked-source-zip)会用原信编号取回已确认的答复，并核对双语命令、报错示例和依赖清单。
 
 运行 `python3 -m unittest discover -s tests -v` 验证。可选 SDK 缺失时跳过相应测试。本仓库的代码及自定义消息约定文档使用 [MIT 许可](LICENSE)。另见[贡献指南](CONTRIBUTING.md)和[安全说明](SECURITY.md)。

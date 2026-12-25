@@ -1,21 +1,26 @@
 """One role in one local room per stdio process. No network listener."""
 
 import argparse
+import json
 from pathlib import Path
 import re
+import subprocess
 from typing import Annotated, Any
 
 from jsonschema import Draft202012Validator
 from mcp.server.fastmcp import FastMCP
-from pydantic import Field
+from mcp.types import CallToolResult, TextContent
+from pydantic import Field, StrictBool
 
-from file_drop import mailbox
-from link import check_address, name
+from file_drop import CollectionError, mailbox, valid_lookup
+from link import CliError, LOOKUP_NOT_FOUND, LOOKUP_UNAVAILABLE, check_address, name
 
 
 MessageID = Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
+MessageIDs = Annotated[list[MessageID], Field(min_length=1, max_length=100)]
 Cursor = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
 Limit = Annotated[int, Field(strict=True, ge=1, le=100)]
+ResumeCursor = Annotated[str, Field(strict=True, min_length=1, max_length=300)]
 Recipients = Annotated[list[str], Field(min_length=1, max_length=32)]
 Note = Annotated[str, Field(min_length=1, max_length=2000)]
 Key = Annotated[
@@ -23,7 +28,7 @@ Key = Annotated[
     Field(
         min_length=1,
         max_length=128,
-        description="Use a unique retry key. Avoid file:<number>, a2a: and poppy: adapter keys.",
+        description="Reuse the exact key for lookup and identical retries. Avoid file:<number>, a2a: and poppy: adapter keys.",
     ),
 ]
 
@@ -46,15 +51,117 @@ class MailboxMCP(FastMCP):
         raise ValueError("Tool unavailable for this mailbox.")
 
 
-def validate_note(text, key):
-    if not text.strip() or not text.isprintable():
-        raise ValueError("Expected one nonblank printable line.")
+def validate_key(key):
     if (
         not re.fullmatch(r"[\w.:-]{1,128}", key)
         or re.fullmatch(r"file:[0-9]+", key)
         or key.startswith(("a2a:", "poppy:"))
     ):
         raise ValueError("Invalid or reserved message key.")
+
+
+def validate_note(text, key):
+    if not text.strip() or not text.isprintable():
+        raise ValueError("Expected one nonblank printable line.")
+    validate_key(key)
+
+
+def tool_result(data, *, error=False):
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    return CallToolResult(
+        isError=error,
+        structuredContent=data,
+        content=[TextContent(type="text", text=text)],
+    )
+
+
+def lookup_error(exc=None):
+    if isinstance(exc, CliError) and exc.report == LOOKUP_NOT_FOUND:
+        return tool_result(LOOKUP_NOT_FOUND, error=True)
+    return tool_result(LOOKUP_UNAVAILABLE, error=True)
+
+
+def valid_own_replies(data, mid, role):
+    """Reject wider or stale status results before returning anything to MCP."""
+    if not isinstance(data, dict) or set(data) != {"id", "recipients", "reply_ids"}:
+        return False
+    states, replies = data["recipients"], data["reply_ids"]
+    if not (
+        type(data["id"]) is int
+        and data["id"] == mid
+        and isinstance(states, dict)
+        and set(states) == {role}
+        and isinstance(replies, dict)
+        and set(replies) == {role}
+        and states[role] in ("pending", "acknowledged", "answered")
+        and isinstance(replies[role], list)
+        and (states[role] == "answered") == bool(replies[role])
+    ):
+        return False
+    last = mid
+    for rid in replies[role]:
+        if type(rid) is not int or not last < rid < 2**63:
+            return False
+        last = rid
+    return True
+
+
+def valid_own_reply_batch(data, ids, role):
+    """A role cannot send one reply to two parents or address itself."""
+    if not isinstance(data, dict) or set(data) != {"statuses"}:
+        return False
+    rows = data["statuses"]
+    if not isinstance(rows, list) or len(rows) != len(ids):
+        return False
+    seen = set(ids)
+    for mid, row in zip(ids, rows):
+        if not valid_own_replies(row, mid, role):
+            return False
+        replies = row["reply_ids"][role]
+        if not seen.isdisjoint(replies):
+            return False
+        seen.update(replies)
+    return True
+
+
+def valid_reply_page(page, room, role, members, after, limit):
+    """A failed child must never look like a successful empty key lookup."""
+    if not isinstance(page, dict) or page.get("room") != room:
+        return False
+    rows = page.get("messages")
+    if not isinstance(rows, list) or len(rows) > limit:
+        return False
+    if page.keys() - {"room", "messages", "next_after"}:
+        return False
+    parent, last = None, after
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {
+            "id",
+            "source",
+            "to",
+            "text",
+            "reply_to",
+        }:
+            return False
+        mid, original = row["id"], row["reply_to"]
+        if not (
+            type(mid) is int
+            and last < mid < 2**63
+            and type(original) is int
+            and 0 < original < mid
+            and (parent is None or parent == original)
+            and row["to"] == [role]
+            and row["source"] in members
+            and row["source"] != role
+            and isinstance(row["text"], str)
+        ):
+            return False
+        parent, last = original, mid
+    return "next_after" not in page or (
+        len(rows) == limit
+        and type(page["next_after"]) is int
+        and page["next_after"] == last
+    )
 
 
 def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
@@ -72,50 +179,193 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
     )
 
     @app.tool()
-    def resume(limit: Limit = 20) -> dict[str, Any]:
+    def resume(limit: Limit = 20, cursor: ResumeCursor | None = None) -> dict[str, Any]:
         """List incoming work, outstanding deliveries and replies without bodies.
 
-        The limit applies to each list. Use inbox(only=id) to read an addressed item.
+        The limit applies to each list. Pass next_cursor as cursor to continue.
+        Omit cursor to refresh. Pass the id of an incoming message or reply
+        to inbox(only=id). A reply's reply_to identifies its parent.
         """
-        return mailbox(db, "resume", room, "--as", role, "--limit", str(limit))
+        extra = [] if cursor is None else [f"--cursor={cursor}"]
+        return mailbox(db, "resume", room, "--as", role, "--limit", str(limit), *extra)
 
     @app.tool()
-    def inbox(after: Cursor = 0, only: MessageID | None = None) -> dict[str, Any]:
-        """Read addressed messages after a cursor, or use only for one ID.
+    def inbox(
+        after: Cursor = 0,
+        only: MessageID | MessageIDs | None = None,
+        limit: Limit | None = None,
+        # Reserve zero for omission. Explicit null must never broaden a filtered read.
+        replies_to: MessageID = Field(default_factory=int),
+        replies_to_key: Key = Field(default_factory=str),
+    ) -> Annotated[CallToolResult, dict[str, Any]]:
+        """Read addressed messages after a cursor, by parent, or by exact IDs.
 
-        Leave after at zero when using only. Reading never acknowledges a message.
+        For direct replies to a message you sent, use replies_to for its ID or
+        replies_to_key for its exact retry key. A known key can have no replies.
+        A missing key returns lookup_not_found. A failed read returns lookup_unavailable.
+        Results include acknowledged replies in ascending ID order (default 20 per page).
+        Keep the same parent and pass next_after as after to continue (limit 1-100).
+        For only, give one ID or 1-100 distinct IDs in the desired order. Omit
+        both parent selectors and limit, and leave after at zero. Use each reply's own id
+        from resume. Every selected ID must belong to this inbox. Reading never
+        acknowledges.
         """
-        if only is not None and after != 0:
-            raise ValueError("Choose either a cursor or a single message ID.")
-        selector = (
-            ("--only", str(only)) if only is not None else ("--after", str(after))
-        )
-        result = mailbox(db, "inbox", room, "--as", role, *selector)
+        if sum((only is not None, bool(replies_to), bool(replies_to_key))) > 1:
+            raise ValueError(
+                "Choose at most one of only, replies_to or replies_to_key."
+            )
+        if only is not None and (after != 0 or limit is not None):
+            raise ValueError("Omit limit and leave after at zero when using only.")
+        if isinstance(only, list):
+            selector = ("--ids", *map(str, only))
+        elif only is not None:
+            selector = ("--only", str(only))
+        else:
+            selector = ("--after", str(after))
+            if replies_to:
+                selector += ("--replies-to", str(replies_to))
+            elif replies_to_key:
+                validate_key(replies_to_key)
+                selector += (f"--replies-to-key={replies_to_key}",)
+        if limit is not None:
+            selector += ("--limit", str(limit))
+        try:
+            result = mailbox(db, "inbox", room, "--as", role, *selector)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            if replies_to_key:
+                return lookup_error(exc)
+            raise
+        if replies_to_key and not valid_reply_page(
+            result, room, role, members, after, limit or 20
+        ):
+            return lookup_error()
         result.update(role=role, access=access)
         if writable:
             result["peers"] = [member for member in members if member != role]
-        return result
+        return tool_result(result)
 
     @app.tool()
-    def status(message_id: MessageID) -> dict[str, Any]:
-        """Check recipients of one message in the configured shared room."""
-        return mailbox(db, "status", room, str(message_id))
+    def status(
+        message_id: MessageID | None = None,
+        details: StrictBool = False,
+        message_ids: MessageIDs | None = None,
+        # Keep a string annotation so FastMCP preserves the literal key "null".
+        # Only an omitted field can use the empty default. Key requires min_length=1.
+        key: Key = Field(default_factory=str),
+        own_replies: StrictBool = False,
+    ) -> Annotated[CallToolResult, dict[str, Any]]:
+        """Choose one message_id, a batch of message_ids or your original retry key.
+
+        A key recovers your sent message ID, reply_to and receipts without text.
+        lookup_not_found means no match in this snapshot. On lookup_unavailable,
+        repeat the lookup after restoring access. Neither error authorizes a resend.
+        A batch returns statuses for 1-100 distinct messages you sent in request order.
+        For your own messages, details=true lists direct reply_ids per recipient.
+        Read selected replies with inbox(only=[...]).
+        For messages addressed to you, use own_replies=true instead with
+        message_id or message_ids. Every ID must belong to your inbox.
+        Only your receipts and direct reply IDs are returned in request
+        order, even after acknowledgment. Omit details and key.
+        """
+        if sum((message_id is not None, message_ids is not None, bool(key))) != 1:
+            raise ValueError("Choose exactly one of message_id, message_ids or key.")
+        extra = ("--details",) if details else ()
+        if own_replies:
+            if key or details:
+                raise ValueError("Omit key and details with own_replies.")
+            batch = message_ids is not None
+            ids = message_ids if batch else [message_id]
+            if len(ids) != len(set(ids)):
+                raise ValueError("Use distinct message IDs.")
+            try:
+                data = mailbox(
+                    db,
+                    "statuses" if batch else "status",
+                    room,
+                    *map(str, ids),
+                    "--as",
+                    role,
+                    "--own-replies",
+                )
+            except (OSError, subprocess.SubprocessError, ValueError):
+                return lookup_error()
+            valid = (
+                valid_own_reply_batch(data, ids, role)
+                if batch
+                else valid_own_replies(data, message_id, role)
+            )
+            if not valid:
+                return lookup_error()
+        elif key:
+            validate_key(key)
+            try:
+                data = mailbox(db, "lookup", room, "--as", role, f"--key={key}", *extra)
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                return lookup_error(exc)
+            if not valid_lookup(data, members, details):
+                return lookup_error()
+        elif message_ids is not None:
+            data = mailbox(
+                db, "statuses", room, *map(str, message_ids), "--as", role, *extra
+            )
+        else:
+            extra = ("--details", "--as", role) if details else ()
+            data = mailbox(db, "status", room, str(message_id), *extra)
+        return tool_result(data)
 
     if not (writable or reply_only):
         return app
 
     @app.tool()
-    def acknowledge(message_id: MessageID) -> dict[str, Any]:
-        """Record receipt only. This does not mean the requested work is done."""
+    def acknowledge(
+        message_id: MessageID | None = None, message_ids: MessageIDs | None = None
+    ) -> dict[str, Any]:
+        """Record receipt for one message_id or 1-100 distinct message_ids.
+
+        A batch returns receipts in request order. All IDs must be in this
+        inbox or none are changed. Retries preserve answered deliveries.
+        A receipt does not mean the requested work is done.
+        """
+        if (message_id is None) == (message_ids is None):
+            raise ValueError("Choose either message_id or message_ids.")
+        if message_ids is not None:
+            return mailbox(db, "ack-many", room, *map(str, message_ids), "--as", role)
         return mailbox(db, "ack", room, str(message_id), "--as", role)
 
     @app.tool()
-    def reply(message_id: MessageID, text: Note, key: Key) -> dict[str, Any]:
-        """Write to the original sender. Never forward unrelated context."""
+    def reply(
+        message_id: MessageID, text: Note, key: Key, if_unanswered: StrictBool = False
+    ) -> Annotated[CallToolResult, dict[str, Any]]:
+        """Write to the original sender. Never forward unrelated context.
+
+        Set if_unanswered=true to skip a new answer if this role already
+        replied to that message. On reply_already_recorded, stop and call
+        status with the same message_id and own_replies=true. On
+        reply_not_started, check that status before retrying with the
+        original key and text. An identical key retry returns its ID.
+        """
         validate_note(text, key)
-        return mailbox(
-            db, "reply", room, str(message_id), "--as", role, "--key=" + key, body=text
-        )
+        extra = ("--if-unanswered",) if if_unanswered else ()
+        try:
+            result = mailbox(
+                db,
+                "reply",
+                room,
+                str(message_id),
+                "--as",
+                role,
+                "--key=" + key,
+                *extra,
+                body=text,
+            )
+        except CollectionError as exc:
+            if if_unanswered and exc.report["code"] in (
+                "reply_already_recorded",
+                "reply_not_started",
+            ):
+                return tool_result(exc.report, error=True)
+            raise
+        return tool_result(result)
 
     if not writable:
         return app

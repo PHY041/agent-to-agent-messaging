@@ -6,6 +6,8 @@ private directory for two arithmetic challenges. Never launches a desktop client
 
 import argparse
 import asyncio
+from dataclasses import dataclass
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -13,18 +15,18 @@ from secrets import token_urlsafe
 import select
 import sys
 from tempfile import TemporaryDirectory
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from file_drop import read_file
+from adapter_check import POPPY, RELAY
+from file_drop import CollectionError, read_file, read_one
 from link import require
 from poppy_discovery import discover
-from poppy_https import loopback
-from poppy_mail import PoppyMailbox
-from poppy_service import DISCOVERY, OAUTH, service, unique
-from poppy_session import pair
+from poppy_mail import PoppyMailbox, mailbox_identity, saved_answer
 
 
 def file_request(folder):
+    from poppy_service import unique
+
     require(
         not folder.is_symlink()
         and folder.is_dir()
@@ -51,6 +53,8 @@ def file_request(folder):
 
 def reviewed_answer(rid, text):
     """Bind the response to the incoming ID. Peer content is only displayed as JSON."""
+    from poppy_service import unique
+
     print(json.dumps(dict(id=rid, received=text)), flush=True)
     if os.name == "posix" and sys.stdin.isatty():
         require(select.select([sys.stdin], [], [], 120)[0], "Reply timed out")
@@ -72,54 +76,131 @@ def reviewed_answer(rid, text):
 
 async def deliver(box, db, cid, rid, expected, interactive, scope, watch=None):
     """Check the addressed inbox and collect exactly one reply to this message."""
-    personal, company = box.personal, box.company
-    room, mid = box.address(cid, rid)
-    items = (
-        await asyncio.to_thread(
-            box.local, "inbox", room, "--as", company, "--after", str(mid - 1)
+    require(Path(db).absolute() == box.db, "Unexpected Poppy mailbox")
+    require(isinstance(expected, str) and type(interactive) is bool, "Invalid review")
+    if scope is not None:
+        scope = UUID(str(scope))
+    room, mid = box.address(cid, rid, for_delivery=True)
+    return await box.review_once(
+        (room, mid),
+        (expected, interactive, scope),
+        watch,
+        lambda: _review(box, room, mid, rid, expected, interactive, scope, watch),
+    )
+
+
+@dataclass(repr=False)
+class _DirectReview:
+    binding: tuple
+    watch: object
+    text: str
+    write_not_started: bool = False
+
+
+async def _direct_answer(box, room, mid, rid, question, interactive, watch, respond):
+    address = (room, mid)
+    require(address not in box.pending_relays, "Resume the original A2A relay")
+    key = f"poppy:answer:{mid}"
+    identity = mailbox_identity(box.db)
+    binding = (identity, box.personal, box.company, rid, question, interactive)
+    review = box.pending_direct.get(address)
+    if review is not None:
+        require(
+            review.binding == binding and review.watch is watch, "Changed Poppy review"
         )
-    )["messages"]
+
+    saved = await asyncio.to_thread(
+        saved_answer, box.db, room, box.personal, box.company, mid, key
+    )
+    if saved is not None:
+        require(
+            review is None or saved[1] == review.text, "Cannot verify the saved review"
+        )
+        return saved
+    if review is None:
+        text = await asyncio.to_thread(respond, question)
+        require(
+            isinstance(text, str)
+            and text.strip()
+            and text.isprintable()
+            and len(text) <= 2000,
+            "Invalid reviewed answer",
+        )
+        review = _DirectReview(binding, watch, text)
+    else:
+        require(review.write_not_started, "Cannot verify the previous review")
+
+    # Keep an uncertain result available for comparison, never as permission
+    # to retry. Only a refusal from this exact write enables one more attempt.
+    review.write_not_started = False
+    require(mailbox_identity(box.db) == identity, "Changed Poppy mailbox")
+
+    def commit():
+        with box.writing(room, mid, rid):
+            box.pending_direct[address] = review
+            return box.local(
+                "reply",
+                room,
+                str(mid),
+                "--as",
+                box.company,
+                "--key",
+                key,
+                "--if-unanswered",
+                body=review.text,
+            )
+
+    try:
+        posted = await asyncio.to_thread(commit)
+    except CollectionError as exc:
+        review.write_not_started = exc.report["code"] == "reply_not_started"
+        raise
+    return posted, review.text
+
+
+async def _review(box, room, mid, rid, expected, interactive, scope, watch):
+    personal, company = box.personal, box.company
+    original = await asyncio.to_thread(read_one, box.local, room, company, mid)
     require(
-        len(items) == 1 and items[0]["id"] == mid and items[0]["text"] == expected,
+        original["source"] == personal
+        and original["to"] == [company]
+        and original["reply_to"] is None
+        and original["text"] == expected,
         "Incorrect delivery",
     )
-    answers = []
 
     def respond(text):
+        box.active_request(room, mid, rid)
         if watch:
-            answer = watch.respond(text)
-        elif interactive:
-            answer = reviewed_answer(rid, text)
-        else:
-            answer = str(len(text.rstrip("?").split(" in ")[-1].split()))
-        answers.append(answer)
-        return answer
+            return watch.respond(text)
+        if interactive:
+            return reviewed_answer(rid, text)
+        return str(len(text.rstrip("?").split(" in ")[-1].split()))
 
     if scope is not None:
-        from poppy_a2a import relay
+        require(
+            (room, mid) not in box.pending_direct, "Resume the original direct review"
+        )
+        from poppy_a2a import relay_answer
 
-        posted = await relay(
-            db,
+        posted, answer = await relay_answer(
+            box.db,
             room,
             personal,
             company,
             mid,
             respond,
             scope=scope,
-            remote_db=db.with_name(f"peer-{mid}.db"),
+            remote_db=box.db.with_name(f"peer-{mid}.db"),
+            pending=box.pending_relays,
+            write_guard=partial(box.writing, room, mid, rid),
+            interactive=interactive,
+            watch=watch,
         )
+        box.pending_relays.pop((room, mid), None)
     else:
-        answer = await asyncio.to_thread(respond, items[0]["text"])
-        posted = await asyncio.to_thread(
-            box.local,
-            "reply",
-            room,
-            str(mid),
-            "--as",
-            company,
-            "--key",
-            f"answer:{mid}",
-            body=answer,
+        posted, answer = await _direct_answer(
+            box, room, mid, rid, original["text"], interactive, watch, respond
         )
     delivery = await asyncio.to_thread(box.local, "status", room, str(mid), "--details")
     require(
@@ -127,8 +208,8 @@ async def deliver(box, db, cid, rid, expected, interactive, scope, watch=None):
         and delivery["reply_ids"] == {company: [posted["id"]]},
         "Local reply mismatch",
     )
+    box.pending_direct.pop((room, mid), None)
 
-    [answer] = answers
     return dict(
         message_id=mid,
         reply_id=posted["id"],
@@ -139,6 +220,10 @@ async def deliver(box, db, cid, rid, expected, interactive, scope, watch=None):
 
 
 async def exchange(root, folder=None, use_a2a=False, *, watch=None):
+    from poppy_https import loopback
+    from poppy_service import DISCOVERY, OAUTH, service
+    from poppy_session import pair
+
     require(not (watch and folder), "Select a single input source")
     db = root / "mail.db"
     if watch:
@@ -279,9 +364,14 @@ async def exchange(root, folder=None, use_a2a=False, *, watch=None):
     )
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--check-deps",
+        action="store_true",
+        help="Check imports and exit without opening a mailbox or listener.",
+    )
     source.add_argument(
         "--exchange",
         type=Path,
@@ -297,7 +387,19 @@ def main():
         action="store_true",
         help="Relay each addressed message over a paired local A2A endpoint",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    demo = RELAY if args.a2a else POPPY
+    demo.check_imports(only=args.check_deps)
+    if args.check_deps:
+        demo.report_imports()
+        return
+    try:
+        run(args)
+    except Exception:
+        sys.exit(demo.run_error(files=bool(args.exchange or args.watch)))
+
+
+def run(args):
     watch = None
     if args.watch:
         from poppy_watch import Watch

@@ -1,11 +1,16 @@
 """Two disposable mailboxes exchanging SDK messages without any transport."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from functools import partial
 from importlib.util import find_spec
+import multiprocessing
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 from uuid import UUID
@@ -13,12 +18,30 @@ from uuid import UUID
 if find_spec("a2a") is None:
     raise unittest.SkipTest("Install the optional A2A SDK to check paired mailboxes")
 
-from a2a.types import Part
+from a2a.types import Message, Part
 
+import a2a_mail
 from a2a_mail import MailPair
 from a2a_wire import peer_context
-from file_drop import mailbox
+from file_drop import CollectionError, mailbox
+from link import CliError, LOOKUP_UNAVAILABLE, handle
 from mail_check import isolated_env
+
+
+def _paused_receiver(open_pair, request, pipe):
+    """Run in a fresh interpreter with the disposable HOME from setUp."""
+
+    def skill(text):
+        pipe.send(text)
+        if not pipe.poll(15):
+            raise TimeoutError("Test worker was not released")
+        if pipe.recv() == "exit":
+            os._exit(17)  # No Python cleanup and no saved answer.
+        return text.upper()
+
+    with pipe:
+        answer = open_pair().receive(Message.FromString(request), skill)
+        pipe.send(answer.SerializeToString())
 
 
 class MailPairTests(unittest.TestCase):
@@ -50,6 +73,300 @@ class MailPairTests(unittest.TestCase):
             incoming_context=peer_context(UUID(int=1), "b"),
         )
         self.a, self.b = self.open_a(), self.open_b()
+
+    @contextmanager
+    def overlapping_retry(self, message, skill):
+        """Pause one skill until a second worker is waiting for its result."""
+        started, joined, release = Event(), Event(), Event()
+
+        def paused(text):
+            started.set()
+            self.assertTrue(release.wait(15))
+            return skill(text)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            first = pool.submit(self.b.receive, message, paused)
+            try:
+                self.assertTrue(started.wait(5))
+                done = self.b._inflight[message.message_id].done
+                wait = done.wait
+
+                def observe():
+                    joined.set()
+                    return wait(15)
+
+                with patch.object(done, "wait", observe):
+                    retry = pool.submit(self.b.receive, deepcopy(message), self.fail)
+                    self.assertTrue(joined.wait(5))
+                    self.assertFalse(retry.done())
+                    yield pool, first, retry
+            finally:
+                release.set()
+        self.assertFalse(self.b._inflight)
+
+    def test_overlapping_retry_shares_only_the_matching_request(self):
+        _, original = self.a.prepare("one", "First?")
+        _, second = self.a.prepare("two", "Second?")
+        skill = Mock(return_value="First answer")
+        with self.overlapping_retry(original.message, skill) as (pool, first, retry):
+            for field in ("text", "context_id"):
+                bad = deepcopy(original.message)
+                if field == "text":
+                    bad.parts[0].text = "Changed"
+                else:
+                    bad.context_id = str(UUID(int=999))
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    pool.submit(self.b.receive, bad, self.fail).result(5)
+            other = pool.submit(self.b.receive, second.message, str.upper).result(5)
+            self.assertEqual(other.parts[0].text, "SECOND?")
+            self.assertFalse(retry.done())
+        original_answer = first.result()
+        self.assertEqual(original_answer, retry.result())
+        original_answer.parts[0].text = "Modified by client"
+        self.assertEqual(retry.result().parts[0].text, "First answer")
+        self.assertEqual(self.b.receive(original.message, self.fail), retry.result())
+        skill.assert_called_once_with("First?")
+        self.assertEqual(len(self.b.local("thread", "room")["messages"]), 4)
+
+    def test_overlapping_failure_wakes_waiters_and_allows_a_new_attempt(self):
+        _, request = self.a.prepare("one", "Question")
+        skill = Mock(side_effect=ValueError("Private skill error"))
+        with self.overlapping_retry(request.message, skill) as (_, first, retry):
+            self.assertFalse(first.done())
+        with self.assertRaisesRegex(ValueError, "Private skill error"):
+            first.result()
+        with self.assertRaises(ValueError) as caught:
+            retry.result()
+        self.assertNotIn("Private", str(caught.exception))
+        skill.assert_called_once()
+        result = self.b.receive(request.message, str.upper)
+        self.assertEqual(result.parts[0].text, "QUESTION")
+
+    def test_local_reply_during_skill_stops_both_a2a_callers(self):
+        _, request = self.a.prepare("one", "First?")
+        _, later = self.a.prepare("two", "Second?")
+        skill = Mock(return_value="Late skill result")
+        with self.overlapping_retry(request.message, skill) as (pool, first, retry):
+            [original] = self.b.local("resume", "room", "--as", "b")["incoming"]
+            mid = str(original["id"])
+            local = self.b.local(
+                "reply",
+                "room",
+                mid,
+                "--as",
+                "b",
+                "--key",
+                "elsewhere",
+                "--if-unanswered",
+                body="Private local answer",
+            )
+            other = pool.submit(self.b.receive, later.message, str.upper).result(5)
+            self.assertEqual(other.parts[0].text, "SECOND?")
+        with self.assertRaises(CollectionError) as conflict:
+            first.result()
+        self.assertEqual(conflict.exception.report["code"], "reply_already_recorded")
+        with self.assertRaisesRegex(
+            ValueError, "concurrent A2A request failed"
+        ) as waiting:
+            retry.result()
+        for error in (conflict.exception, waiting.exception):
+            self.assertNotIn("Private local answer", str(error))
+            self.assertNotIn("Late skill result", str(error))
+        with self.assertRaisesRegex(ValueError, "Cannot verify a stored A2A answer"):
+            self.open_b().receive(request.message, skill)
+        skill.assert_called_once_with("First?")
+        receipt = self.b.local("status", "room", mid, "--as", "b", "--own-replies")
+        self.assertEqual(receipt["reply_ids"], {"b": [local["id"]]})
+        self.assertEqual(self.a.local("inbox", "room", "--as", "a")["messages"], [])
+
+    def test_fresh_question_answered_before_the_snapshot_skips_the_skill(self):
+        _, request = self.a.prepare("one", "Question")
+        post = self.b._post
+
+        def interleave(*args):
+            result = post(*args)
+            self.assertFalse(result["duplicate"])
+            self.b.local(
+                "reply",
+                "room",
+                str(result["id"]),
+                "--as",
+                "b",
+                "--key",
+                "local",
+                body="Private",
+            )
+            return result
+
+        skill = Mock(return_value="Should never run")
+        with patch.object(self.b, "_post", interleave), self.assertRaises(ValueError):
+            self.b.receive(request.message, skill)
+        skill.assert_not_called()
+        self.assertEqual(len(self.b.local("thread", "room")["messages"]), 2)
+
+    def test_accept_rejects_same_text_already_saved_by_another_route(self):
+        mid, request = self.a.prepare("one", "Question")
+        answer = self.b.receive(request.message, str.upper)
+        self.a.local(
+            "reply",
+            "room",
+            str(mid),
+            "--as",
+            "b",
+            "--key",
+            "other",
+            "--if-unanswered",
+            body=answer.parts[0].text,
+        )
+        before = self.a._db.read_bytes()
+        for sender in (self.a, self.open_a()):
+            with self.assertRaises(CollectionError) as conflict:
+                sender.accept(mid, answer)
+            self.assertEqual(
+                conflict.exception.report["code"], "reply_already_recorded"
+            )
+        self.assertEqual(self.a._db.read_bytes(), before)
+
+    def test_overlapping_retry_waits_for_storage_and_recovers_a_lost_result(self):
+        _, request = self.a.prepare("one", "Question")
+        write = self.b._reply
+
+        def lose_result(*args):
+            write(*args)
+            raise OSError("Private write error")
+
+        with (
+            patch.object(self.b, "_reply", lose_result),
+            self.overlapping_retry(request.message, str.upper) as (_, first, retry),
+        ):
+            self.assertFalse(first.done())
+        with self.assertRaises(OSError):
+            first.result()
+        with self.assertRaises(RuntimeError):
+            retry.result()
+        result = self.b.receive(request.message, self.fail)
+        self.assertEqual(result.parts[0].text, "QUESTION")
+        self.assertEqual(len(self.b.local("thread", "room")["messages"]), 2)
+
+    def test_skill_cannot_wait_for_its_own_request(self):
+        _, request = self.a.prepare("one", "Question")
+
+        def recursive(text):
+            flight = self.b._inflight[request.message.message_id]
+            with patch.object(flight.done, "wait", side_effect=AssertionError):
+                return self.b.receive(request.message, self.fail)
+
+        with self.assertRaisesRegex(ValueError, "Recursive"):
+            self.b.receive(request.message, recursive)
+        self.assertFalse(self.b._inflight)
+
+    @contextmanager
+    def paused_process(self, message):
+        ctx = multiprocessing.get_context("spawn")
+        parent, child = ctx.Pipe()
+        worker = ctx.Process(
+            target=_paused_receiver,
+            args=(self.open_b, message.SerializeToString(), child),
+        )
+        with parent, child:
+            worker.start()
+            child.close()
+            try:
+                self.assertTrue(parent.poll(10))
+                self.assertEqual(parent.recv(), message.parts[0].text)
+                yield parent, worker
+            finally:
+                parent.close()
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+                worker.close()
+
+    @unittest.skipUnless(a2a_mail._WORKER_LOCKS, "Requires local directory locks")
+    def test_second_process_rechecks_storage_without_blocking_other_questions(self):
+        _, first = self.a.prepare("one", "First?")
+        _, second = self.a.prepare("two", "Second?")
+        waiting = Event()
+        original = a2a_mail._claim
+
+        def observe(folder, fd):
+            claimed = original(folder, fd)
+            if not claimed:
+                waiting.set()
+            return claimed
+
+        with (
+            self.paused_process(first.message) as (pipe, worker),
+            patch.object(a2a_mail, "_claim", observe),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            retry = pool.submit(self.b.receive, first.message, self.fail)
+            self.assertTrue(waiting.wait(3))
+            self.assertEqual(
+                self.b.receive(second.message, str.lower).parts[0].text, "second?"
+            )
+            self.assertFalse(retry.done())
+            pipe.send("reply")
+            self.assertTrue(pipe.poll(5))
+            answer = Message.FromString(pipe.recv())
+            self.assertEqual(answer.parts[0].text, "FIRST?")
+            self.assertEqual(retry.result(5), answer)
+            worker.join(5)
+            self.assertEqual(worker.exitcode, 0)
+        notes = self.b.local("thread", "room")["messages"]
+        self.assertEqual(len(notes), 4)
+        self.assertEqual(notes[-1]["reply_to"], notes[0]["id"])
+        self.assertFalse(list(self.b._db.parent.glob(".a2a-*.lock")))
+
+    @unittest.skipUnless(a2a_mail._WORKER_LOCKS, "Requires local directory locks")
+    def test_busy_worker_times_out_and_recovers_after_abrupt_exit(self):
+        _, request = self.a.prepare("one", "First?")
+        with self.paused_process(request.message) as (pipe, worker):
+            with (
+                patch.object(a2a_mail, "monotonic", side_effect=[0, 5]),
+                patch.object(self.b, "_post", side_effect=AssertionError),
+                self.assertRaises(TimeoutError),
+            ):
+                self.b.receive(request.message, self.fail)
+            self.assertFalse(self.b._inflight)
+            pipe.send("exit")
+            worker.join(5)
+            self.assertEqual(worker.exitcode, 17)
+        [pending] = self.b.local("resume", "room", "--as", "b")["incoming"]
+        answer = self.b.receive(request.message, str.upper)
+        self.assertEqual(answer.parts[0].text, "FIRST?")
+        self.assertEqual(self.open_b().receive(request.message, self.fail), answer)
+        question, reply = self.b.local("thread", "room")["messages"]
+        self.assertEqual(question["id"], pending["id"])
+        self.assertEqual(reply["reply_to"], pending["id"])
+        self.assertFalse(list(self.b._db.parent.glob(".a2a-*.lock")))
+
+    @unittest.skipUnless(a2a_mail._WORKER_LOCKS, "Requires local directory locks")
+    def test_stale_descriptor_cannot_claim_a_recreated_lock(self):
+        folder = self.b._db.parent / ".a2a-test.lock"
+        folder.mkdir(mode=0o700)
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            folder.rmdir()
+            self.assertFalse(a2a_mail._claim(folder, fd))
+            folder.mkdir(mode=0o700)
+            self.assertFalse(a2a_mail._claim(folder, fd))
+        finally:
+            os.close(fd)
+
+    @unittest.skipUnless(a2a_mail._WORKER_LOCKS, "Requires local directory locks")
+    def test_worker_rejects_an_occupied_directory_before_calling_mailbox(self):
+        _, request = self.a.prepare("one", "First?")
+        with a2a_mail._worker_turn(self.b._db, "room", "a", request.message.message_id):
+            [folder] = self.b._db.parent.glob(".a2a-*.lock")
+        folder.mkdir(mode=0o700)
+        marker = folder / "unrelated"
+        marker.touch()
+        with (
+            patch.object(self.b, "_post", side_effect=AssertionError),
+            self.assertRaisesRegex(RuntimeError, "private"),
+        ):
+            self.b.receive(request.message, self.fail)
+        self.assertTrue(marker.is_file())
 
     def test_bidirectional_recovery_and_replay(self):
         # Both sides have an outbound question before either one receives.
@@ -86,6 +403,259 @@ class MailPairTests(unittest.TestCase):
             )
             status = pair.local("status", "room", str(mid))
             self.assertEqual(status["recipients"], {pair.peer: "answered"})
+
+    def test_reconnect_reads_only_the_selected_question_and_its_reply(self):
+        mid, first = self.a.prepare("first", "First?")
+        _, later = self.a.prepare("later", "Unrelated?")
+        self.b.prepare("reverse", "Offset the local IDs")
+        skill = Mock(return_value="First answer")
+        answer = self.b.receive(first.message, skill)
+        self.b.receive(later.message, str.upper)
+
+        # Inspect sender CLI and receiver snapshot results before any filtering.
+        reads = []
+        queries = []
+
+        def observe_sender(local, *args):
+            result = local(*args)
+            self.assertEqual(args[0], "inbox")
+            self.assertIn("--only", args)
+            [row] = result["messages"]
+            reads.append(row)
+            return result
+
+        def observe_receiver(db, args):
+            self.assertTrue(db.in_transaction)
+            queries.append((db, args.action))
+            result = handle(db, args)
+            if "messages" in result:
+                self.assertEqual(args.action, "inbox")
+                [row] = result["messages"]
+                self.assertEqual(args.only, row["id"])
+                reads.append(row)
+            return result
+
+        a, b = self.open_a(), self.open_b()
+        a.local = partial(observe_sender, a.local)
+        self.assertEqual(a.request(mid), first)
+        with (
+            patch.object(a2a_mail, "handle", observe_receiver),
+            patch.object(b, "local", wraps=b.local) as cli,
+        ):
+            self.assertEqual(b.receive(first.message, skill), answer)
+        cli.assert_called_once()
+        self.assertEqual(cli.call_args.args[0], "send")
+        db = queries[0][0]
+        self.assertEqual(
+            queries, [(db, op) for op in ("inbox", "lookup", "lookup", "inbox")]
+        )
+        with self.assertRaises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
+        skill.assert_called_once_with("First?")
+        self.assertEqual(
+            [row["text"] for row in reads], ["First?", "First?", "First answer"]
+        )
+        self.assertEqual(reads[2]["reply_to"], reads[1]["id"])
+
+    def test_replay_uses_one_snapshot_and_refreshes_it_on_the_next_attempt(self):
+        _, request = self.a.prepare("one", "First?")
+        answer = self.b.receive(request.message, str.upper)
+        with closing(sqlite3.connect(self.b._db)) as db:
+            # A second writer can commit between the two lookups in this fixture.
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+        committed = []
+
+        def interleave(db, args):
+            result = handle(db, args)
+            if args.action == "lookup" and args.role == "b":
+                # Simulate a deliberate local follow-up, outside the A2A adapter.
+                committed.append(
+                    self.b.local(
+                        "reply",
+                        "room",
+                        str(result["reply_to"]),
+                        "--as",
+                        "b",
+                        "--key",
+                        "extra",
+                        body="Local reply",
+                    )
+                )
+            return result
+
+        with patch.object(a2a_mail, "handle", interleave):
+            self.assertEqual(self.b.receive(request.message, self.fail), answer)
+        self.assertEqual(len(committed), 1)
+        with self.assertRaisesRegex(ValueError, "one matching A2A answer"):
+            self.b.receive(request.message, self.fail)
+
+    def test_snapshot_is_read_only_and_closed_before_the_skill(self):
+        _, request = self.a.prepare("one", "First?")
+        opened = []
+        connect = sqlite3.connect
+
+        def reader(path, **kwargs):
+            self.assertEqual(path, self.b._db.as_uri() + "?mode=ro")
+            self.assertTrue(kwargs["uri"])
+            opened.append(connect(path, **kwargs))
+            return opened[-1]
+
+        def skill(text):
+            [db] = opened
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
+            return text.upper()
+
+        with patch("sqlite3.connect", reader):
+            answer = self.b.receive(request.message, skill)
+        self.assertEqual(answer.parts[0].text, "FIRST?")
+
+    def test_missing_exact_id_never_turns_into_an_inbox_scan(self):
+        _, request = self.a.prepare("one", "First?")
+        for mid in (None, True, 0, 2**63):
+            with (
+                self.subTest(mid=mid),
+                patch.object(
+                    self.b, "_post", return_value=dict(id=mid, duplicate=True)
+                ),
+                patch.object(a2a_mail, "handle", side_effect=AssertionError),
+                self.assertRaisesRegex(ValueError, "Invalid message ID"),
+            ):
+                self.b.receive(request.message, self.fail)
+
+    def test_snapshot_must_match_the_received_question_before_any_replay(self):
+        _, request = self.a.prepare("one", "First?")
+        self.b.receive(request.message, str.upper)
+
+        def changed(db, args):
+            self.assertEqual((args.action, args.role), ("inbox", "b"))
+            result = handle(db, args)
+            result["messages"][0]["text"] = "Changed"
+            return result
+
+        with (
+            patch.object(a2a_mail, "handle", changed),
+            self.assertRaisesRegex(ValueError, "Stored question"),
+        ):
+            self.b.receive(request.message, self.fail)
+
+    def test_snapshot_failure_does_not_run_skill_or_disclose_storage_errors(self):
+        message, _ = self.pending_request()
+        failure = sqlite3.OperationalError("private detail")
+        with (
+            patch("sqlite3.connect", side_effect=failure),
+            self.assertRaises(RuntimeError) as caught,
+        ):
+            self.b.receive(message, self.fail)
+        self.assertNotIn("private", str(caught.exception))
+        self.assertEqual(self.b.receive(message, str.lower).parts[0].text, "first?")
+
+    def pending_request(self):
+        _, request = self.a.prepare("question", "First?")
+        with self.assertRaises(ValueError):
+            self.b.receive(request.message, lambda _: "bad\nanswer")
+        [pending] = self.b.local("resume", "room", "--as", "b")["incoming"]
+        return request.message, pending["id"]
+
+    def test_replay_rejects_a_local_reply_before_reading_its_body(self):
+        message, mid = self.pending_request()
+        reply = self.b._reply(mid, "b", "local", "Local reply")
+        receiver = self.open_b()
+        read_ids = []
+
+        def observe(db, args):
+            result = handle(db, args)
+            for row in result.get("messages", []):
+                self.assertNotEqual(row["id"], reply["id"])
+                read_ids.append(row["id"])
+            return result
+
+        skill = Mock(return_value="New answer")
+        with patch.object(a2a_mail, "handle", observe), self.assertRaises(ValueError):
+            receiver.receive(message, skill)
+        self.assertEqual(read_ids, [mid])
+        skill.assert_not_called()
+        state = receiver.local("status", "room", str(mid), "--details")
+        self.assertEqual(state["reply_ids"], {"b": [reply["id"]]})
+
+    def test_replay_rejects_an_answer_key_bound_to_another_parent(self):
+        message, mid = self.pending_request()
+        other = self.b._post("a", "b", "other", "Another question")
+        key = "a2a:answer:" + message.message_id
+        self.b._reply(other["id"], "b", key, "Other answer")
+        skill = Mock(return_value="New answer")
+        with self.assertRaises(ValueError):
+            self.open_b().receive(message, skill)
+        skill.assert_not_called()
+        state = self.b.local("status", "room", str(mid), "--details")
+        self.assertEqual(state["reply_ids"], {"b": []})
+        self.assertEqual(state["recipients"], {"b": "pending"})
+
+    def test_replay_rejects_two_direct_answers_to_the_same_question(self):
+        _, request = self.a.prepare("question", "First?")
+        self.b.receive(request.message, str.upper)
+        original, _ = self.b.local("thread", "room")["messages"]
+        self.b.local(
+            "reply",
+            "room",
+            str(original["id"]),
+            "--as",
+            "b",
+            "--key",
+            "extra",
+            body="Another answer",
+        )
+        with self.assertRaises(ValueError):
+            self.open_b().receive(request.message, self.fail)
+
+    def test_retry_stops_when_receipts_cannot_be_verified(self):
+        message, mid = self.pending_request()
+        receiver = self.open_b()
+        skill = Mock(return_value="Recovered")
+
+        def unavailable(db, args):
+            if args.action == "lookup" and args.role == sender:
+                raise CliError(LOOKUP_UNAVAILABLE)
+            return handle(db, args)
+
+        for sender in ("a", "b"):
+            with (
+                self.subTest(sender=sender),
+                patch.object(a2a_mail, "handle", unavailable),
+                self.assertRaises(CliError) as error,
+            ):
+                receiver.receive(message, skill)
+            self.assertEqual(error.exception.report, LOOKUP_UNAVAILABLE)
+        skill.assert_not_called()
+        receiver.local("ack", "room", str(mid), "--as", "b")
+        answer = receiver.receive(message, skill)
+        self.assertEqual(self.open_b().receive(message, skill), answer)
+        skill.assert_called_once_with("First?")
+
+    def test_replay_rejects_inconsistent_answer_receipts_before_reading_text(self):
+        _, request = self.a.prepare("question", "First?")
+        self.b.receive(request.message, str.upper)
+        receiver = self.open_b()
+
+        def inconsistent(db, args):
+            if args.action == "inbox" and args.role == "a":
+                self.fail("Read answer text before verifying the receipt")
+            result = handle(db, args)
+            if args.action == "lookup" and not args.details:
+                return corrupted(result)
+            return result
+
+        for corrupted in (
+            lambda row: None,
+            lambda row: dict(row, id=row["id"] + 1),
+            lambda row: dict(row, recipients={"b": "pending"}),
+        ):
+            with (
+                self.subTest(corrupted=corrupted),
+                patch.object(a2a_mail, "handle", inconsistent),
+                self.assertRaises(ValueError),
+            ):
+                receiver.receive(request.message, self.fail)
 
     def test_conflicting_retries_are_rejected(self):
         mid, request = self.a.prepare("key", "Question")

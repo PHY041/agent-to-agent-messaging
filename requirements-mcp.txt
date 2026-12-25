@@ -1,0 +1,2 @@
+# Independent stdio client and mailbox server. No A2A or Poppy SDK required.
+mcp==1.30.0

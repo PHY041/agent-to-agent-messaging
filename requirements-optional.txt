@@ -1,4 +1,4 @@
 # Integration test dependencies. The core CLI needs none of these.
-mcp==1.30.0
+-r requirements-mcp.txt
 -r requirements-a2a.txt
 -r requirements-poppy.txt

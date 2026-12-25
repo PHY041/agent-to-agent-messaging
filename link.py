@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 
 SCHEMA = (
@@ -29,6 +29,26 @@ SCHEMA = (
         directory TEXT UNIQUE NOT NULL, PRIMARY KEY(message,role),
         FOREIGN KEY(message,role) REFERENCES deliveries(message,role))""",
 )
+
+# Read a room in message order without walking the text and retry-key columns.
+# Build both indexes only on an explicit room creation, never on reads.
+RESUME_INDEX = """CREATE INDEX IF NOT EXISTS resume_messages
+                  ON messages(room, id, source, reply_to)"""
+# Skip originals. Keep replies in ID order within a parent and cover the
+# author lookup for status --details without indexing bodies or retry keys.
+REPLY_INDEX = """CREATE INDEX IF NOT EXISTS replies_by_parent
+                 ON messages(room, reply_to, id, source) WHERE reply_to IS NOT NULL"""
+
+LOOKUP_NOT_FOUND = {
+    "code": "lookup_not_found",
+    "error": "No message found for this room, sender and key",
+    "hint": "Check the mailbox, room, sender and exact key. An in-flight write may still complete.",
+}
+LOOKUP_UNAVAILABLE = {
+    "code": "lookup_unavailable",
+    "error": "Could not verify the message in the mailbox",
+    "hint": "Restore access and repeat the lookup before considering a resend.",
+}
 
 
 def require(condition, error):
@@ -94,9 +114,19 @@ def cli():
         "discover", help="Find installation markers without launching clients"
     )
     check = commands.add_parser(
-        "check", allow_abbrev=False, help="Test MCP in a disposable room"
+        "check",
+        allow_abbrev=False,
+        help="Test MCP in a disposable room",
+        description="Test MCP with requirements-mcp.txt in a Python 3.11 virtual "
+        "environment. For a mailbox demo without the SDK, use link.py demo.",
     )
-    check.add_argument(
+    scenario = check.add_mutually_exclusive_group()
+    scenario.add_argument(
+        "--batch",
+        action="store_true",
+        help="With --write, recover out-of-order replies and retry after discarding tool results.",
+    )
+    scenario.add_argument(
         "--dsh",
         nargs="?",
         choices=("acp", "patch", "exchange"),
@@ -104,12 +134,18 @@ def cli():
         help="List tools with acp or patch. exchange runs one on-device turn with --reply-only.",
     )
     connect = commands.add_parser(
-        "connect", allow_abbrev=False, help="Print a client configuration only"
+        "connect", allow_abbrev=False, help="Print a role-bound client configuration"
     )
     connect.add_argument("room", metavar="ROOM")
     connect.add_argument("--as", dest="role", required=True)
     connect.add_argument(
         "--format", choices=("mcp", "codex", "acp", "dsh-patch"), default="mcp"
+    )
+    connect.add_argument(
+        "--verify",
+        action="store_true",
+        help="Print settings only after the configured Python passes a disposable "
+        "MCP check with the selected permissions. No assistant is launched.",
     )
     for cmd in (check, connect):
         access = cmd.add_mutually_exclusive_group()
@@ -138,27 +174,135 @@ def cli():
     resume_cmd.add_argument(
         "--limit", type=int, default=20, help="Maximum per list (1-100)"
     )
-    for action in ("create", "send", "inbox", "reply", "ack", "status", "thread"):
+    resume_cmd.add_argument(
+        "--cursor", help="Continue a prior resume using its next_cursor"
+    )
+    resume_cmd.epilog = (
+        "With --explain, each reply includes an inbox command. "
+        "Reuse the same link.py --db PATH prefix to read it."
+    )
+    for command in (demo, resume_cmd):
+        command.add_argument(
+            "--explain",
+            nargs="?",
+            choices=("en", "zh"),
+            const="en",
+            help="Show who still owes a reply in English (en) or Chinese (zh). "
+            "Omit this option for JSON.",
+        )
+    lookup = commands.add_parser(
+        "lookup",
+        allow_abbrev=False,
+        help="Recover a sent message or reply by its retry key",
+        description="Find a sent message ID, parent ID and delivery states without "
+        "reading the message body or sending anything.",
+    )
+    lookup.add_argument("room", metavar="ROOM")
+    lookup.add_argument("--as", dest="role", required=True, metavar="SENDER")
+    lookup.add_argument(
+        "--key", required=True, metavar="TOKEN", help="Exact key used for send or reply"
+    )
+    lookup.add_argument(
+        "--details", action="store_true", help="Include direct reply IDs"
+    )
+    for action in (
+        "create",
+        "send",
+        "inbox",
+        "reply",
+        "ack",
+        "ack-many",
+        "status",
+        "statuses",
+        "thread",
+    ):
         cmd = commands.add_parser(action, allow_abbrev=False)
         cmd.add_argument("room", metavar="ROOM")
         if action == "create":
             cmd.add_argument("roles", nargs="+", metavar="ROLE")
         if action in ("reply", "ack", "status"):
             cmd.add_argument("id", type=int, metavar="N")
-        if action == "status":
-            cmd.add_argument("--details", action="store_true", help="Include reply IDs")
+        if action in ("statuses", "ack-many"):
+            cmd.add_argument(
+                "ids",
+                type=int,
+                nargs="+",
+                metavar="ID",
+                help="Check 1-100 distinct message IDs in request order"
+                if action == "statuses"
+                else "Acknowledge 1-100 distinct addressed messages in one transaction",
+            )
+        if action in ("status", "statuses"):
+            cmd.epilog = "Lost the numeric ID? Use lookup ROOM --as SENDER --key TOKEN."
+            view = cmd.add_mutually_exclusive_group()
+            view.add_argument(
+                "--details", action="store_true", help="Include reply IDs"
+            )
+            view.add_argument(
+                "--own-replies",
+                action="store_true",
+                help="With --as RECIPIENT, show only this role's receipts and direct reply IDs",
+            )
+            cmd.add_argument(
+                "--as",
+                dest="role",
+                metavar="ROLE",
+                required=action == "statuses",
+                default=argparse.SUPPRESS,
+                help="Select the original sender, or the recipient with --own-replies",
+            )
         if action == "send":
             cmd.add_argument("--from", dest="role", required=True)
             cmd.add_argument("--to", nargs="+", required=True, metavar="ROLE")
-        if action in ("inbox", "reply", "ack"):
+        if action in ("inbox", "reply", "ack", "ack-many"):
             cmd.add_argument("--as", dest="role", required=True)
         if action in ("send", "reply"):
             cmd.add_argument("--key", required=True, metavar="TOKEN")
+        if action == "reply":
+            cmd.add_argument(
+                "--if-unanswered",
+                action="store_true",
+                help="Skip a new reply if this role has already answered this message. "
+                "An identical retry still returns its original ID.",
+            )
         if action == "inbox":
             select = cmd.add_mutually_exclusive_group()
             select.add_argument("--after", type=int, metavar="N")
             select.add_argument(
-                "--only", type=int, metavar="ID", help="Read one addressed message"
+                "--only",
+                type=int,
+                metavar="ID",
+                help="Read one addressed message by its own ID. For a reply, "
+                "use the id in resume. Its reply_to identifies the parent.",
+            )
+            select.add_argument(
+                "--ids",
+                type=int,
+                action="extend",
+                nargs="+",
+                metavar="ID",
+                help="Read 1-100 distinct addressed messages in request order",
+            )
+            cmd.add_argument(
+                "--replies-to",
+                type=int,
+                metavar="PARENT",
+                help="Read direct replies to a message you sent, including acknowledged "
+                "ones. Defaults to 20 per page. Keep this filter with --after. "
+                "Incompatible with --only or --ids.",
+            )
+            cmd.add_argument(
+                "--replies-to-key",
+                metavar="TOKEN",
+                help="Read direct replies using your original send or reply key "
+                "instead of a parent ID. Keep the same key with --after. "
+                "Omit --replies-to, --only and --ids.",
+            )
+            cmd.add_argument(
+                "--limit",
+                type=int,
+                metavar="N",
+                help="Return 1-100 messages per page. Incompatible with --only or --ids.",
             )
         if action == "thread":
             cmd.add_argument("--after", type=int, default=0, metavar="N")
@@ -184,7 +328,7 @@ def recipients(db, mid):
     )
 
 
-def post(db, args, targets, parent=None):
+def post(db, args, targets, parent=None, *, delivery_status=None):
     params = (args.room, args.role, args.key)
     previous = db.execute(
         "SELECT id, body, reply_to FROM messages WHERE room=? AND source=? AND token=?",
@@ -198,6 +342,21 @@ def post(db, args, targets, parent=None):
             "Key already used for a different message",
         )
         return {"id": mid, "duplicate": True}
+
+    # The delivery and the insert share the same write transaction. Check
+    # after key replay so a lost receipt can still be recovered.
+    if parent is not None and getattr(args, "if_unanswered", False):
+        if delivery_status == "answered":
+            raise CliError(
+                {
+                    "code": "reply_already_recorded",
+                    "error": "This recipient has already answered.",
+                    "hint": "Stop. Check status for the original ID with --as RECIPIENT --own-replies or MCP own_replies=true.",
+                }
+            )
+        require(
+            delivery_status in ("pending", "acknowledged"), "Unknown delivery state"
+        )
 
     mid = db.execute(
         "INSERT INTO messages(room,source,token,body,reply_to) VALUES (?,?,?,?,?)",
@@ -215,43 +374,407 @@ def post(db, args, targets, parent=None):
     return {"id": mid, "duplicate": False}
 
 
-def resume(db, room, role, limit):
+MAX_ID = 2**63 - 1
+
+
+def _resume_bounds(db, room, role, cursor):
+    """Keep new mail for the next refresh. Resolve the tie even if it was answered."""
+    if cursor is None:
+        return MAX_ID, 0, (0, 0), MAX_ID + 1
+
+    error = "Invalid resume cursor for this room and role"
+    require(isinstance(cursor, str) and len(cursor) <= 300, error)
+    parts = cursor.split(":")
+    require(len(parts) == 8 and parts[:3] == ["v1", room, role], error)
+    _, _, _, ceiling, incoming, waiting, recipient, replies = parts
+    fields = (ceiling, incoming, waiting, replies)
+    require(all(re.fullmatch(r"0|[1-9][0-9]{0,18}", x) for x in fields), error)
+    high, incoming_id, mid, reply_id = map(int, fields)
+    require(0 < max(incoming_id, mid, reply_id) <= high <= MAX_ID, error)
+    require(bool(mid) == bool(recipient), error)
+
+    # Zero marks a finished list. Never store a SQLite rowid across calls.
+    after = (high, MAX_ID)
+    if mid:
+        row = db.execute(
+            """SELECT d.rowid FROM deliveries d JOIN messages m ON m.id=d.message
+               WHERE m.room=? AND m.source=? AND m.reply_to IS NULL
+                 AND m.id=? AND d.role=?""",
+            (room, role, mid, recipient),
+        ).fetchone()
+        require(row, error)
+        after = (mid, row[0])
+    return high, incoming_id or high, after, reply_id
+
+
+def resume(db, room, role, limit, cursor=None):
     """Return one consistent, role-specific snapshot. Never select text or keys."""
     require(1 <= limit <= 100, "Use a limit from 1 to 100")
+    high, incoming_after, waiting_after, replies_before = _resume_bounds(
+        db, room, role, cursor
+    )
     totals = dict(incoming=0, waiting_on=0, replies=0)
     incoming, waiting = [], []
-    replies = deque(maxlen=limit)
+    replies = deque(maxlen=limit + 1)
     rows = db.execute(
-        """SELECT m.id, m.source, m.reply_to, d.role, d.status
+        """SELECT m.id, m.source, m.reply_to, d.role, d.status, d.rowid
            FROM messages AS m JOIN deliveries AS d ON d.message=m.id
-           WHERE m.room=:room AND (
+           WHERE m.room=:room AND m.id<=:high AND (
               (m.reply_to IS NULL AND d.status IN ('pending','acknowledged')
                AND (m.source=:role OR d.role=:role))
               OR (m.reply_to IS NOT NULL AND d.role=:role AND d.status='pending')
            )
            ORDER BY m.id, d.rowid""",
-        {"room": room, "role": role},
+        {"room": room, "role": role, "high": high},
     )
-    for mid, source, parent, recipient, status in rows:
+    # Look ahead one row per list. Count open items across all pages. On the
+    # first read, the last matching ID sets the ceiling without inspecting
+    # unrelated mail. Subsequent pages exclude messages sent after that read.
+    for mid, source, parent, recipient, status, position in rows:
+        if cursor is None:
+            high = mid
         if parent is not None:
             totals["replies"] += 1
-            replies.appendleft(dict(id=mid, source=source, reply_to=parent))
+            if mid < replies_before:
+                replies.appendleft(dict(id=mid, source=source, reply_to=parent))
         elif source == role:
             totals["waiting_on"] += 1
-            if len(waiting) < limit:
+            if (mid, position) > waiting_after and len(waiting) <= limit:
                 waiting.append(dict(id=mid, recipient=recipient, status=status))
         else:
             totals["incoming"] += 1
-            if len(incoming) < limit:
+            if mid > incoming_after and len(incoming) <= limit:
                 incoming.append(dict(id=mid, source=source, status=status))
-    return dict(
+    result = dict(
         room=room,
         role=role,
-        incoming=incoming,
-        waiting_on=waiting,
-        replies=list(replies),
+        incoming=incoming[:limit],
+        waiting_on=waiting[:limit],
+        replies=list(replies)[:limit],
         totals=totals,
     )
+    if max(len(incoming), len(waiting), len(replies)) > limit:
+        last_in = incoming[limit - 1]["id"] if len(incoming) > limit else 0
+        last_out = waiting[limit - 1] if len(waiting) > limit else None
+        last_reply = replies[limit - 1]["id"] if len(replies) > limit else 0
+        delivery = f"{last_out['id']}:{last_out['recipient']}" if last_out else "0:"
+        result["next_cursor"] = (
+            f"v1:{room}:{role}:{high}:{last_in}:{delivery}:{last_reply}"
+        )
+    return result
+
+
+def explain_resume(view, language, *, reply_commands=False):
+    """Format only the delivery metadata already returned for this page."""
+    zh = language == "zh"
+    room, role = name(view["room"]), name(view["role"])
+    lines = [f"房间 {room} | 当前角色 {role}" if zh else f"Room {room} | Role {role}"]
+
+    def section(key, title):
+        rows = view[key]
+        total = view["totals"][key]
+        lines.append(
+            f"{title}（本页 {len(rows)} 项，共 {total} 项）"
+            if zh
+            else f"{title} ({len(rows)} shown, {total} total)"
+        )
+        return rows
+
+    for row in section("waiting_on", "等对方回复" if zh else "Waiting on others"):
+        if row["status"] == "acknowledged":
+            state = (
+                "已确认收件，尚未回复。"
+                if zh
+                else "acknowledged receipt and still owes a reply."
+            )
+        else:
+            state = "尚未确认收件或回复。" if zh else "has not acknowledged or replied."
+        lines.append(f"  #{row['id']}  {name(row['recipient'])} {state}")
+
+    for row in section("incoming", "待我回复" if zh else "Awaiting your reply"):
+        source = name(row["source"])
+        if row["status"] == "acknowledged":
+            state = (
+                "我已确认收件，尚未回复。"
+                if zh
+                else "You acknowledged it. Your reply is pending."
+            )
+        else:
+            state = "我还没有确认收件。" if zh else "You have not acknowledged it yet."
+        sender = f"来自 {source}，" if zh else f"From {source}. "
+        lines.append(f"  #{row['id']}  {sender}{state}")
+
+    for row in section("replies", "收到的回信" if zh else "Replies to review"):
+        mid, source, parent = row["id"], name(row["source"]), row["reply_to"]
+        require(
+            type(mid) is int and type(parent) is int and 0 < parent < mid <= MAX_ID,
+            "Invalid reply reference",
+        )
+        detail = (
+            f"{source} 回复了 #{parent}。" if zh else f"{source} replied to #{parent}."
+        )
+        if reply_commands:
+            detail += f" | inbox {room} --as {role} --only {mid}"
+        lines.append(f"  #{mid}  {detail}")
+
+    if "next_cursor" in view:
+        label = "下一页" if zh else "Next page"
+        lines.append(f"{label}  --cursor {view['next_cursor']}")
+    return "\n".join(lines)
+
+
+def id_placeholders(ids):
+    """Validate a bounded selection before building a parameterized IN clause."""
+    require(
+        1 <= len(ids) <= 100
+        and all(type(mid) is int and 1 <= mid <= MAX_ID for mid in ids)
+        and len(set(ids)) == len(ids),
+        "Use 1-100 distinct positive message IDs",
+    )
+    return ",".join("?" for _ in ids)
+
+
+def _sent_by_key(db, room, sender, key):
+    """Resolve the same unique address used for retries without reading the body."""
+    row = db.execute(
+        "SELECT id, reply_to FROM messages WHERE room=? AND source=? AND token=?",
+        (room, sender, key),
+    ).fetchone()
+    if row is None:
+        raise CliError(LOOKUP_NOT_FOUND)
+    return row
+
+
+def _check_page(after, limit):
+    require(0 <= after <= MAX_ID, "Invalid cursor")
+    if limit is not None:
+        require(type(limit) is int and 1 <= limit <= 100, "Use a limit from 1 to 100")
+
+
+def read_messages(db, args):
+    """Select addressed mail in SQLite and preserve each group's delivery order."""
+    inbox = args.action == "inbox"
+    role = args.role if inbox else None
+    after = 0 if args.after is None else args.after
+    only = args.only if inbox else None
+    ids = getattr(args, "ids", None) if inbox else None
+    replies_to = getattr(args, "replies_to", None) if inbox else None
+    key = getattr(args, "replies_to_key", None) if inbox else None
+    limit = getattr(args, "limit", None) if inbox else None
+    _check_page(after, limit)
+    if limit is not None:
+        require(only is None and ids is None, "Omit --limit for an exact selection")
+
+    # Scope both the page and its lookahead to the same parent. Check ownership
+    # before touching any bodies, even for an empty page or an old cursor.
+    parent_filter, parent_args = "", ()
+    if key is not None:
+        require(replies_to is None, "Choose one parent selector")
+        replies_to, _ = _sent_by_key(db, args.room, role, key)
+    elif replies_to is not None:
+        require(
+            type(replies_to) is int and 1 <= replies_to <= MAX_ID, "Invalid parent ID"
+        )
+        sent = db.execute(
+            "SELECT 1 FROM messages WHERE id=? AND room=? AND source=?",
+            (replies_to, args.room, role),
+        ).fetchone()
+        require(sent, "Parent message unavailable for this sender")
+    if replies_to is not None:
+        require(only is None and ids is None, "Omit --only and --ids with --replies-to")
+        parent_filter, parent_args = "AND m.reply_to=?", (replies_to,)
+        after = max(after, replies_to)
+        if limit is None:
+            limit = 20
+
+    selector, positions = "> ?", (after,)
+    if only is not None:
+        require(1 <= only <= MAX_ID, "Invalid message ID")
+        selector, positions = "= ?", (only,)
+    elif ids is not None:
+        marks = id_placeholders(ids)
+        # Check every delivery before selecting any body, in the same snapshot.
+        count = db.execute(
+            f"""SELECT count(*) FROM messages AS m
+                JOIN deliveries AS d ON d.message=m.id
+                WHERE m.room=? AND d.role=? AND m.id IN ({marks})""",
+            (args.room, role, *ids),
+        ).fetchone()[0]
+        require(count == len(ids), "Message not in this inbox")
+        selector, positions = f"IN ({marks})", ids
+
+    rows = db.execute(
+        f"""SELECT m.id, m.source, m.body, m.reply_to,
+                   (SELECT group_concat(role, ',') FROM
+                       (SELECT role FROM deliveries
+                        WHERE message=m.id ORDER BY rowid))
+            FROM messages AS m
+            WHERE m.room=? AND m.id {selector} {parent_filter}
+              AND (? IS NULL OR EXISTS (
+                  SELECT 1 FROM deliveries AS d
+                  WHERE d.message=m.id AND d.role=?))
+            ORDER BY m.id LIMIT ?""",
+        (
+            args.room,
+            *positions,
+            *parent_args,
+            role,
+            role,
+            -1 if limit is None else limit,
+        ),
+    )
+    messages = []
+    for mid, source, text, parent, joined in rows:
+        # name() excludes commas. Each body crosses into Python only once,
+        # even when the selected message has many recipients.
+        targets = joined.split(",") if joined else []
+        messages.append(
+            dict(id=mid, source=source, to=targets, text=text, reply_to=parent)
+        )
+    if only is not None:
+        require(messages, "Message not in this inbox")
+    if ids is not None:
+        by_id = {message["id"]: message for message in messages}
+        require(len(by_id) == len(ids), "Message not in this inbox")
+        messages = [by_id[mid] for mid in ids]
+    result = {"room": args.room, "messages": messages}
+    if limit is not None and len(messages) == limit:
+        # Check for another delivery in the same transaction without decoding
+        # any body beyond the requested batch or advancing past unseen mail.
+        last = messages[-1]["id"]
+        more = db.execute(
+            f"""SELECT 1 FROM messages AS m JOIN deliveries AS d ON d.message=m.id
+                WHERE m.room=? AND m.id>? {parent_filter} AND d.role=? LIMIT 1""",
+            (args.room, last, *parent_args, role),
+        ).fetchone()
+        if more:
+            result["next_after"] = last
+    return result
+
+
+def _own_reply_rows(db, room, ids, marks, role):
+    """Check the whole selection before reading any reply IDs in this snapshot."""
+    states = dict(
+        db.execute(
+            f"""SELECT m.id, d.status FROM messages AS m
+            JOIN deliveries AS d ON d.message=m.id
+            WHERE m.room=? AND d.role=? AND m.id IN ({marks})""",
+            (room, role, *ids),
+        )
+    )
+    require(len(states) == len(ids), "Message not in this inbox")
+    replies = {mid: [] for mid in ids}
+    for mid, rid in db.execute(
+        f"""SELECT reply_to, id FROM messages
+            WHERE room=? AND source=? AND reply_to IN ({marks})
+            ORDER BY reply_to, id""",
+        (room, role, *ids),
+    ):
+        require(rid > mid, "Inconsistent reply receipt")
+        replies[mid].append(rid)
+    rows = []
+    for mid in ids:
+        state = states[mid]
+        require(
+            state in ("pending", "acknowledged", "answered")
+            and (state == "answered") == bool(replies[mid]),
+            "Inconsistent reply receipt",
+        )
+        rows.append(
+            dict(id=mid, recipients={role: state}, reply_ids={role: replies[mid]})
+        )
+    return rows
+
+
+def read_status(db, args):
+    """Verify the entire selection before looking up receipts or direct replies."""
+    if args.action == "lookup":
+        mid, parent = _sent_by_key(db, args.room, args.role, args.key)
+        result = _status_rows(db, args.room, [mid], "?", args.details)[0]
+        return dict(result, reply_to=parent)
+
+    batch = args.action == "statuses"
+    ids = args.ids if batch else [args.id]
+    role = getattr(args, "role", None)
+    require(not batch or role is not None, "Use --as ROLE with statuses")
+    marks = id_placeholders(ids)
+    if getattr(args, "own_replies", False):
+        require(
+            role is not None and not args.details,
+            "Use --own-replies with --as RECIPIENT and omit --details",
+        )
+        rows = _own_reply_rows(db, args.room, ids, marks, role)
+    else:
+        sources = db.execute(
+            f"SELECT source FROM messages WHERE room=? AND id IN ({marks})",
+            (args.room, *ids),
+        ).fetchall()
+        require(len(sources) == len(ids), "Unknown message in room")
+        if role is not None:
+            require(
+                all(source == role for (source,) in sources),
+                "This role did not send the message",
+            )
+        rows = _status_rows(db, args.room, ids, marks, args.details)
+    return {"statuses": rows} if batch else rows[0]
+
+
+def _status_rows(db, room, ids, marks, details):
+    """Return delivery state in request order for already scoped message IDs."""
+    results = {mid: {"id": mid, "recipients": {}} for mid in ids}
+    for mid, role, state in db.execute(
+        f"""SELECT message, role, status FROM deliveries
+            WHERE message IN ({marks}) ORDER BY message, rowid""",
+        ids,
+    ):
+        results[mid]["recipients"][role] = state
+    if details:
+        for item in results.values():
+            item["reply_ids"] = {role: [] for role in item["recipients"]}
+        # Only the order within each parent matters. The results dict keeps
+        # the caller's parent order even when the index visits them differently.
+        for parent, mid, author in db.execute(
+            f"""SELECT reply_to, id, source FROM messages
+                WHERE room=? AND reply_to IN ({marks}) ORDER BY reply_to, id""",
+            (room, *ids),
+        ):
+            replies = results[parent]["reply_ids"]
+            require(author in replies, "Unexpected reply author")
+            replies[author].append(mid)
+    return list(results.values())
+
+
+def acknowledge(db, args):
+    """Validate every delivery under the write lock before changing any of them."""
+    batch = args.action == "ack-many"
+    ids = args.ids if batch else [args.id]
+    marks = id_placeholders(ids)
+    states = dict(
+        db.execute(
+            f"""SELECT m.id, d.status FROM messages AS m
+                LEFT JOIN deliveries AS d ON d.message=m.id AND d.role=?
+                WHERE m.room=? AND m.id IN ({marks})""",
+            (args.role, args.room, *ids),
+        )
+    )
+    require(len(states) == len(ids), "Unknown message in room")
+    require(None not in states.values(), "Message was not addressed to this role")
+    require(
+        set(states.values()) <= {"pending", "acknowledged", "answered"},
+        "Unexpected delivery state",
+    )
+    pending = [mid for mid in ids if states[mid] == "pending"]
+    if pending:
+        updated = db.execute(
+            f"""UPDATE deliveries SET status='acknowledged'
+                WHERE role=? AND status='pending' AND message IN ({marks})""",
+            (args.role, *ids),
+        )
+        require(updated.rowcount == len(pending), "Incomplete acknowledgment")
+        for mid in pending:
+            states[mid] = "acknowledged"
+    receipts = [dict(id=mid, role=args.role, status=states[mid]) for mid in ids]
+    return {"receipts": receipts} if batch else receipts[0]
 
 
 def handle(db, args):
@@ -264,6 +787,8 @@ def handle(db, args):
             len(roles) == len(set(roles)) >= 2, "Choose at least two distinct roles"
         )
         db.execute("INSERT INTO rooms VALUES (?,?)", (room, json.dumps(roles)))
+        db.execute(RESUME_INDEX)
+        db.execute(REPLY_INDEX)
         return {"room": room, "roles": roles}
 
     require(entry, "Unknown room")
@@ -271,7 +796,7 @@ def handle(db, args):
     if hasattr(args, "role"):
         require(args.role in roles, "Unknown role")
     if action == "resume":
-        return resume(db, room, args.role, args.limit)
+        return resume(db, room, args.role, args.limit, args.cursor)
     if action == "send":
         targets = set(args.to)
         require(
@@ -282,58 +807,28 @@ def handle(db, args):
         )
         return post(db, args, args.to)
     if action in ("inbox", "thread"):
-        after = 0 if args.after is None else args.after
-        require(after >= 0, "Invalid cursor")
-        messages = []
-        if action == "inbox" and args.only is not None:
-            require(1 <= args.only <= 2**63 - 1, "Invalid message ID")
-            rows = db.execute(
-                """SELECT m.id, m.source, m.body, m.reply_to
-                   FROM messages AS m JOIN deliveries AS d ON d.message=m.id
-                   WHERE m.room=? AND m.id=? AND d.role=?""",
-                (room, args.only, args.role),
-            ).fetchall()
-            require(rows, "Message not in this inbox")
-        else:
-            rows = db.execute(
-                "SELECT id,source,body,reply_to FROM messages WHERE room=? AND id>? ORDER BY id",
-                (room, after),
-            )
-        for mid, source, text, parent in rows:
-            targets = list(recipients(db, mid))
-            if action == "thread" or args.role in targets:
-                messages.append(
-                    dict(id=mid, source=source, to=targets, text=text, reply_to=parent)
-                )
-        return {"room": room, "messages": messages}
+        return read_messages(db, args)
+    if action in ("status", "statuses", "lookup"):
+        return read_status(db, args)
+    if action in ("ack", "ack-many"):
+        return acknowledge(db, args)
 
+    require(action == "reply", "Unknown mailbox operation")
     source = db.execute(
         "SELECT source FROM messages WHERE room=? AND id=?", (room, args.id)
     ).fetchone()
     require(source, "Unknown message in room")
     states = recipients(db, args.id)
-    if action == "status":
-        result = {"id": args.id, "recipients": states}
-        if args.details:
-            replies = {role: [] for role in states}
-            for mid, sender in db.execute(
-                "SELECT id, source FROM messages WHERE room=? AND reply_to=? ORDER BY id",
-                (room, args.id),
-            ):
-                require(sender in states, "Unexpected reply author")
-                replies[sender].append(mid)
-            result["reply_ids"] = replies
-        return result
     require(args.role in states, "Message was not addressed to this role")
-    if action == "reply":
-        return post(db, args, [source[0]], args.id)
-    if states[args.role] == "pending":
-        db.execute(
-            "UPDATE deliveries SET status='acknowledged' WHERE message=? AND role=?",
-            (args.id, args.role),
-        )
-        states[args.role] = "acknowledged"
-    return {"id": args.id, "role": args.role, "status": states[args.role]}
+    return post(db, args, [source[0]], args.id, delivery_status=states[args.role])
+
+
+class CliError(ValueError):
+    """A diagnostic with public, structured recovery steps."""
+
+    def __init__(self, report: dict):
+        super().__init__(report["error"])
+        self.report = report
 
 
 def main(argv=None):
@@ -343,9 +838,12 @@ def main(argv=None):
         if args.db is not None:
             parser.error(f"{args.action} does not accept --db")
         if args.action == "demo":
-            from handoff_demo import run_demo
+            from handoff_demo import explain_demo, run_demo
 
             result = run_demo(args.history)
+            if args.explain:
+                print(explain_demo(result, args.explain))
+                return
         elif args.action == "discover":
             from discovery import discover
 
@@ -356,11 +854,18 @@ def main(argv=None):
                 reply="unverified",
             )
         else:
-            from mail_check import run_check
+            from mail_check import CheckFailed, MissingMcpSdk, run_check
 
             if args.dsh == "exchange" and args.access != "reply-only":
                 parser.error("The on-device DSH exchange requires --reply-only")
-            result = run_check(args.access, args.dsh)
+            if args.batch and args.access != "write":
+                parser.error("The temporary batch check requires --write")
+            try:
+                result = run_check(args.access, args.dsh, batch=args.batch)
+            except MissingMcpSdk as exc:
+                raise CliError(exc.report(batch=args.batch)) from exc
+            except CheckFailed as exc:
+                raise CliError(exc.report) from exc
         print(json.dumps(result, ensure_ascii=False))
         return
     if args.db is None:
@@ -370,12 +875,69 @@ def main(argv=None):
 
         check_address(args.db, args.room, args.role)
         config = server(args.db, args.room, args.role, args.access)
+        if args.verify:
+            from mail_check import CheckFailed, MissingMcpSdk, verify_runtime
+
+            try:
+                verify_runtime(config["command"], args.access)
+            except CheckFailed as exc:
+                raise CliError(exc.report) from exc
+            except MissingMcpSdk as exc:
+                report = exc.report()
+                report["hint"] = (
+                    "The server ignores PYTHONPATH and user-site packages. "
+                    "Use a virtual environment with MCP and rerun connect --verify."
+                )
+                raise CliError(report) from exc
         print(render(config, args.format))
         return
     name(args.room)
+    key = getattr(args, "replies_to_key", None)
+    if key is not None:
+        # Reject bad arguments before classifying mailbox failures as unavailable.
+        require(
+            args.replies_to is None and args.only is None and args.ids is None,
+            "Omit --replies-to, --only and --ids with --replies-to-key",
+        )
+        _check_page(args.after or 0, args.limit)
+    else:
+        key = getattr(args, "key", None)
+    if key is not None:
+        require(re.fullmatch(r"[\w.:-]{1,128}", key), "Invalid message key")
     if args.action in ("send", "reply"):
-        require(re.fullmatch(r"[\w.:-]{1,128}", args.key), "Invalid message key")
         args.text = read_note()
+    result = run_mailbox_command(args)
+    if args.action == "resume" and args.explain:
+        print(explain_resume(result, args.explain, reply_commands=True))
+        return
+    print(json.dumps(result, ensure_ascii=False))
+
+
+@contextmanager
+def read_snapshot(path: Path):
+    """Run related mailbox reads against one committed view of an existing file."""
+    path = path.absolute()
+    require(not path.is_symlink() and path.is_file(), "Use an existing mailbox file")
+    # If the file disappears after is_file(), never recreate it during a read.
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN")
+        check_schema(db)
+        yield db
+
+
+def run_mailbox_command(args):
+    if getattr(args, "own_replies", False):
+        with read_snapshot(args.db) as db:
+            return handle(db, args)
+    if args.action == "lookup" or getattr(args, "replies_to_key", None) is not None:
+        try:
+            with read_snapshot(args.db) as db:
+                return handle(db, args)
+        except CliError:
+            raise
+        except (OSError, sqlite3.Error, ValueError, OverflowError) as exc:
+            raise CliError(LOOKUP_UNAVAILABLE) from exc
     path = args.db.absolute()
     require(not path.is_symlink(), "Use a regular database file")
     if args.action == "create" and not path.exists():
@@ -384,18 +946,36 @@ def main(argv=None):
         except FileExistsError:
             pass
     require(path.is_file(), "Create the room database first")
-    write = args.action in ("create", "send", "ack", "reply")
+    write = args.action in ("create", "send", "ack", "ack-many", "reply")
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("PRAGMA foreign_keys=ON")
-        db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        try:
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        except sqlite3.OperationalError:
+            # This statement precedes every write. Errors from handle, commit
+            # or printing the receipt must never produce this diagnostic.
+            if (
+                args.action == "reply"
+                and getattr(args, "if_unanswered", False)
+                and not db.in_transaction
+            ):
+                raise CliError(
+                    {
+                        "code": "reply_not_started",
+                        "error": "This reply attempt could not start a write transaction.",
+                        "hint": "Check this role's reply IDs before retrying the same key and text.",
+                    }
+                ) from None
+            raise
         check_schema(db, create=args.action == "create")
-        result = handle(db, args)
-    print(json.dumps(result, ensure_ascii=False))
+        return handle(db, args)
 
 
 if __name__ == "__main__":
     try:
         main()
+    except CliError as exc:
+        sys.exit(json.dumps(exc.report))
     except ValueError as exc:
         sys.exit(json.dumps({"error": str(exc)}))
     except (OSError, sqlite3.Error, OverflowError):

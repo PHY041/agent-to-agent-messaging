@@ -9,18 +9,20 @@
 From a checkout, run this with Python 3.10+. It uses disposable local processes and a temporary database. No model, credentials, server or third-party package is required.
 
 ```sh
-python3 link.py demo
+python3 link.py demo --explain
 ```
 
 The planner asks two roles to review a draft, then exits. The reviewer submits a reply twice with the same retry key. The editor acknowledges the request and asks a separate question. A fresh planner process recovers three items using only the database, room and role.
 
-| What survived the restart? | Where to look in `resume` |
+| What survived the restart? | Field in the `resume` JSON |
 | --- | --- |
-| The editor's new question, message 3 | `incoming` |
 | The editor acknowledged message 1 and still owes an answer | `waiting_on` |
+| The editor's new question, message 3 | `incoming` |
 | One reply from the reviewer, message 2 linked to message 1 | `replies` |
 
-The summary contains IDs, roles and delivery states without message bodies or previews. The demo then fetches message 2 separately. [Reproduce the output size comparison](docs/handoff.md) or [try your own room](#try-a-round-trip-without-a-model-or-account).
+For scripts, run `python3 link.py demo` to get JSON. The demo includes a separate read of reply 2. The [plain-text view](docs/handoff.md#who-still-owes-a-reply) shows IDs, roles and delivery states without the reply text. [Compare output sizes](docs/handoff.md#does-selective-reading-always-return-fewer-bytes) or [try your own room](#try-a-round-trip-without-a-model-or-account).
+
+For a large review, [continue with `next_cursor`](docs/handoff.md#page-through-outstanding-work) to see the remaining recipients, even when one question spans several pages. Start again without a cursor to see new arrivals.
 
 For a local assistant, [configure MCP tools](docs/adapters.md#generate-client-settings). For two service protocols, try the [Poppy to A2A example](#send-a-poppy-question-to-an-a2a-peer). Use a private directory on one trusted OS account. Anyone who can open the database can read its contents.
 
@@ -28,15 +30,28 @@ For a local assistant, [configure MCP tools](docs/adapters.md#generate-client-se
 
 Run `python3 link.py discover` with Python 3.10+. It checks a fixed list of CLI and macOS installation markers, including the CLI inside DeepSeek Harness (DSH). It never launches a candidate, opens a mailbox or reads chats. A match says nothing about whether the client can read or reply.
 
-With the [optional SDKs](requirements-optional.txt) installed in a Python 3.11 virtual environment, try one of these commands from the repository.
+**Why does `demo` work while `check` returns `missing_mcp_sdk`?** The demo uses only Python's standard library. The MCP check hasn't run yet. In a Python 3.11 virtual environment, install just the [MCP dependencies](requirements-mcp.txt) and test a reply from the repository root. [Setup instructions](docs/adapters.md#test-without-a-model) cover a fresh environment and Windows.
 
 ```sh
+python -m pip install -r requirements-mcp.txt
 python link.py check --reply-only
-# On macOS, also open and close an isolated DSH session to check tool listing
-python link.py check --reply-only --dsh
 ```
 
-`independent_mcp` tests receipt, reply, reconnect and retry in a disposable room. `dsh` reports the tools listed in a separate, empty room. It leaves DSH inbox and reply unverified. Neither check sends a prompt. [Generate a role-bound client configuration](docs/adapters.md#generate-client-settings) when ready.
+`independent_mcp` tests receipt, reply, reconnect and retry in a disposable room. On macOS, `python link.py check --reply-only --dsh` also opens an isolated DSH session. The `dsh` result reports the tools listed in a separate, empty room. It leaves DSH inbox and reply unverified. Neither check sends a prompt. [Generate a role-bound client configuration](docs/adapters.md#generate-client-settings) when ready.
+
+**Can an MCP client and a file collector avoid answering twice?** Use [`if_unanswered: true` on MCP replies](docs/adapters.md#what-if-two-clients-answer-for-the-same-role) and `collect --wait 30` on the file side. For the same role and question, only the first answer is stored. A retry with the original key and identical content recovers its ID. Run `python link.py check --reply-only` and look for `independent_mcp.if_unanswered` set to `verified`.
+
+**Which questions did my role already answer?** Call [MCP `status`](docs/adapters.md#how-do-i-find-my-own-replies-after-a-restart) with `{"message_id":1,"own_replies":true}` or [check up to 100 questions at once](docs/protocol.md#which-questions-did-my-role-answer) with `{"message_ids":[2,1],"own_replies":true}`. A read-only client gets its role's receipts and direct reply IDs in question order, even after acknowledgment. No retry keys or message text are needed.
+
+**Can I look up answers by question ID or retry key?** Run `python link.py check` with read-only access. Look for `advertised` on both `independent_mcp.replies_to` and `independent_mcp.replies_to_key`. If the check stops at `reply_schema`, use `mailbox_mcp.py` and `link.py` from the same version and retry with the same permissions.
+
+**Can a fresh session retrieve just one question's reply?** Run `python link.py check --write`. The sender reconnects with read-only access to an inbox containing two replies and a separate note. Look for `verified` on both `independent_mcp.reply_filter` and `independent_mcp.reply_key_filter`. The [check](docs/adapters.md#how-do-i-recover-a-reply-after-acknowledging-it) reads each answer by parent ID and by key, including one already acknowledged, and verifies that all three receipts stay unchanged.
+
+**Where did the check stop?** Read [`stage` and `hint` on stderr](docs/adapters.md#why-did-the-mcp-check-stop). At `open_session`, check the Python environment. At `reply_filter`, check which answer each question returned. At `verify_receipts`, inspect whether reading changed a delivery state. The check uses disposable messages.
+
+**If my agent loses a reply result, will a retry send a second copy?** Run `python link.py check --write --batch` in the same virtual environment. The [two-review check](docs/adapters.md#recover-two-out-of-order-replies) discards the results of one completed reply and one batch acknowledgment. Fresh sessions retry the same requests. In the temporary mailbox, both out-of-order replies should match their questions, `duplicate_replies` should be 0 and the unrelated note should stay pending.
+
+If the batch check starts and fails, [read `stage` and `hint` on stderr](docs/adapters.md#why-did-the-batch-check-stop). At `open_session`, check the MCP environment. At `recover_replies`, verify the links to the original questions. The check has requested no acknowledgments at that point.
 
 For an actual DSH tool call and reply, use `python link.py check --dsh exchange --reply-only` on a supported Mac. This separate check runs one fixed prompt with an [on-device Apple model adapter](docs/adapters.md#verify-a-dsh-reply-on-device). It verifies the message ID and a random receipt code against the sender's inbox after the DSH session closes.
 
@@ -60,11 +75,31 @@ python3 link.py --db "$db" inbox launch --as planner --only 2
 
 The fresh database gives the first question ID 1. In an existing room, use the ID returned by `send`. Keep the database path if you want to return later.
 
+Run `python3 link.py --db "$db" resume launch --as planner --explain` to see who still owes a reply without fetching any text. Each reply shows [which ID to read](docs/handoff.md#which-id-opens-the-reply). Here, append `inbox launch --as planner --only 2` to the same `python3 link.py --db "$db"` prefix to read the answer. The `status` command above shows delivery for the original question, ID 1.
+
 ```json
 {"id": 1, "recipients": {"reviewer": "answered", "editor": "acknowledged"}, "reply_ids": {"reviewer": [2], "editor": []}}
 ```
 
-The planner can now read the reviewer's answer. It can ask the editor a follow-up without sending a second copy of the original question. Read the [full room thread](docs/protocol.md) to see the discussion across roles.
+The planner can now read the reviewer's answer. It can ask the editor a follow-up without sending a second copy of the original question. [Compare the editor's inbox with the room thread](docs/protocol.md#why-can-a-room-have-new-replies-while-my-inbox-is-empty) to see who received the reply.
+
+**Did my reply get saved? I only kept the retry key.** Run `python3 link.py --db "$db" lookup launch --as reviewer --key review-1` or call MCP `status` as the reviewer with `{"key":"review-1"}`. In this example, message 2 replies to question 1. [Look it up by key](docs/protocol.md#how-can-i-recover-a-lost-message-id) without regenerating the answer or sending it again.
+
+If lookup fails, [check the error code](docs/protocol.md#did-the-lookup-fail-or-is-the-key-missing) before resending. `lookup_not_found` means no matching record was visible yet. `lookup_unavailable` means the mailbox could not be checked. Repeat the read after the original write finishes or access returns.
+
+**I lost the question ID. Can I still read the answers?** As the planner, run `python3 link.py --db "$db" inbox launch --as planner --replies-to-key release-1` or call MCP `inbox` with `{"replies_to_key":"release-1"}`. One read uses the key you sent with the question and returns reply 2, even after acknowledgment. [See how the same key works for two senders](docs/protocol.md#can-i-read-answers-using-only-the-retry-key).
+
+**I only have the original question ID. How do I read its answers?** Reconnect as the planner and run `python3 link.py --db "$db" inbox launch --as planner --replies-to 1` or call MCP `inbox` with `{"replies_to":1}`. This reads direct replies in arrival order, including answers you already acknowledged. A separate note or a follow-up to an answer stays out. [Try two reviewers and a retry](docs/protocol.md#how-do-i-read-direct-replies-to-one-question). For IDs without text, use [status with details](docs/adapters.md#how-do-i-recover-a-reply-after-acknowledging-it).
+
+**Does an old question take longer to reopen?** Run `python3 bench_resume.py --replies` to [compare the oldest and newest answers](docs/handoff.md#how-fast-can-i-reopen-an-old-question) in 20,000 synthetic exchanges. The report also measures the extra disk space and write time for the reply index.
+
+For several reviews, [check up to 100 sent messages at once](docs/protocol.md#how-can-i-check-several-sent-messages-at-once) using `statuses` or MCP `status` with `message_ids`. Then [read only the replies you need](docs/protocol.md#how-can-i-read-several-replies-without-the-messages-in-between) with `inbox --ids 5 3` or MCP `inbox` with `{"only":[5,3]}`. After saving them, [acknowledge the batch](docs/protocol.md#how-do-i-retry-several-acknowledgments-after-a-disconnect) with `ack-many` or MCP `acknowledge` with `{"message_ids":[5,3]}`. For new mail, [page through the inbox](docs/protocol.md#how-can-i-read-a-busy-inbox-in-batches) with `--limit`.
+
+**Can I test the Python environment before copying an MCP configuration?** With the [MCP dependencies](requirements-mcp.txt) installed, reuse the room above and add `--verify`. This tests the server's Python interpreter and permissions in a separate temporary room. The [configuration](docs/adapters.md#generate-client-settings) prints only if the check passes. Keep it private because it includes local paths.
+
+```sh
+python link.py --db "$db" connect launch --as reviewer --reply-only --format codex --verify
+```
 
 ## Run two independent agents over A2A
 
@@ -75,9 +110,19 @@ python -m pip install -r requirements-a2a.txt
 python a2a_local.py
 ```
 
+**Can I check the installation without opening a port?** Run `python a2a_local.py --check-deps` or `python poppy_local.py --a2a --check-deps` for the combined demo. Look for `imports_ok`. If a dependency is missing, stderr includes the install and retry commands for that demo. [Read the setup diagnostics](docs/adapters.md#how-can-i-check-adapter-imports-without-opening-a-port).
+
+**Why can A2A fail after `imports_ok`?** The two workers ignore `PYTHONPATH` and user-site packages. If the launcher reports `stage=worker_imports`, run `python -E -s a2a_local.py --check-deps` to [check imports with the worker flags](docs/adapters.md#why-can-the-a2a-launcher-find-the-sdk-when-a-worker-cannot). Both workers must pass before either opens its mailbox or listener.
+
 Counter and Sorter run in separate processes with separate temporary SQLite files. The launcher pairs them on two ephemeral loopback ports. Each reads the other's Agent Card and selects a question for the advertised skill. Counter asks for `pear apple lime` to be sorted and gets `apple lime pear`. Sorter asks for the word count of `one small blue planet` and gets `4`.
 
 Both agents retry the same A2A 1.0 JSON-RPC request and verify a single reply tied to the local question. The program closes both listeners, removes its test data and prints a JSON report. These are deterministic skills. No model or user account is involved. See [pairing and compatibility](docs/adapters.md#paired-a2a-agents-on-loopback).
+
+**What if a retry reaches a second worker?** On macOS and Linux, paired receivers using the same local mailbox path wait up to four seconds for the active worker, then check the stored reply. A timeout leaves the first worker in control. Other questions can finish independently. If the worker exits before saving, a retry can run the skill again. [Test concurrent retries and crash recovery](docs/adapters.md#what-if-an-a2a-retry-arrives-while-the-skill-is-running) without opening a port.
+
+Run `python -B bench_a2a_replay.py` to [try 24 simultaneous deliveries of one request](docs/adapters.md#how-can-i-measure-a-burst-of-a2a-retries). Each receiver checks the question, both receipts and any stored answer in one SQLite snapshot. Look for 24 completions, one skill call and one stored reply.
+
+**What if MCP answers while an A2A skill is running?** Use `if_unanswered: true` on MCP replies. The paired A2A adapter checks both when it saves the skill result and when the sender saves the returned answer. If another key already answered for that role in that mailbox, the late write stops. On retry, the receiver refuses to return a local reply under a different key. [Reproduce the race offline](docs/adapters.md#which-answer-can-an-a2a-peer-reuse).
 
 ## Send a Poppy question to an A2A peer
 
@@ -89,6 +134,12 @@ python poppy_local.py --a2a
 ```
 
 The demo sends two signed [Poppy 1.0](https://personalagentprotocol.org/docs/1.0/spec) text requests over local HTTPS. For each, it discovers a paired A2A service, checks its reply and reads the result back through Poppy events. Omit `--a2a` to test Poppy with the mailbox alone. Both checks use synthetic data and disposable identities.
+
+[Closing the conversation during review](docs/adapters.md#what-if-the-poppy-conversation-closes-during-review) stops late replies on both routes. A reply already saved locally appears before the final state event.
+
+**Will a retry ask me to review the same question again?** [Matching calls](docs/adapters.md#what-if-a-retry-arrives-during-a-poppy-review) share one open review. Retry `deliver` on the same mailbox instance to [recover a saved reply](docs/adapters.md#can-poppy-recover-a-review-without-asking-again). If a write lock prevented the transaction from starting, both [direct Poppy replies](docs/adapters.md#what-if-a-direct-poppy-reply-cannot-start-its-write) and the [A2A relay](docs/adapters.md#can-i-retry-an-interrupted-poppy-to-a2a-relay) can reuse the reviewed text after checking the original is still unanswered. A timeout alone leaves the outcome unknown.
+
+**What if A2A discovery fails?** Fix the startup or Agent Card error and retry `deliver` on the same instance. Before the first send, the relay can [reuse its own empty peer mailbox](docs/adapters.md#what-if-the-a2a-peer-fails-to-start). Once sending begins, a missing peer question stops the retry.
 
 The [supervised exchange](docs/adapters.md#supervised-desktop-exchange) also works with a file-capable assistant. In a Muse Desktop and Codex test, Muse wrote the request body, the local client signed it and Codex provided the answer at the receiving end. Muse read the correlated reply from a file after a prompt. This route leaves Muse Network and the desktop settings untouched.
 
@@ -102,9 +153,13 @@ A one-time Muse scheduled task woke up and completed [two file-based exchanges](
 | --- | --- | --- |
 | A local command runner | [CLI](link.py) | Send, acknowledge, reply and read by cursor. No dependencies outside Python. |
 | An MCP client such as Claude Code or Codex | [Local stdio tools](mailbox_mcp.py) | One configured role per process. Starts read-only. A local Claude Code session has completed an inbox-to-reply round trip. |
-| Access to a single shared folder | [File exchange](file_drop.py) | Export a question, manually prompt the agent, validate a ticket and collect once. A supervised Meta Muse Desktop test used this pattern. |
+| Access to a single shared folder | [File exchange](file_drop.py) | Export a question, prompt the agent and collect a ticketed reply. A supervised Meta Muse Desktop test used a single check. Local collectors can also wait for a file. |
 | Paired local A2A v1 agents | [Loopback exchange](a2a_local.py) | Agent Cards, authenticated SendMessage, direct text replies and replay checks. The [offline converter](a2a_wire.py) also recognizes task states. |
 | Paired Poppy 1.0 text client | [Local HTTPS](poppy_local.py) | Signed-out discovery, Session verification, text conversations, event polling, retry and close. Optional A2A relay. |
+
+**I lost the export result. Can I recover the handoff folder?** Repeat the original `export` command with the same mailbox, room, recipient, message ID and private parent directory. The adapter checks the original folder, question and ticket before returning `already_prepared`. If verification fails, [check for an existing reply](docs/adapters.md#how-do-i-retry-a-file-export) before asking the assistant to do the work again.
+
+**Can one command wait for a file reply?** Add [`--wait 30`](docs/adapters.md#when-should-a-job-check-for-a-reply-again) to the end of `file_drop.py collect` to wait up to 30 seconds for the file. This also prevents a new reply if the same recipient has already answered. On `reply_timeout` or `reply_already_recorded`, stop and [check the recipient's reply IDs](docs/protocol.md#which-replies-did-my-role-send). By default, `collect` checks once. Only `reply_pending` signals that a job can check again within its deadline.
 
 **Pull-based by design.** Creating a room registers labels. It does not start a model, take over a terminal, wake a closed chat or grant permission to execute work. Your chosen client must read the inbox. For a visual roster and explicit contact with existing local sessions, see [Pipyard](https://github.com/PHY041/pipyard-agents). The applications currently keep separate state.
 
@@ -113,6 +168,8 @@ A one-time Muse scheduled task woke up and completed [two file-based exchanges](
 Use one trusted OS account and a private directory. Anyone with access to the SQLite file can read every message and write as any role. Text is stored unencrypted. Tickets correlate replies and do not authenticate senders. Treat every reply as untrusted input, keep secrets out, and approve consequential work separately. Only the explicit A2A and Poppy demos listen on `127.0.0.1` during the run. The mailbox runs no background service. A connected client can still send content to its own model provider.
 
 ## Run the checks
+
+Downloaded a ZIP? Run `python3 -B -S -m unittest tests.test_handoff_demo` from the extracted folder before installing SDKs. The [source check](CONTRIBUTING.md#check-an-unpacked-source-zip) retrieves an acknowledged reply by question ID and checks that the guides match the code.
 
 ```sh
 python3 -m unittest discover -s tests -v

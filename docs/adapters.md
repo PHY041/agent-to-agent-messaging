@@ -10,19 +10,130 @@ Each item in `assistants` has a stable catalog `id`, a label, an `installed` fla
 
 ## Test without a model
 
-Use Python 3.11 in a virtual environment with `python -m pip install -r requirements-optional.txt`. Run from the repository. Each check creates and removes temporary storage and uses stdio only.
+Run from the repository root. Each independent check creates and removes temporary storage and uses stdio only. With an active Python 3.11 virtual environment, install [the MCP dependencies](../requirements-mcp.txt) using `python -m pip install -r requirements-mcp.txt`. Skip installation if the environment already has [all optional dependencies](../requirements-optional.txt).
+
+For a fresh environment on macOS or Linux, use an unused `.venv` directory.
+
+```sh
+python3.11 -m venv .venv
+./.venv/bin/python -m pip install -r requirements-mcp.txt
+./.venv/bin/python link.py check --reply-only
+```
+
+On Windows with PowerShell and the Python launcher, use these commands instead.
+
+```powershell
+py -3.11 -m venv .venv
+./.venv/Scripts/python.exe -m pip install -r requirements-mcp.txt
+./.venv/Scripts/python.exe link.py check --reply-only
+```
+
+If the current Python cannot find `mcp`, `check` exits with status 1 and writes one JSON object to stderr. The fields `code=missing_mcp_sdk` and `check=not_run` indicate that neither the mailbox nor an assistant was opened. The suggested `setup` commands and `mcp_check` are for manual use. The latter keeps your requested access and omits any DSH launch. The separate `mailbox_demo` needs no SDK and tests only the CLI. A check that starts and fails has a different error.
+
+Use the same interpreter for the following commands and for `connect`. Substitute the virtual environment's Python path for `python` if you haven't activated it.
 
 | Command | Evidence on success |
 | --- | --- |
-| `python link.py check` | An independent MCP client reads a synthetic note. The delivery stays pending. |
-| `python link.py check --reply-only` | The client also acknowledges and replies. A fresh process retries the same key, and the sender receives one reply referencing the question. |
-| `python link.py check --write` | The original sender also uses MCP to send and retry the question. |
+| `python link.py check` | A read-only MCP client inspects the `inbox` arguments and reads a synthetic note. The delivery stays pending. |
+| `python link.py check --reply-only` | The client also acknowledges and replies. A fresh process recovers the same reply ID, then tries another key with [`if_unanswered`](#what-if-two-clients-answer-for-the-same-role). The sender receives one reply. |
+| `python link.py check --write` | The sender sends and retries a question, then reconnects with read-only access. Look for `verified` under `reply_lookup`, `reply_filter` and `reply_key_filter`. [See what each result verifies](#how-do-i-recover-a-reply-after-acknowledging-it). |
+| `python link.py check --write --batch` | [Recover two replies after a restart](#recover-two-out-of-order-replies), retry a reply and both receipts, and check that an intervening note remains pending. |
 
-On macOS, **only if you trust the local DSH installation**, add `--dsh acp` (or `--dsh`) to check the ACP `mcpServers` route. Use `--dsh patch` to check the YAML route. Both use the fixed launcher inside `/Applications/DeepSeek Harness.app`. PATH matches and per-user bundles are never launched. This check assumes a trusted local installation and does not verify the vendor signature.
+The first three commands check for two optional `inbox` arguments, an integer `replies_to` and a string `replies_to_key`. Look for `advertised` on both `independent_mcp.replies_to` and `independent_mcp.replies_to_key`. Read-only and reply-only checks stop short of testing the filter's results. Running `python link.py check --write` repeats the argument check on the new read-only session and tests the returned answers separately. The batch workflow uses exact reply IDs.
+
+On macOS, **only if you trust the local DSH installation**, add `--dsh acp` (or `--dsh`) to a single-message check to test the ACP `mcpServers` route. Use `--dsh patch` to check the YAML route. Both use the fixed launcher inside `/Applications/DeepSeek Harness.app`. PATH matches and per-user bundles are never launched. This check assumes a trusted local installation and does not verify the vendor signature.
 
 The check starts the ACP profile with a new HOME, DSH_HOME, blank workspace, separate empty database and telemetry disabled. It requires an empty session list, creates one session and closes it. A stdio relay records just the tool names returned to DSH. No prompt, permission grant or session resume is sent. These checks were exercised with DSH 0.2.1-rc.2. They do not configure the Electron desktop profile.
 
 Keep the two results separate. `independent_mcp` describes the synthetic exchange. `dsh.tools` describes tool listing only. Both `dsh.inbox` and `dsh.reply` stay `unverified`. Neither result establishes that a persistent client is connected.
+
+### Why did the MCP check stop?
+
+When the independent check fails, the CLI exits with status 1, leaves stdout empty and writes a JSON diagnostic to stderr. The `stage` field identifies the active step. For example, a read-only sender gets the wrong answer or an unexpected second page during `python link.py check --write`.
+
+```json
+{
+  "error": "Temporary MCP check failed at reply_filter.",
+  "code": "mcp_check_failed",
+  "check": "failed",
+  "stage": "reply_filter",
+  "hint": "Check that inbox(replies_to=parent) returns only that parent's answer, including after acknowledgment."
+}
+```
+
+| Stage | What to check |
+| --- | --- |
+| `create_mailbox`, `cleanup` | Check temporary directory access and open files. Run `python link.py demo` to exercise the local mailbox. |
+| `open_session`, `receive` | Use the same interpreter for `python link.py check`. Check the SDK installation first, then the reader's tools, role and inbox. |
+| `reply_schema` | An older server can list the same tools while omitting `replies_to` or `replies_to_key`. Use `mailbox_mcp.py` and `link.py` from one release. Retry with the same permissions. |
+| `send_question`, `retry_send` | Check the question ID. Retrying with the same key and content should return that ID. |
+| `acknowledge`, `reply`, `retry_reply`, `verify_reply` | Run `python link.py check --reply-only`. The reader should acknowledge the question, answer it and recover the same reply ID after reconnecting. |
+| `if_unanswered` | Use matching versions of `mailbox_mcp.py`, `file_drop.py` and `link.py`. The optional boolean must default to false. With it enabled, a new key after an answer must return `reply_already_recorded`. |
+| `own_replies` | Check that `status` lists the optional boolean `own_replies` with default false. Use matching versions of `mailbox_mcp.py` and `link.py`. A reconnected recipient should recover its own reply ID from the question ID. |
+| `prepare_filter`, `reply_lookup` | Check the temporary setup, then compare the sender's `status` results with the single reply fetched by ID. |
+| `reply_filter` | [Test each parent separately](#how-do-i-recover-a-reply-after-acknowledging-it). Each should return its own answer, even after acknowledgment. |
+| `reply_key_filter` | Compare the answers for each sender key with the answers for the corresponding question ID. |
+| `verify_receipts` | The first answer should remain acknowledged. The separate note and the other answer should remain pending. |
+
+An expired check deadline or local subprocess timeout produces `mcp_check_timeout`. A missing SDK still produces `missing_mcp_sdk` with `check=not_run`. The [batch check](#why-did-the-batch-check-stop) has its own stages. These diagnostics omit message bodies, server logs and local paths. They cover the independent MCP exchange only.
+
+### Recover two out-of-order replies
+
+Run this from the repository root after installing the [MCP dependencies](../requirements-mcp.txt). It uses independent stdio server processes, synthetic reviews and a disposable SQLite mailbox. The command rejects `--db` and `--dsh`. It does not start an assistant, call a model or open a network listener.
+
+```sh
+python link.py check --write --batch
+```
+
+1. The lead submits two questions concurrently and closes its session. The reviewer answers the higher message ID first, discards the result of that call, sends a separate note and then answers the earlier question.
+2. Before retrying, a fresh reviewer process [recovers both reply IDs](#how-do-i-find-my-own-replies-after-a-restart) in one `status` call with the higher question ID first. The check compares them with the lead's independently stored receipts. The reviewer then retries its first reply using the same question ID, key and text. A fresh lead checks the sender, recipient, text and `reply_to` of each answer.
+3. The lead acknowledges only those two replies and discards the result. After reconnecting, it uses `status` with `details=true` to find the replies again, even though they have left `resume.replies`. It verifies both answers before repeating the acknowledgment.
+
+An independent CLI process checks each write **before the retry**. A successful retry alone could hide a missing first write. After both retries the check reads the stored reply IDs and delivery states again. It fails if either changed. The separate note must remain pending.
+
+On success the command exits with status 0. `discarded_results` names the two completed calls whose return values the check ignored. This simulates losing results after the writes completed. It does not interrupt a database write or test a network outage. Keep the original request for an [identical retry](protocol.md#delivery-and-retries). Repeating a mailbox operation cannot deduplicate a model call or other external work.
+
+```json
+{
+  "scope": "temporary",
+  "access": "write",
+  "batch_mcp": {
+    "questions": 2, "recovered": 2, "duplicate_replies": 0,
+    "own_replies": "verified",
+    "acknowledged": 2, "unselected": "pending",
+    "reply_retry": "deduplicated", "ack_retry": "verified",
+    "discarded_results": ["reply", "acknowledge"]
+  }
+}
+```
+
+### Why did the batch check stop?
+
+After the SDK is found, a failed batch check exits with status 1, leaves stdout empty and writes one JSON object to stderr. Look at `stage` to see where it stopped and `hint` for the next check. For example, if two answers point to the same question, the lead stops before requesting any acknowledgments.
+
+```json
+{
+  "error": "Temporary MCP batch check failed at recover_replies.",
+  "code": "batch_check_failed",
+  "check": "failed",
+  "stage": "recover_replies",
+  "hint": "Compare status reply_ids with each reply_to. No acknowledgment was requested."
+}
+```
+
+| Stage | What to check |
+| --- | --- |
+| `create_mailbox`, `cleanup` | Temporary directory access and open database handles. Try `python link.py demo` separately. |
+| `open_session` | Verify the [MCP dependencies](../requirements-mcp.txt) in the same interpreter. Try `python link.py check`. |
+| `send_questions`, `reply`, `retry_reply` | Run `python link.py check --write` to isolate one exchange. A retry with the same key should return the original reply ID. |
+| `own_replies` | Check that `status` accepts `message_ids` with `own_replies=true` and returns both reviewer receipts in the requested order. The reply retry has yet to run. |
+| `recover_replies` | Each question should have one distinct reply. Check the sender, recipient, text and original ID before acknowledging. |
+| `acknowledge` | Check whether the first acknowledgment reached both selected replies and left the note pending. |
+| `recover_after_ack` | The receipts are stored. Look up both replies by their question IDs and verify their contents before repeating the acknowledgment. |
+| `retry_ack` | Compare the returned receipts with the selected reply IDs and check that pending work stayed the same. |
+| `verify_storage` | Check the question sender’s direct reply IDs and the reviewer’s delivery states before and after retrying. |
+
+The stage identifies the active step. Several failures can stop the same step. The check reports `batch_check_timeout` when its overall async deadline or a local mailbox subprocess times out. A missing SDK still returns `missing_mcp_sdk` with `check=not_run`. The diagnostic omits message bodies, paths and server logs. Rerunning the command creates a new disposable mailbox.
 
 ## Verify a DSH reply on device
 
@@ -45,10 +156,16 @@ Use the same virtual environment as the successful check. The following example 
 ```sh
 db="$(mktemp -d)/team.db"
 python link.py --db "$db" create launch planner reviewer
-python link.py --db "$db" connect launch --as reviewer --reply-only --format acp
+python link.py --db "$db" connect launch --as reviewer --reply-only --format acp --verify
 ```
 
 `connect` checks the mailbox schema and membership read-only, without fetching messages. It prints local paths for the current interpreter, server and database. Keep this output private. It does not install packages, change settings, launch an assistant or register a permanent connection. Regenerate after moving the project or database. Choose one output format per client.
+
+### Can I verify the server before exporting settings?
+
+With `--verify`, the configured Python runs the [independent MCP check](#test-without-a-model) with the server's startup flags and your selected access. Only synthetic messages in a temporary room reach the check. The real address stays in the parent process. Every access level requires evidence of both parent selectors before settings are printed. Read access tests receipt, `--reply-only` adds a reply and a retry after reconnect, and `--write` also requires sending and recovering replies by ID and key. This does not test whether a particular client loaded the settings.
+
+On success, stdout contains exactly the same configuration as plain `connect`. On failure, the command exits nonzero with empty stdout and a JSON error on stderr. A recognized [check failure](#why-did-the-mcp-check-stop) preserves the stage and troubleshooting hint for the selected access. If verification cannot confirm a stage, run the suggested standalone check. For `missing_mcp_sdk`, use a virtual environment with the MCP dependencies and rerun the command. The server's `-E -s` flags ignore `PYTHONPATH` and user-site packages even when a shell import succeeds. Omit `--verify` to generate settings without starting any subprocess or requiring an SDK.
 
 | `--format` | How to use the output |
 | --- | --- |
@@ -61,15 +178,112 @@ The local server opens no HTTP port. Run one process per role. It exits if the r
 
 | Access | Tools exposed |
 | --- | --- |
-| Default | `resume(limit=20)` for a [handoff without message text](handoff.md), `inbox(after=0)` or `inbox(only=id)` for addressed messages and `status(message_id)` for room delivery states. |
-| `--reply-only` | Also `acknowledge(message_id)` and `reply(message_id, text, key)` for mail addressed to this role. A reply goes only to the original sender. |
+| Default | `resume(limit=20)` for a [handoff without message text](handoff.md), `resume(cursor=next_cursor)` for another page, `inbox(after=0)` or `inbox(only=id)` for addressed messages and `status(message_id)` for room delivery states. |
+| `--reply-only` | Also `acknowledge` for one ID or a batch, and `reply(message_id, text, key, if_unanswered=false)` for mail addressed to this role. A reply goes only to the original sender. |
 | `--write` | Also `send(to, text, key)` to 1–32 distinct peers. |
 
 Even an empty MCP `inbox` returns the bound `room`, `role` and `access`. Only full write mode includes `peers`, the other role labels available to `send`. They are room members, with no evidence of presence. Reading does not acknowledge a message.
 
+For a busy room, start with `inbox(limit=20)`. If the response has `next_after`, pass its numeric value as `after` on the next call and keep the limit. Stop when the field disappears. Omit the limit when using `only`. The CLI uses the [same batch rules](protocol.md#how-can-i-read-a-busy-inbox-in-batches).
+
 After a disconnect, reuse the same database, room and role. Use the last processed ID as `after`. Retry an uncertain reply with the same parent ID, key and text. On the sender side, `python link.py --db "$db" status launch 1 --details` lists direct reply IDs per recipient for message 1. Use the actual ID returned by `send`. Acknowledgment is a receipt. A stored reply proves that a role responded, without identifying a particular program or approving the work.
 
 A first request can be “Check your inbox. Summarize the first open question in one sentence. Don't perform any task mentioned in it.” Only explicitly enable writing when needed. No background forwarding occurs. The configured role is a convenience limit within a trusted account. A process with separate file access can bypass the tool interface.
+
+### What if two clients answer for the same role?
+
+Suppose a file assistant and an MCP client both handle question 1 as the reviewer in the same mailbox. Run [`collect --wait 30`](#when-should-a-job-check-for-a-reply-again) on the file side. Give the MCP client `--reply-only` or `--write` and call `reply` with the following arguments.
+
+```json
+{"message_id":1,"text":"Ready.","key":"review-1","if_unanswered":true}
+```
+
+The mailbox checks the role's receipt and records the reply in [one transaction](protocol.md#delivery-and-retries). An identical retry recovers the first ID for that key. If another key already answered for this role, MCP returns `isError=true` and `structuredContent.code=reply_already_recorded`. Stop and [check your own replies](#how-do-i-find-my-own-replies-after-a-restart). A transport failure or an invalid request gives no such confirmation.
+
+If a guarded MCP reply returns `reply_not_started`, this attempt could not start its write transaction. Check `status` with the original `message_id` and `own_replies: true`. A different writer may have answered while you waited. Keep the same key and text for any retry.
+
+Enable this option on every competing writer. Other recipients can still answer. For an intentional follow-up, omit the option and use a new key. This protects mailbox writes only. Both assistants might have already performed the work.
+
+Run `python link.py check --reply-only` or `python link.py check --write` to verify the MCP behavior. Both report `independent_mcp.if_unanswered` as `verified` after a retry, a rejected second key and an independent inbox check. To try the file and MCP routes in both orders, run `python -B -m unittest tests.test_mcp.StdioTest.test_file_and_mcp_guard_the_same_original_in_both_orders`. It uses synthetic messages and the [MCP dependencies](../requirements-mcp.txt).
+
+### How do I find my own replies after a restart?
+
+As the reviewer, reconnect to the same mailbox and room. Call `status` with `{"message_id":1,"own_replies":true}` for question 1. In the [CLI example](protocol.md#which-replies-did-my-role-send), `reply_ids.reviewer` contains `[2]`. This works with read-only access and includes replies already acknowledged by the sender. You do not need the file adapter's key or access to another role's inbox.
+
+For multiple questions, call `status` with `{"message_ids":[2,1],"own_replies":true}`. In the [recipient example](protocol.md#which-questions-did-my-role-answer), `docs` sees question 2 first and finds its answer to question 1 second. Supply 1–100 distinct IDs addressed to your role. The response has a `statuses` list even for one ID. An invalid selection yields no partial results. Run `python link.py check --write --batch` to test recovery after a restart. Look for `batch_mcp.own_replies` set to `verified`.
+
+Choose either `message_id` or `message_ids`. Omit `details` and `key`. An empty reply list in a successful result means no stored answer from this role for that question in this snapshot. On `lookup_unavailable`, check the mailbox and role before repeating the read. Neither outcome authorizes a resend. Only the original sender can use `inbox(replies_to=1)` to read those reply bodies through MCP.
+
+The read-only `python link.py check` reports `independent_mcp.own_replies` as `advertised` after inspecting the tool schema. With `--reply-only` or `--write`, the check also recovers the stored reply ID after a conflict and reports `verified`. To exercise a file answer followed by a read-only reconnect, run `python -B -m unittest tests.test_mcp.StdioTest.test_status_own_replies_after_a_file_answer_and_reconnect`.
+
+### Can I check what I sent if I lost the message ID?
+
+Reconnect with the same room and sending role, even in read-only mode. Using the [lost ID example](protocol.md#how-can-i-recover-a-lost-message-id), call MCP `status` as the reviewer with `{"key":"check-1"}`. The result includes the reply ID, the original question ID in `reply_to` and each recipient's current status. It omits the text and key. Use `details=true` to include direct replies to that message.
+
+Choose one selector per call, either `key`, `message_id` or `message_ids`. The server supplies the role. Keep the original key in your own workflow state and avoid putting secrets in it.
+
+When a key lookup reports `isError=true`, inspect `structuredContent.code` if present. [Distinguish a completed read with no match from an unavailable mailbox](protocol.md#did-the-lookup-fail-or-is-the-key-missing). Invalid arguments and transport failures may have no structured code. In that case delivery is still unknown. A mailbox that becomes inaccessible during a session produces this result in `structuredContent`.
+
+```json
+{
+  "code": "lookup_unavailable",
+  "error": "Could not verify the message in the mailbox",
+  "hint": "Restore access and repeat the lookup before considering a resend."
+}
+```
+
+### How do I recover a reply after acknowledging it?
+
+If you saved the sender's retry key, call `inbox` with `{"replies_to_key":"check-1"}` as the lead in the [lost ID example](protocol.md#can-i-read-answers-using-only-the-retry-key). One read-only call finds the original and returns its direct answers. An empty page means the key matched but no answers followed the cursor. For an error, check `structuredContent.code` for [the two lookup outcomes](#can-i-check-what-i-sent-if-i-lost-the-message-id). Keep the same key on later pages and omit `only` and `replies_to`.
+
+Use `resume` for open work. To read replies after acknowledgment, reconnect as the original sender and call MCP `inbox` with `{"replies_to":1}`. This works in read-only mode. Each page contains up to 20 direct answers by default, in ascending message ID order. Keep `replies_to` fixed and pass `next_after` as `after` for the next page. You can set `limit` to 1–100. Omit `only` and keep a separate cursor for each parent. [Reproduce the same exchange from the CLI](protocol.md#how-do-i-read-direct-replies-to-one-question).
+
+To inspect just the IDs, call `status` with `{"message_id": 1, "details": true}`. In this example a reviewer replied twice with distinct keys and retried the first reply once. The other recipient has yet to answer.
+
+```json
+{"id":1,"recipients":{"reviewer":"answered","observer":"pending"},"reply_ids":{"reviewer":[2,3],"observer":[]}}
+```
+
+Call `inbox` with `{"only": 3}` to read the second answer. Check that its `reply_to` is 1. The lists contain only direct replies in ID order, so a follow-up to message 2 stays out of this result. Omitting `details` or passing `false` keeps the original room-wide delivery states. Only the role that sent the selected message may request details through MCP. The server binds that role at launch.
+
+With [MCP installed](#test-without-a-model), run the first command to test a sender restart and the second to reproduce the two-answer case, including acknowledgment and a nested follow-up. Both use temporary data.
+
+```sh
+python link.py check --write
+python -B -m unittest tests.test_mcp.StdioTest.test_status_details_find_direct_replies_for_read_only_sender
+```
+
+The first command verifies that a retried answer was stored once. The CLI then acknowledges that answer and adds another question, a separate note and an answer to the second question. A new read-only MCP session checks three ways of finding a reply.
+
+| Field under `independent_mcp` | What `verified` means |
+| --- | --- |
+| `reply_lookup` | The sender finds the acknowledged answer's ID using `status(details=true)` and reads that answer with `inbox(only=id)`. |
+| `reply_key_filter` | The sender reads both answers separately with `inbox(replies_to_key=key, limit=1)`. Each matches the answer retrieved by question ID. |
+| `reply_filter` | The sender calls `inbox(replies_to=parent, limit=1)` separately for each question. Each result contains the expected answer with no extra page. A separate CLI read confirms the first answer is still acknowledged and the note and second answer are still pending. |
+
+### How do I check several sent messages in one MCP call?
+
+As the lead in the [two-question example](protocol.md#how-can-i-check-several-sent-messages-at-once), call `status` with `{"message_ids":[2,1],"details":true}`. The server starts one CLI process and reads one SQLite snapshot. The `statuses` list follows your input order. Each entry has the same shape as a single lookup. Omit `details` to skip the reply ID lists.
+
+Supply either `message_id` or `message_ids`. By default a batch accepts 1–100 distinct positive IDs sent by the bound role, including when the client has read-only access. For messages addressed to you, use [`own_replies=true`](#how-do-i-find-my-own-replies-after-a-restart). One unavailable ID rejects the whole batch. A single `message_id` without either option still lets any room member check delivery states. Neither form reads message bodies.
+
+To read [several direct replies](protocol.md#how-can-i-read-several-replies-without-the-messages-in-between), pass the selected `reply_ids` to `inbox` as `{"only":[5,3]}`. The result preserves the requested order, so you can check each `reply_to` against its question. Supply 1–100 distinct IDs from this inbox. Omit `limit` and leave `after` at zero. If any ID is unavailable, the call returns an error without partial messages. The [stdio test](../tests/test_mcp.py) covers mixed recipients and retrieval after a restart.
+
+Once you have saved the replies, a client with `--reply-only` or `--write` can call `acknowledge` with `{"message_ids":[5,3]}`. This [records both receipts in one transaction](protocol.md#how-do-i-retry-several-acknowledgments-after-a-disconnect). An invalid selection changes nothing. Retry the same IDs after reconnecting to get their current states in order. For the original single-receipt result, pass `{"message_id":5}` instead. Read-only clients have no acknowledgment tool.
+
+## Can an agent answer an older question while new mail arrives?
+
+Yes. Suppose a reviewer receives two questions before answering the first. The file adapter and the local Poppy responder use `inbox --only ID` to load the selected question. The second question stays pending. Poppy's event poll still uses a cursor so the sender can discover both answers as they arrive.
+
+For a retried A2A request, the paired receiver [checks which answer it can reuse](#which-answer-can-an-a2a-peer-reuse) before reading the reply body. An unrelated later question stays pending.
+
+Run the [file test](../tests/test_file_drop.py) with Python 3.10+ and the [two-question Poppy test](../tests/test_poppy_local.py) and [A2A replay test](../tests/test_a2a_mail.py) with the optional SDKs in Python 3.11. All three use temporary mailboxes and synthetic messages.
+
+```sh
+python -B -m unittest tests.test_file_drop.FileDropTest.test_export_and_collect_read_only_the_selected_group_question
+python -B -m unittest tests.test_poppy_local.LocalTests.test_deliver_earlier_request_when_a_second_one_is_waiting
+python -B -m unittest tests.test_a2a_mail.MailPairTests.test_reconnect_reads_only_the_selected_question_and_its_reply
+```
 
 ## File-capable assistants
 
@@ -93,9 +307,157 @@ Inspect the response, then collect it into the sender's mailbox.
 python3 file_drop.py --db "$db" collect launch reviewer 1 /exact/returned/folder
 ```
 
-Exporting again returns the same folder. The adapter checks the original database, message, role, directory, question and ticket, and refuses symbolic links for either file. Collection accepts one answer for this role and message. Replaying the same answer returns the same ID. Keep the folder until you are finished. Use a new message for a new question.
+The adapter checks the original database, message, role, directory, question and ticket, and refuses symbolic links for either file. Collection uses one file key for this role and message. Replaying the same answer returns the same ID. Keep the folder until you are finished. Use a new message for a new question.
 
 An observed Meta Muse Desktop exchange required an explicit prompt and approval for one file write. File access depends on the account, desktop pairing and local permissions. No official Muse API, phone behavior or automatic delivery is implied. A ticket is visible to whoever can read the file. Only use a directory controlled by one trusted user.
+
+### How do I retry a file export?
+
+If the terminal closed before you saved the folder name, repeat the original `export` command with the same private **parent** directory. A first export returns `prepared`. A retry returns `already_prepared` and the original folder only after validating its location, the question text and the ticket. A retry never reads or replaces `reply.json`. The result says nothing about whether the assistant has started work.
+
+If an existing export fails verification, the CLI exits with status 1 and empty stdout. Read the JSON `code` on stderr. Both errors leave the original binding and files untouched.
+
+| Code | How to recover |
+| --- | --- |
+| `export_folder_unavailable` | Check the original parent directory. If the folder moved, restore it at its original location. Use the exact folder for `collect`. |
+| `export_question_unavailable` | Restore the original `question.json` and its ticket from a trusted copy. Keep any existing `reply.json`. |
+
+Before requesting another answer, check the sender's mailbox. For the example above, run `python3 link.py --db "$db" inbox launch --as planner --replies-to-key summary-1`. An empty page can still mean a reply is waiting on disk. Inspect that file before collecting it. If the original handoff cannot be restored, verify the outcome with the recipient before starting another request.
+
+To reproduce the missing-file and moved-folder cases with a temporary mailbox, run `python3 -B -S -m unittest tests.test_file_drop`.
+
+### When should a job check for a reply again?
+
+By default, `collect` checks once. To collect an expected reply as soon as the file appears, run `python3 file_drop.py --db "$db" collect launch reviewer 1 /exact/returned/folder --wait 30`. Use this only if you have authorized collection without inspecting the file first. Ask the writer to publish the complete JSON in one step. A partial file stops the command.
+
+`--wait` accepts 1–240 whole seconds. The clock starts after the initial export checks. The collector releases the mailbox between checks and verifies the original handoff and recipient each time. Startup and a delivery already in progress can add time. The command exits after one handoff and never starts the assistant or a background service.
+
+Waiting also enables [`reply --if-unanswered`](protocol.md#delivery-and-retries), even when the file is already present. This prevents the collector from adding a second answer after another route replied for this role. The default single check still allows a separate file answer after a manual reply. Use one route per recipient when possible.
+
+On success, `collect` exits with status 0 and prints the reply's `id` and `duplicate` flag. An identical file replay returns the same ID. On a collection failure, stdout stays empty. Read the JSON `code` on stderr when the exit status is 1.
+
+| Code | What the caller should do |
+| --- | --- |
+| `reply_pending` | The file was absent, the handoff still matched, and this recipient's delivery was pending or acknowledged. Wait before repeating the same `collect` command. Set a deadline. |
+| `reply_timeout` | The wait expired before submission. Check the original folder and the sender's inbox. A late file stays on disk. |
+| `reply_already_recorded` | This role already answered. Stop and [find its reply IDs](protocol.md#which-replies-did-my-role-send). The receipt alone cannot identify which adapter delivered the answer. |
+| `reply_not_started` | The guarded write could not start. Stop polling, keep the original files and check for a reply from another writer before trying the same collection again. |
+| `reply_invalid` | Stop. Check that `reply.json` is a regular file with the matching ticket and one nonblank, printable reply of up to 2,000 characters. A directory, a symbolic link or incomplete JSON also fails validation. |
+| `reply_unavailable` | Stop. Check file access and whether the file changed during the read. |
+| `collection_unconfirmed` | Stop. Check the mailbox for a committed answer before considering another attempt. |
+
+Only `reply_pending` signals a later poll. Stop on [export errors](#how-do-i-retry-a-file-export), unknown output or a timeout. Never reissue the question automatically. An answer from another recipient on a group question does not end the wait for this role.
+
+Run `python3 -B -S -m unittest tests.test_file_drop.FileDropTest.test_cli_waits_only_for_an_unanswered_role_with_an_intact_export` to reproduce a delayed file, a duplicate collection and removal after delivery. It uses a temporary directory without an assistant.
+
+## How can I check adapter imports without opening a port?
+
+From the checkout, use your Python 3.11 virtual environment and pick the command that matches your demo.
+
+```sh
+python a2a_local.py --check-deps
+python poppy_local.py --check-deps
+python poppy_local.py --a2a --check-deps
+```
+
+On success, stdout contains the following JSON.
+
+```json
+{"check": "imports_ok", "demo": "not_run"}
+```
+
+The [import check](../adapter_check.py) loads the selected adapters in the current Python process. It stops before opening a mailbox, starting workers, reading exchange files or binding a socket. Run the same command without `--check-deps` for a synthetic round trip. Both launchers check imports automatically before starting a demo. The [startup tests](../tests/test_adapter_check.py) cover missing packages, import failures and worker setup.
+
+| Code on stderr | What to do |
+| --- | --- |
+| `missing_adapter_dependencies` | Check `missing_modules`. Use the suggested `setup` commands for a fresh environment, then run `retry`. The combined demo needs both [Poppy](../requirements-poppy.txt) and [A2A](../requirements-a2a.txt). |
+| `adapter_import_failed` | A module failed to load or its installation could not be inspected. Check for incompatible packages, missing transitive dependencies or local files shadowing installed modules. Try the listed setup in a clean environment. |
+| `adapter_run_failed` | The launcher passed its import check. Check worker startup and loopback access. A timeout, closed pipe or invalid startup report gives no evidence of a missing package. |
+
+Setup failures exit with status 1 and `check=not_run`. The commands are suggestions. Nothing is installed automatically. An import-only retry keeps `--check-deps`. For `--watch` or `--exchange`, the suggested retry runs the synthetic demo and leaves out private paths. Review the exchange state separately before resuming a file session.
+
+### Why can the A2A launcher find the SDK when a worker cannot?
+
+The two-process demo runs each worker with a temporary home and Python's `-E -s` flags. A package visible only through `PYTHONPATH` or the user site can pass the launcher's import check and still be unavailable to the workers. Compare these commands in the same shell. Neither starts a worker or opens a port.
+
+```sh
+python a2a_local.py --check-deps
+python -E -s a2a_local.py --check-deps
+```
+
+The second command checks the interpreter flags. During an actual run, both workers check imports in their own environments. The launcher waits for both confirmations before sending any pairing data. If one reports a missing module or a failed import, the launcher closes both workers and adds `stage=worker_imports` and the second command as `verify` to the setup diagnostic. Neither agent has created a mailbox or opened a listener.
+
+Install [the A2A dependencies](../requirements-a2a.txt) directly in the virtual environment used to start the launcher. Run `verify` with that environment active, then retry the demo. The single-process Poppy relay uses its launcher's environment.
+
+## What if an A2A retry arrives while the skill is running?
+
+Reuse one `MailPair` instance per paired route. After validating the incoming context, the receiver groups overlapping calls by request ID. Identical text waits for the first call to store its answer. Each caller gets a separate SDK message with the same answer and reply ID. Changed text under the active ID is rejected. Other IDs can run concurrently, even in the same context.
+
+If the skill or the mailbox write fails, waiting calls fail too. The receiver removes the active request on both success and failure. A later retry [checks the durable records](#which-answer-can-an-a2a-peer-reuse) so it can recover an answer even if the first process lost the write result.
+
+With the [A2A dependencies](../requirements-a2a.txt) installed, run this offline test. It pauses the first skill, waits for an identical retry to join, rejects conflicting input and finishes a second question before releasing the first.
+
+```sh
+python -B -m unittest tests.test_a2a_mail.MailPairTests.test_overlapping_retry_shares_only_the_matching_request
+```
+
+### What if a second process receives the retry?
+
+On macOS and Linux, use the same private local mailbox path and pairing for every worker. Each request has its own temporary, empty `.a2a-*.lock` directory beside the database. The receiver uses `flock` on that directory and leaves the mailbox available for other questions. Keep the path stable while workers run. Separate copies, hard links in other directories and network filesystems are outside this arrangement. Other platforms retain only the coordination within one `MailPair`.
+
+| When another worker handles the same request | What the retry does |
+| --- | --- |
+| The first worker saves a reply and releases its lock | Check both receipts and return the saved reply. Changed text fails the original send check. |
+| The lock stays busy for four seconds | Stop without calling the skill. Retry with the same request ID, context and text. |
+| The first worker exits before saving a reply | Acquire the released lock, verify the pending question and run the skill again. |
+
+The OS releases the lock on exit. A retry can reuse the empty directory after a crash and removes it on completion. Keep skills free of external side effects. A worker can exit after performing an action and before recording its result.
+
+These offline tests start a second Python process, pause it inside a skill and verify both a successful reply and recovery after an abrupt exit.
+
+```sh
+python -B -m unittest \
+  tests.test_a2a_mail.MailPairTests.test_second_process_rechecks_storage_without_blocking_other_questions \
+  tests.test_a2a_mail.MailPairTests.test_busy_worker_times_out_and_recovers_after_abrupt_exit
+```
+
+### How can I measure a burst of A2A retries?
+
+On macOS or Linux with the [A2A dependencies](../requirements-a2a.txt), run the [offline benchmark](../bench_a2a_replay.py) from the checkout.
+
+```sh
+python -B bench_a2a_replay.py
+```
+
+The benchmark releases 24 threads together. Each has its own `MailPair` and a copy of one synthetic SDK message. All share a fresh local mailbox. The skill waits 60 ms and converts the question to uppercase. The script checks that every returned answer agrees, that its wire ID matches the request and that the stored reply points to the local question.
+
+Look for `completed=24`, `timeouts=0`, `skill_calls=1` and `stored_replies=1`. A timeout or extra skill call produces a nonzero exit. `elapsed_ms` includes thread startup and mailbox operations. It excludes setup and the final inspection. These are receivers in one process with no HTTP transport, model or listening port. Use the [separate process tests](#what-if-a-second-process-receives-the-retry) for worker exit and recovery.
+
+## Which answer can an A2A peer reuse?
+
+Suppose the first skill call failed and the same role replied locally before the remote peer retried. The reply can have the right sender, recipient and parent ID even though the skill never produced an answer.
+
+After the active call ends, a retry runs the same CLI `send` with its original key. That checks the text and recipients. The receiver then opens one read-only SQLite snapshot and runs the CLI's inbox and lookup handlers in process. It verifies the addressed question, checks `a2a:answer:<message_id>` under its own role and looks up `a2a:in:<message_id>` with details under the peer's role. Both keys use the original A2A request ID. The stored message IDs belong to the receiver's local mailbox.
+
+| What the receiver finds | What happens on retry |
+| --- | --- |
+| The answer key identifies the question's only direct reply and both delivery records agree | Fetch that reply by ID, verify the envelope and return the saved text. |
+| No matching answer key, no direct reply and the original delivery is pending or acknowledged | Run the pure skill and save its answer only if that role still owes a reply. |
+| A local reply under another key, multiple replies, a different parent or an unavailable lookup | Stop before reading any answer body or rerunning the skill. |
+
+All four reads for a saved reply see the same committed state. A reply committed during those reads becomes visible on the next attempt. The receiver closes the snapshot before running a skill or writing a reply. Anyone with direct write access to the mailbox can choose a reserved key.
+
+**When MCP and A2A answer the same question.** Set `"if_unanswered": true` on the MCP reply. Even on first delivery, the A2A receiver checks for an existing answer before invoking the skill. The receiver and the original sender each use `--if-unanswered` in their own mailbox write transaction. An identical key retry returns the original ID. If another key won for the same role and parent, the late write stops even when the two texts match.
+
+On a local `reply_already_recorded` error, use MCP `status` with the local `message_id` and `"own_replies": true` as the answering role to recover the saved ID. An A2A receiver that loses the race returns a generic error to its peer. If the sender loses the race, the peer can already have a saved answer. The check cannot roll back a peer's database or work a skill already performed. Ordinary unguarded replies can still add follow-ups.
+
+With the [A2A dependencies](../requirements-a2a.txt) installed, run the paired mailbox tests offline. They use synthetic messages and open no listening ports.
+
+```sh
+python -B -m unittest tests.test_a2a_mail
+```
+
+In `test_local_reply_during_skill_stops_both_a2a_callers`, a second writer answers while the skill is paused. The active call and its waiting retry stop, an unrelated question completes, and reopening the receiver leaves just the second writer's reply ID.
 
 ## Paired A2A agents on loopback
 
@@ -108,7 +470,7 @@ Run `python a2a_local.py` with [the optional HTTP dependencies](../requirements-
 
 **Pair-specific conventions.** The two endpoints agree on client-supplied UUID contexts and a deterministic reply identifier derived from the request message ID. These are local choices. The A2A standard permits other identifier schemes. Preserve the private scope, expected incoming context, role mapping and mailbox together when reopening a pair. SQLite IDs are local to one database. Only the wire identifiers travel with the text.
 
-This example covers one printable text part and a direct reply. It does not provide open-ended peer search, interoperation with arbitrary A2A clients, streaming, push notifications, remote task persistence, TLS or long-lived credentials. Use only pure skills here. Concurrent calls or a crash in the middle of a skill can repeat computation even when the stored result is deduplicated. Keep the demo on loopback.
+This example covers one printable text part and a direct reply. It does not provide open-ended peer search, interoperation with arbitrary A2A clients, streaming, push notifications, remote task persistence, TLS or long-lived credentials. Use only pure skills and keep the demo on loopback. See [the limits of concurrent retry handling](#what-if-an-a2a-retry-arrives-while-the-skill-is-running).
 
 ## Paired Poppy text conversations
 
@@ -124,7 +486,123 @@ Use Python 3.11 with `requirements-poppy.txt`. Run `python poppy_local.py` to ex
 
 Poppy's `as_of_request` and `as_of_cursor` indicate what the sender has seen. The adapter keeps exact local `reply_to` relationships separately. It never infers an exact parent from a cursor. Unsolicited local sends stay local. A POST receipt indicates acceptance. Use the events and local delivery status to confirm an answer.
 
+Both the direct responder and the A2A relay use [conditional writes](#which-answer-can-an-a2a-peer-reuse). If a different writer saves the company reply first, the delayed responder cannot append another answer. While the conversation is open, direct company replies in that room appear in Poppy events regardless of the writer. Only put text intended for the visitor in those replies.
+
 This implementation is a small development profile. It supports one printable agent text line per message, up to 2,000 characters. Polls return immediately. Conversation state and replay checks last only for the run. It omits account login, online client key discovery, human handoff, push, streaming, structured payloads and production hosting. The local HTTPS certificate is trusted only by the temporary client. Poppy and A2A use separate credentials. No client receives another client's keys or filesystem access through this protocol.
+
+### Can Poppy recover a review without asking again?
+
+Suppose the reviewer saved an answer and the caller lost the result. Retry the same delivery within the active pairing. The direct responder and A2A relay check the answering role's status, direct reply IDs and adapter key in one read-only snapshot.
+
+| Local evidence | Result |
+| --- | --- |
+| Pending or acknowledged, no reply, unused key | Close the snapshot. Check for an unfinished review before asking or starting the peer. |
+| One matching reply, verified parent, roles and key | Recover the original text and ID. Skip the callback and any new A2A exchange. A supplied replacement text must match exactly. |
+| Another writer's key, multiple answers, changed A2A scope or an uncertain lookup | Stop before prompting or creating a peer database. Check the local IDs with `status ROOM ID --as ROLE --own-replies`. |
+
+The direct responder now uses `poppy:answer:<id>`. Older `answer:<id>` keys were available to ordinary MCP writers, so those replies stay in place for manual review. The relay uses the paired A2A reply identifier. Anyone with direct CLI or database access can choose a reserved key.
+
+This check covers answers already committed when the snapshot starts. The conditional write protects the mailbox if another writer answers later. A new launcher run starts a fresh pairing.
+
+With both optional dependency sets installed, run these tests without opening ports. The first two exercise direct review, and the others use an in-memory A2A transport.
+
+```sh
+python -B -m unittest \
+  tests.test_poppy_local.LocalTests.test_resume_review_without_prompting_again \
+  tests.test_poppy_local.LocalTests.test_other_answer_stops_before_prompt_or_watch \
+  tests.test_poppy_a2a.RelayTests.test_reopening_delivery_recovers_the_reviewed_text \
+  tests.test_poppy_a2a.RelayTests.test_other_answer_stops_before_creating_peer
+```
+
+### What if a direct Poppy reply cannot start its write?
+
+When the conditional reply returns `reply_not_started`, release the competing write lock and call `deliver` again with the same arguments on the same `PoppyMailbox`. The adapter checks the mailbox file, question, roles, reviewer mode and watch object. If the original is still unanswered and the key is unused, it tries the reviewed text once without prompting or generating another confirmation code.
+
+There is no automatic resend. After a timeout, a matching saved reply can still be recovered. If the adapter cannot verify the reviewed text and reply ID, it stops. Another writer's answer also stops the retry. The unfinished direct review stays in memory until delivery succeeds, the conversation closes or the instance is discarded.
+
+Reproduce the write lock, concurrent retries and lost receipt with just the Python standard library.
+
+```sh
+python -B -S -m unittest tests.test_poppy_mail.DirectRetryTests
+```
+
+### What if a retry arrives during a Poppy review?
+
+Keep one `PoppyMailbox` instance on one event loop. If five callers use `deliver` for the same original while the first reviewer is still deciding, they share one prompt or relay. Each caller gets its own receipt with the same reply ID. A different question can finish while the first waits.
+
+The room and original ID select the active review. The expected text, interactive mode, A2A scope and watch object must match. Conflicting calls stop. Cancelling a caller stops its wait. The review can still save a reply even if everyone stops waiting. If it fails, waiting retries receive a generic error. If the reviewer never returned an answer, a new direct attempt can check the mailbox and ask again.
+
+This coordination lasts only for active `deliver` calls on that instance. Separate processes, different mailbox instances and standalone `relay` calls can start independent work.
+
+Run the direct tests with the Python standard library. They pause a synthetic reviewer, cancel waiting calls, simulate failure and check the saved reply.
+
+```sh
+python -B -S -m unittest tests.test_poppy_mail.ConcurrentReviewTests
+```
+
+With the A2A dependencies installed, run `python -B -m unittest tests.test_poppy_a2a.RelayTests.test_simultaneous_deliveries_start_one_relay` to verify that four matching calls start one relay using in-memory HTTP.
+
+### Can I retry an interrupted Poppy to A2A relay?
+
+Call `deliver` again on the same `PoppyMailbox` with the original arguments. This is an explicit retry within a running pairing. The adapter first checks the local mailbox. If the question is still unanswered there, it verifies the original peer file, question, wire ID and reply records before starting another exchange.
+
+| What happened before the interruption | What the retry does |
+| --- | --- |
+| The peer saved the question, but the reviewer gave no answer | Ask again against that same question. |
+| The peer saved the reviewed answer, but the response was lost | Replay the same request. Check that the returned text matches the original review and save one local reply without asking again. |
+| The peer explicitly reported `reply_not_started` after review | If the original is still unanswered and its key and pairing match, use the reviewed text for one more write attempt without prompting. |
+| The reviewer returned text but the write outcome is unknown and no answer can be verified | Stop. An empty reply list alone cannot establish what happened. |
+| Another local writer already answered | Stop before contacting the peer. Check the local reply IDs. |
+| The peer file was replaced, the question is missing after a send attempt, or the stored answer disagrees with the review | Stop and leave the files in place. |
+
+The mailbox keeps the unfinished pairing and any reviewed text in memory until delivery succeeds, the conversation closes or the instance is discarded. A new process cannot recover this state. An independent `relay` call still needs a fresh peer file to start an exchange. Keep both mailboxes in one private directory under a trusted account.
+
+The local adapter records `reply_not_started` only from the guarded mailbox command. A2A returns a generic failure to the caller. There is no automatic resend. If the next attempt times out, the earlier refusal cannot authorize another write. To reproduce a real SQLite lock conflict and a subsequent successful retry, run `python -B -m unittest tests.test_poppy_a2a.RelayTests.test_peer_busy_before_write_recovers_without_reprompting`.
+
+Run these checks with the [A2A dependencies](../requirements-a2a.txt) and in-memory HTTP. The first test interrupts the reviewer. The second drops a response after the peer has committed it.
+
+```sh
+python -B -m unittest \
+  tests.test_poppy_a2a.RelayTests.test_resume_unanswered_peer_after_interrupted_review \
+  tests.test_poppy_a2a.RelayTests.test_lost_peer_response_resumes_without_a_second_review
+```
+
+### What if the A2A peer fails to start?
+
+If the relay created its peer mailbox but the listener or Agent Card check failed before the first send, correct the problem and retry `deliver` with the same arguments on the same `PoppyMailbox`. Keep both files in place. Restarting the launcher discards the pairing.
+
+The relay checks the original file and its single room, both roles and the absence of messages, deliveries and exports. It repeats the check after discovery. Even a matching question in that unused mailbox stops the retry. Once the relay calls `send`, it requires the [stored question](#can-i-retry-an-interrupted-poppy-to-a2a-relay) for further peer retries. A timeout with an empty mailbox leaves the outcome unknown.
+
+Run these tests with the [A2A dependencies](../requirements-a2a.txt) and in-memory HTTP. The first two recover after startup and discovery failures. The third verifies that a timeout during the first send blocks another attempt when the peer has no receipt.
+
+```sh
+python -B -m unittest \
+  tests.test_poppy_a2a.RelayTests.test_resume_after_listener_startup_failure \
+  tests.test_poppy_a2a.RelayTests.test_discovery_retry_checks_card_before_sending \
+  tests.test_poppy_a2a.RelayTests.test_empty_peer_after_send_timeout_must_not_restart
+```
+
+### What if the Poppy conversation closes during review?
+
+Closing a conversation ends delivery for its requests. A reviewer can finish typing, but `deliver` cannot save a new reply after close. Cancelling a caller only stops that caller's wait.
+
+| When close takes effect | What to expect |
+| --- | --- |
+| The reviewer is still deciding | Neither mailbox gets a late answer. The delivery fails and the final event shows `closed: true`. |
+| Only the A2A peer saved the reply | Its copy stays on disk. Poppy reports no reply to the visitor. |
+| The local reply was saved | The reply event precedes the final state event. Read from the previous cursor to see both. |
+
+Close waits for a mailbox write already in progress in that conversation. Other conversations can still poll for events during the wait. Close can finish while the adapter waits for human input or a network response. This applies to deliveries on the same `PoppyMailbox` instance. Independent CLI writers can still write to the database after close, but their late replies stay out of the closed event stream.
+
+With the [A2A dependencies](../requirements-a2a.txt) installed, run the direct test and three in-memory A2A tests without opening a port.
+
+```sh
+python -B -m unittest \
+  tests.test_poppy_mail.MailTest.test_close_includes_direct_write_already_in_progress \
+  tests.test_poppy_a2a.RelayTests.test_close_while_reviewer_waits_blocks_both_replies \
+  tests.test_poppy_a2a.RelayTests.test_close_after_peer_commit_blocks_local_copy \
+  tests.test_poppy_a2a.RelayTests.test_close_after_local_commit_keeps_reply_before_state
+```
 
 ## Supervised desktop exchange
 

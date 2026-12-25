@@ -5,6 +5,23 @@ one question, close the recipient process, reconnect and reply twice with the
 same key. The sender should see one reply with the original `reply_to` ID.
 The [messaging contract](docs/protocol.md) describes the expected behavior.
 
+## Check an unpacked source ZIP
+
+Extract the ZIP into an empty directory. From the folder containing `link.py`, run this with Python 3.10 or later.
+
+```sh
+python -B -S -m unittest tests.test_handoff_demo
+```
+
+This works without Git or installed SDKs. It runs a disposable handoff, checks local guide links and verifies the MCP, A2A and Poppy requirements files.
+
+To check for files from different versions, add `-v` after `unittest`. Look for two passing tests.
+
+- `test_readme_handoffs_recover_the_acknowledged_reply` checks both README examples. Each sender retrieves reply 2 using question 1 after acknowledgment. A separate note stays out of the result.
+- `test_reply_filter_diagnostic_matches_guide` compares the documented error example with the one this source generates. To test a live MCP session in a temporary room, follow the [separate SDK setup](docs/adapters.md#test-without-a-model).
+
+If either test is missing, check that the ZIP includes the version you expected. Extract the full source into a new directory before retrying. Keep existing mailboxes and client settings separate.
+
 ## Run the tests
 
 Use a fresh Python 3.11 virtual environment. From the repository root, run
