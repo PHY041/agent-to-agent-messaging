@@ -505,6 +505,175 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.structuredContent["code"], "lookup_unavailable")
                 self.assertNotIn(private, str(result))
 
+    async def test_recover_out_of_order_replies_by_keys_after_restart(self):
+        async with self.client("editor", "--write") as writer:
+            for key in ("-问题", "null", "still-open"):
+                sent = await writer.call_tool(
+                    "send", dict(to=["reviewer"], text="Private question", key=key)
+                )
+                self.assertFalse(sent.isError)
+        for parent in (2, 1):
+            reply = (
+                "reply",
+                "desk",
+                str(parent),
+                "--as",
+                "reviewer",
+                "--key",
+                f"a{parent}",
+            )
+            mailbox(self.db, *reply, body=f"Answer {parent}")
+            if parent == 2:
+                mailbox(
+                    self.db,
+                    "send",
+                    "desk",
+                    "--from",
+                    "observer",
+                    "--to",
+                    "editor",
+                    "--key",
+                    "foreign",
+                    body="Unrelated",
+                )
+        mailbox(self.db, "ack-many", "desk", "4", "6", "--as", "editor")
+        before = self.db.read_bytes()
+        keys = ["-问题", "foreign", "null", "still-open", "missing"]
+        async with self.client("editor") as reader:
+            result = await reader.call_tool("status", dict(keys=keys, details=True))
+            self.assertFalse(result.isError)
+            rows = result.structuredContent["statuses"]
+            self.assertEqual([r["index"] for r in rows], list(range(5)))
+            self.assertEqual(rows[1], dict(index=1, code="lookup_not_found"))
+            self.assertEqual(rows[4], dict(index=4, code="lookup_not_found"))
+            self.assertEqual(rows[3]["recipients"], {"reviewer": "pending"})
+            self.assertEqual(rows[3]["reply_ids"], {"reviewer": []})
+            for marker in (
+                "-问题",
+                "still-open",
+                "foreign",
+                "Private question",
+                "Answer",
+            ):
+                self.assertNotIn(marker, str(result.model_dump()))
+            ids = [rid for r in rows if "id" in r for rid in r["reply_ids"]["reviewer"]]
+            self.assertEqual(ids, [6, 4])
+            answers = await reader.call_tool("inbox", {"only": ids})
+            self.assertEqual(
+                [
+                    (m["reply_to"], m["text"])
+                    for m in answers.structuredContent["messages"]
+                ],
+                [(1, "Answer 1"), (2, "Answer 2")],
+            )
+            self.assertNotIn("Unrelated", str(answers))
+            parked = self.db.rename(self.db.with_suffix(".parked"))
+            try:
+                failure = await reader.call_tool("status", {"keys": keys})
+                self.assertTrue(failure.isError)
+                self.assertEqual(
+                    failure.structuredContent["code"], "lookup_unavailable"
+                )
+                self.assertNotIn("statuses", failure.structuredContent)
+                self.assertFalse(self.db.exists())
+            finally:
+                parked.replace(self.db)
+        self.assertEqual(before, self.db.read_bytes())
+
+    async def test_status_keys_validate_the_whole_selection(self):
+        keys = [f"key-{i}" for i in range(100)]
+        async with self.client("editor", "--reply-only") as reader:
+            for invalid in (
+                None,
+                [],
+                "key",
+                ["key", "key"],
+                [None],
+                [1],
+                [True],
+                [""],
+                ["ok", "bad!"],
+                ["x" * 129],
+                ["a2a:x"],
+                ["poppy:x"],
+                ["file:2"],
+                keys + ["extra"],
+            ):
+                with self.subTest(keys=invalid):
+                    bad = await reader.call_tool("status", {"keys": invalid})
+                    self.assertTrue(bad.isError)
+                    self.assertNotIn("statuses", bad.structuredContent or {})
+            for other in (
+                dict(message_id=1),
+                dict(message_ids=[1]),
+                dict(key="x"),
+                dict(own_replies=True),
+                dict(role="observer"),
+            ):
+                result = await reader.call_tool("status", dict(keys=["ok"], **other))
+                self.assertTrue(result.isError)
+            good = await reader.call_tool("status", {"keys": keys})
+            self.assertFalse(good.isError)
+            self.assertEqual(
+                good.structuredContent["statuses"],
+                [dict(index=i, code="lookup_not_found") for i in range(100)],
+            )
+
+    async def test_status_keys_use_one_child_and_reject_unverified_rows(self):
+        app = build(self.db, "desk", "editor", False)
+        first = dict(
+            index=0,
+            id=1,
+            reply_to=None,
+            recipients={"reviewer": "answered"},
+            reply_ids={"reviewer": [2, 4]},
+        )
+        second = dict(index=1, code="lookup_not_found")
+        args = dict(keys=["-first", "other"], details=True)
+        with patch(
+            "mailbox_mcp.mailbox", return_value=dict(statuses=[first, second])
+        ) as child:
+            result = await app.call_tool("status", args)
+            self.assertFalse(result.isError)
+            child.assert_called_once_with(
+                self.db,
+                "lookup-many",
+                "desk",
+                "--as",
+                "editor",
+                "--key=-first",
+                "--key=other",
+                "--details",
+            )
+        for rows in (
+            [first],
+            [second, first],
+            [dict(first, index=False), second],
+            [first, dict(second, key="private-detail")],
+            [first, dict(first, index=1)],
+            [first, dict(first, index=1, id=3, reply_ids={"reviewer": [4]})],
+            [dict(first, reply_ids={"reviewer": [4, 2]}), second],
+            [dict(first, reply_ids={"reviewer": []}), second],
+            [
+                dict(
+                    first, recipients={"editor": "answered"}, reply_ids={"editor": [2]}
+                ),
+                second,
+            ],
+            [first, dict(index=1, code="lookup_unavailable")],
+        ):
+            with (
+                self.subTest(rows=rows),
+                patch("mailbox_mcp.mailbox", return_value=dict(statuses=rows)),
+            ):
+                failure = await app.call_tool("status", args)
+                self.assertTrue(failure.isError)
+                self.assertEqual(
+                    failure.structuredContent["code"], "lookup_unavailable"
+                )
+                self.assertNotIn("statuses", failure.structuredContent)
+                self.assertNotIn("private-detail", str(failure))
+
     async def test_status_batch_uses_one_mailbox_call(self):
         app = build(self.db, "desk", "editor", False)
         with patch("mailbox_mcp.mailbox", return_value={"statuses": []}) as command:

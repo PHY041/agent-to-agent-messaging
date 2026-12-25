@@ -190,21 +190,35 @@ def cli():
             help="Show who still owes a reply in English (en) or Chinese (zh). "
             "Omit this option for JSON.",
         )
-    lookup = commands.add_parser(
-        "lookup",
-        allow_abbrev=False,
-        help="Recover a sent message or reply by its retry key",
-        description="Find a sent message ID, parent ID and delivery states without "
-        "reading the message body or sending anything.",
-    )
-    lookup.add_argument("room", metavar="ROOM")
-    lookup.add_argument("--as", dest="role", required=True, metavar="SENDER")
-    lookup.add_argument(
-        "--key", required=True, metavar="TOKEN", help="Exact key used for send or reply"
-    )
-    lookup.add_argument(
-        "--details", action="store_true", help="Include direct reply IDs"
-    )
+    for action, help_text in (
+        ("lookup", "Recover a sent message or reply by its retry key"),
+        (
+            "lookup-many",
+            "Recover receipts in key order. Repeat --key for 1-100 distinct keys.",
+        ),
+    ):
+        lookup = commands.add_parser(
+            action,
+            allow_abbrev=False,
+            help=help_text,
+            description=help_text + " No message bodies are read or sent.",
+        )
+        lookup.add_argument("room", metavar="ROOM")
+        lookup.add_argument("--as", dest="role", required=True, metavar="SENDER")
+        if action == "lookup-many":
+            lookup.add_argument(
+                "--key", dest="keys", required=True, action="append", metavar="TOKEN"
+            )
+        else:
+            lookup.add_argument(
+                "--key",
+                required=True,
+                metavar="TOKEN",
+                help="Exact key used for send or reply",
+            )
+        lookup.add_argument(
+            "--details", action="store_true", help="Include direct reply IDs"
+        )
     for action in (
         "create",
         "send",
@@ -545,6 +559,33 @@ def _sent_by_key(db, room, sender, key):
     return row
 
 
+def _lookup_many(db, args):
+    """Resolve scoped keys and all matching receipts in the caller's snapshot."""
+    marks = ",".join("?" for _ in args.keys)
+    matches = {
+        token: (mid, parent)
+        for token, mid, parent in db.execute(
+            f"""SELECT token, id, reply_to FROM messages
+                WHERE room=? AND source=? AND token IN ({marks})""",
+            (args.room, args.role, *args.keys),
+        )
+    }
+    ids = [mid for mid, _ in matches.values()]
+    receipts = {}
+    if ids:
+        for row in _status_rows(db, args.room, ids, id_placeholders(ids), args.details):
+            require(row["recipients"], "Missing delivery receipts")
+            receipts[row["id"]] = row
+    rows = []
+    for index, key in enumerate(args.keys):
+        if key in matches:
+            mid, parent = matches[key]
+            rows.append(dict(index=index, reply_to=parent, **receipts[mid]))
+        else:
+            rows.append(dict(index=index, code=LOOKUP_NOT_FOUND["code"]))
+    return {"statuses": rows}
+
+
 def _check_page(after, limit):
     require(0 <= after <= MAX_ID, "Invalid cursor")
     if limit is not None:
@@ -808,6 +849,8 @@ def handle(db, args):
         return post(db, args, args.to)
     if action in ("inbox", "thread"):
         return read_messages(db, args)
+    if action == "lookup-many":
+        return _lookup_many(db, args)
     if action in ("status", "statuses", "lookup"):
         return read_status(db, args)
     if action in ("ack", "ack-many"):
@@ -902,8 +945,16 @@ def main(argv=None):
         _check_page(args.after or 0, args.limit)
     else:
         key = getattr(args, "key", None)
-    if key is not None:
-        require(re.fullmatch(r"[\w.:-]{1,128}", key), "Invalid message key")
+    if args.action == "lookup-many":
+        keys = args.keys
+        require(
+            1 <= len(keys) <= 100 and len(set(keys)) == len(keys),
+            "Use 1-100 distinct message keys",
+        )
+    else:
+        keys = [] if key is None else [key]
+    for token in keys:
+        require(re.fullmatch(r"[\w.:-]{1,128}", token), "Invalid message key")
     if args.action in ("send", "reply"):
         args.text = read_note()
     result = run_mailbox_command(args)
@@ -930,7 +981,10 @@ def run_mailbox_command(args):
     if getattr(args, "own_replies", False):
         with read_snapshot(args.db) as db:
             return handle(db, args)
-    if args.action == "lookup" or getattr(args, "replies_to_key", None) is not None:
+    if (
+        args.action in ("lookup", "lookup-many")
+        or getattr(args, "replies_to_key", None) is not None
+    ):
         try:
             with read_snapshot(args.db) as db:
                 return handle(db, args)

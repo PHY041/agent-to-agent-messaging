@@ -31,6 +31,10 @@ Key = Annotated[
         description="Reuse the exact key for lookup and identical retries. Avoid file:<number>, a2a: and poppy: adapter keys.",
     ),
 ]
+Keys = Annotated[
+    list[Key],
+    Field(min_length=1, max_length=100, json_schema_extra={"uniqueItems": True}),
+]
 
 
 class MailboxMCP(FastMCP):
@@ -121,6 +125,38 @@ def valid_own_reply_batch(data, ids, role):
         if not seen.isdisjoint(replies):
             return False
         seen.update(replies)
+    return True
+
+
+def valid_lookup_batch(data, count, members, role, details):
+    """Only return a complete ordered batch of receipts or explicit misses."""
+    if not isinstance(data, dict) or set(data) != {"statuses"}:
+        return False
+    rows = data["statuses"]
+    if not isinstance(rows, list) or len(rows) != count:
+        return False
+    peers = set(members) - {role}
+    seen = set()
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or type(row.get("index")) is not int:
+            return False
+        receipt = row.copy()
+        if receipt.pop("index") != index:
+            return False
+        if receipt == {"code": "lookup_not_found"}:
+            continue
+        if not valid_lookup(receipt, peers, details) or receipt["id"] in seen:
+            return False
+        seen.add(receipt["id"])
+        for peer, replies in receipt.get("reply_ids", {}).items():
+            if (receipt["recipients"][peer] == "answered") != bool(replies):
+                return False
+            last = receipt["id"]
+            for rid in replies:
+                if rid <= last or rid in seen:
+                    return False
+                seen.add(rid)
+                last = rid
     return True
 
 
@@ -253,26 +289,37 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         # Only an omitted field can use the empty default. Key requires min_length=1.
         key: Key = Field(default_factory=str),
         own_replies: StrictBool = False,
+        keys: Keys = Field(default_factory=list),
     ) -> Annotated[CallToolResult, dict[str, Any]]:
-        """Choose one message_id, a batch of message_ids or your original retry key.
+        """Choose exactly one of message_id, message_ids, key or keys.
 
         A key recovers your sent message ID, reply_to and receipts without text.
         lookup_not_found means no match in this snapshot. On lookup_unavailable,
         repeat the lookup after restoring access. Neither error authorizes a resend.
         A batch returns statuses for 1-100 distinct messages you sent in request order.
+        For keys, each row has a zero-based index and either a receipt or the
+        code lookup_not_found. A failed read returns no partial statuses.
         For your own messages, details=true lists direct reply_ids per recipient.
         Read selected replies with inbox(only=[...]).
         For messages addressed to you, use own_replies=true instead with
         message_id or message_ids. Every ID must belong to your inbox.
         Only your receipts and direct reply IDs are returned in request
-        order, even after acknowledgment. Omit details and key.
+        order, even after acknowledgment. Omit details, key and keys.
         """
-        if sum((message_id is not None, message_ids is not None, bool(key))) != 1:
-            raise ValueError("Choose exactly one of message_id, message_ids or key.")
+        selectors = (
+            message_id is not None,
+            message_ids is not None,
+            bool(key),
+            bool(keys),
+        )
+        if sum(selectors) != 1:
+            raise ValueError(
+                "Choose exactly one of message_id, message_ids, key or keys."
+            )
         extra = ("--details",) if details else ()
         if own_replies:
-            if key or details:
-                raise ValueError("Omit key and details with own_replies.")
+            if key or keys or details:
+                raise ValueError("Omit key, keys and details with own_replies.")
             batch = message_ids is not None
             ids = message_ids if batch else [message_id]
             if len(ids) != len(set(ids)):
@@ -295,6 +342,23 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
                 else valid_own_replies(data, message_id, role)
             )
             if not valid:
+                return lookup_error()
+        elif keys:
+            for token in keys:
+                validate_key(token)
+            try:
+                data = mailbox(
+                    db,
+                    "lookup-many",
+                    room,
+                    "--as",
+                    role,
+                    *(f"--key={token}" for token in keys),
+                    *extra,
+                )
+            except (OSError, subprocess.SubprocessError, ValueError):
+                return lookup_error()
+            if not valid_lookup_batch(data, len(keys), members, role, details):
                 return lookup_error()
         elif key:
             validate_key(key)
