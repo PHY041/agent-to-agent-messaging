@@ -155,6 +155,21 @@ class FileDropTest(unittest.TestCase):
             timeout=20,
         )
 
+    def test_cli_rejects_repeated_database_before_export_or_collect(self):
+        before = self.db.read_bytes()
+        other = self.root / "second.db"
+        other.write_bytes(before)
+        for action in ("export", "collect"):
+            with self.subTest(action=action):
+                result = self.cli(action, "--db", str(other))
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse(result.stdout)
+                self.assertIn(b"--db", result.stderr.splitlines()[-1])
+                for marker in (b"room.db", b"second.db", b"Traceback"):
+                    self.assertNotIn(marker, result.stderr)
+                self.assertEqual(self.db.read_bytes(), before)
+                self.assertEqual(other.read_bytes(), before)
+
     def test_cli_retry_preserves_binding_and_reports_only_the_failed_step(self):
         before = self.db.read_bytes()
         for part, target in (

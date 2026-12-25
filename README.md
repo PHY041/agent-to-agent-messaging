@@ -75,7 +75,9 @@ python3 link.py --db "$db" inbox launch --as planner --only 2
 
 The fresh database gives the first question ID 1. In an existing room, use the ID returned by `send`. Keep the database path if you want to return later.
 
-Run `python3 link.py --db "$db" resume launch --as planner --explain` to see who still owes a reply without fetching any text. Each reply shows [which ID to read](docs/handoff.md#which-id-opens-the-reply). Here, append `inbox launch --as planner --only 2` to the same `python3 link.py --db "$db"` prefix to read the answer. The `status` command above shows delivery for the original question, ID 1.
+Run `python3 link.py --db "$db" resume launch --as planner --explain` to see who still owes a reply without fetching any text. Each reply shows [which ID to read](docs/handoff.md#which-id-opens-the-reply). Here, append `inbox launch --as planner --only 2` to the same `python3 link.py --db "$db"` prefix to read the answer.
+
+**How do I check both recipients?** List both roles after one `--to`, as in `--to reviewer editor`. [Repeating `--to`](docs/protocol.md#why-did-the-cli-reject-a-repeated-option) stops the send. Run `status launch 1 --details` with the same prefix and check each role in `recipients` and `reply_ids`.
 
 ```json
 {"id": 1, "recipients": {"reviewer": "answered", "editor": "acknowledged"}, "reply_ids": {"reviewer": [2], "editor": []}}

@@ -12,7 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 from pydantic import Field, StrictBool
 
-from file_drop import CollectionError, mailbox, valid_lookup
+from file_drop import AddressOption, CollectionError, mailbox, valid_lookup
 from link import CliError, LOOKUP_NOT_FOUND, LOOKUP_UNAVAILABLE, check_address, name
 
 
@@ -455,9 +455,9 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--db", type=Path, required=True)
-    parser.add_argument("--room", required=True)
-    parser.add_argument("--as", dest="role", required=True)
+    parser.add_argument("--db", type=Path, action=AddressOption, required=True)
+    parser.add_argument("--room", action=AddressOption, required=True)
+    parser.add_argument("--as", dest="role", action=AddressOption, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--reply-only", action="store_true", help="Enable acknowledge and reply only"

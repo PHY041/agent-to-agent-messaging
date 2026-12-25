@@ -20,6 +20,7 @@ from mcp.client.stdio import stdio_client
 
 from file_drop import CollectionError, exchange, mailbox
 from link import LOOKUP_NOT_FOUND, post
+from mail_check import isolated_env
 from mailbox_mcp import build
 
 
@@ -54,6 +55,40 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                     timeout=20,
                 )
                 self.assertEqual(result.returncode, 2)
+
+    def test_startup_rejects_repeated_address_options(self):
+        before = self.db.read_bytes()
+        other = self.db.with_name("second.db")
+        other.write_bytes(before)
+        for flag, value in (
+            ("--db", str(other)),
+            ("--room", "desk"),
+            ("--as", "observer"),
+        ):
+            with self.subTest(flag=flag):
+                args = self.server_args("reviewer", "--write", f"{flag}={value}")
+                result = subprocess.run(
+                    [sys.executable, *args],
+                    env=isolated_env(self.db.parent.resolve()),
+                    cwd=self.db.parent,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=20,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse(result.stdout)
+                self.assertIn(flag.encode(), result.stderr.splitlines()[-1])
+                for marker in (
+                    b"test.db",
+                    b"second.db",
+                    b"desk",
+                    b"reviewer",
+                    b"observer",
+                    b"Traceback",
+                ):
+                    self.assertNotIn(marker, result.stderr)
+                self.assertEqual(self.db.read_bytes(), before)
+                self.assertEqual(other.read_bytes(), before)
 
     def test_startup_checks_membership_without_fetching_messages(self):
         with patch("mailbox_mcp.mailbox") as command:

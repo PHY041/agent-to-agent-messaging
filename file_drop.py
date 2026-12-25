@@ -17,6 +17,15 @@ import tempfile
 from time import monotonic, sleep
 
 
+class AddressOption(argparse.Action):
+    """Bind each adapter address once, including when run in isolated mode."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            raise argparse.ArgumentError(self, "supply this option only once")
+        setattr(namespace, self.dest, values)
+
+
 def mailbox(db, *args, body="", env=None, cwd=None):
     result = subprocess.run(
         [
@@ -350,7 +359,7 @@ if __name__ == "__main__":
         epilog="Only code=reply_pending on stderr signals that the same collect "
         "command may be polled again. Never resend automatically.",
     )
-    parser.add_argument("--db", type=Path, required=True)
+    parser.add_argument("--db", type=Path, action=AddressOption, required=True)
     parser.add_argument("action", choices=["export", "collect"])
     parser.add_argument("room")
     parser.add_argument("peer")
