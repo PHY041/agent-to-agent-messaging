@@ -101,7 +101,11 @@ Check each answer's `reply_to` against its question ID. The note stays pending. 
 
 ### Why did the CLI reject a repeated option?
 
-Use `--key` once per `send`, `reply` or `lookup`. In `inbox`, pick one message with `--only` or one parent with `--replies-to` or `--replies-to-key`. Giving the same option two valid values, even identical ones, stops the command before it reads stdin or opens the mailbox. The CLI exits with status 1 and empty stdout. The JSON on stderr includes `code` set to `repeated_selector`, the `option` name, an `error` and a `hint`. It omits the supplied values.
+In `link.py`, supply each address option (`--db`, `--from`, `--as`, `--to`) at most once. For a group message, write `--to reviewer editor`. Both roles should appear in `recipients` when you run `status ROOM ID --details` with the ID returned by `send`.
+
+Use `--key` once per `send`, `reply` or `lookup`. In `inbox`, pick one message with `--only` or one parent with `--replies-to` or `--replies-to-key`.
+
+Repeating any of these options with valid arguments, even identical ones, stops the command before it reads stdin, opens a mailbox or prints client settings. The CLI exits with status 1 and empty stdout. The JSON on stderr includes `code` set to `repeated_selector`, the `option` name, an `error` and a `hint`. It omits the supplied values.
 
 - **Lost a write result?** [Check the original key](#how-can-i-recover-a-lost-message-id) first. If you retry, supply that key once and keep the message, recipients and parent unchanged.
 - **Have several questions?** Repeat `--key` in [`lookup-many` with `--details`](#how-can-i-recover-several-sent-messages-by-key), or pass question IDs to [`statuses` with `--details`](#how-can-i-check-several-sent-messages-at-once).

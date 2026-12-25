@@ -183,7 +183,7 @@ On success, stdout contains exactly the same configuration as plain `connect`. O
 | `acp` | Include the JSON `mcpServers` array alongside the workspace `cwd` in the new session's `session/new` parameters. |
 | `dsh-patch` | Save the YAML privately and supply `--patch /absolute/path/to/mail.yml` to a trusted DSH ACP launcher. Use one route per session. |
 
-The local server opens no HTTP port. Run one process per role. It exits if the room or role is missing. The client cannot supply a different role, room or database through a tool argument.
+The local server opens no HTTP port. Run one process per role. If you start `mailbox_mcp.py` directly, pass `--db`, `--room` and `--as` once each. A missing or repeated address option stops startup with exit status 2. To change roles, regenerate the settings for the intended role. The client cannot supply a different role, room or database through a tool argument.
 
 | Access | Tools exposed |
 | --- | --- |
@@ -319,7 +319,7 @@ python -B -m unittest tests.test_a2a_mail.MailPairTests.test_reconnect_reads_onl
 
 ## File-capable assistants
 
-Use a fresh, private parent directory on the same computer. In the new `launch` room created above, send one question and export its text plus a random correlation ticket. Replace `1` with the returned ID if the database already contains mail.
+Use a fresh, private parent directory on the same computer. In the new `launch` room created above, send one question and export its text plus a random correlation ticket. Replace `1` with the returned ID if the database already contains mail. Give `file_drop.py` one `--db` path. Repeating that option stops both `export` and `collect` with exit status 2 before accessing either mailbox.
 
 ```sh
 printf '%s\n' 'Is the summary ready?' |

@@ -548,6 +548,85 @@ class RoomTest(unittest.TestCase):
         self.assertEqual(len(self.call("thread work")["messages"]), 2)
         self.assertEqual(len(self.call("thread other")["messages"]), 1)
 
+    def test_repeated_sender_or_recipient_stops_before_reading_the_note(self):
+        for options, option, hint in (
+            ("--from dev --from=lead --to docs", "--from", "sender"),
+            ("--from lead --to dev --to=docs", "--to", "--to ROLE1 ROLE2"),
+            ("--to dev docs --from lead --to dev", "--to", "--to ROLE1 ROLE2"),
+            ("--to dev --to dev --from lead", "--to", "--to ROLE1 ROLE2"),
+        ):
+            with self.subTest(options=options):
+                with (
+                    patch("link.read_note", side_effect=AssertionError),
+                    self.assertRaises(link.CliError) as error,
+                ):
+                    self.call(f"send work {options} --key private-key", "Private")
+                report = error.exception.report
+                self.assertEqual(report["code"], "repeated_selector")
+                self.assertEqual(report["option"], option)
+                self.assertIn(hint, report["hint"])
+                for value in ("dev", "docs", "lead", "private-key"):
+                    self.assertNotIn(value, json.dumps(report))
+
+    def test_repeated_role_stops_before_lookup_or_client_setup(self):
+        for command in (
+            "connect work --write --verify",
+            "resume work",
+            "lookup work --key private",
+            "lookup-many work --key a --key b",
+            "status work 1 --own-replies",
+            "statuses work 1 2 --details",
+            "inbox work",
+            "reply work 1 --key private",
+            "ack work 1",
+            "ack-many work 1 2",
+        ):
+            with self.subTest(command=command):
+                with (
+                    patch("link.read_note", side_effect=AssertionError),
+                    patch("link.check_address", side_effect=AssertionError),
+                    patch("link.run_mailbox_command", side_effect=AssertionError),
+                    self.assertRaises(link.CliError) as error,
+                ):
+                    self.call(f"{command} --as dev --as=docs")
+                report = error.exception.report
+                self.assertEqual(report["code"], "repeated_selector")
+                self.assertEqual(report["option"], "--as")
+                self.assertNotIn("dev", json.dumps(report))
+                self.assertNotIn("docs", json.dumps(report))
+
+    def test_repeated_database_cannot_create_either_mailbox(self):
+        a, b = (self.path.with_name(f"{name} file.db") for name in ("one", "two"))
+        with self.assertRaises(link.CliError) as error:
+            link.main(["--db", str(a), f"--db={b}", "create", "work", "dev", "docs"])
+        self.assertFalse(a.exists() or b.exists())
+        report = error.exception.report
+        self.assertEqual(report["code"], "repeated_selector")
+        self.assertEqual(report["option"], "--db")
+        for path in (a, b):
+            self.assertNotIn(path.name, json.dumps(report))
+
+    def test_group_retry_keeps_both_recipients_and_their_independent_receipts(self):
+        send = "send work --from lead --key group --to"
+        self.assertEqual(self.call(f"{send} dev docs", "Ready?")["id"], 1)
+        self.call("reply work 1 --as dev --key answer", "Yes")
+        self.call("ack work 1 --as docs")
+        before = self.path.read_bytes()
+        with self.assertRaises(link.CliError):
+            self.call(f"{send} dev --to docs", "Ready?")
+        self.assertEqual(
+            self.call(f"{send} docs dev", "Ready?"), dict(id=1, duplicate=True)
+        )
+        for role in ("dev", "docs"):
+            [question] = self.call(f"inbox work --as {role}")["messages"]
+            self.assertEqual(question["to"], ["dev", "docs"])
+        receipt = self.call("status work 1 --details")
+        self.assertEqual(
+            receipt["recipients"], {"dev": "answered", "docs": "acknowledged"}
+        )
+        self.assertEqual(receipt["reply_ids"], {"dev": [2], "docs": []})
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_repeated_selector_fails_before_reading_input_or_mailbox(self):
         cases = (
             ("lookup work --as lead", "--key", "-私信", "second", "lookup-many"),

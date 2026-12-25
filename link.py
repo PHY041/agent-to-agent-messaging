@@ -96,7 +96,7 @@ def check_address(db: Path, room: str, role: str) -> list[str]:
 
 
 class _SingleSelector(argparse.Action):
-    """A second selector must never replace a read target or a retry key."""
+    """A second selector must never replace an address, read target or retry key."""
 
     def __init__(self, *args, hint, **kwargs):
         super().__init__(*args, **kwargs)
@@ -123,10 +123,25 @@ def _selector_id(value):
         raise argparse.ArgumentTypeError("expected a numeric message ID") from None
 
 
+def _add_role(parser, *, required=True, **kwargs):
+    parser.add_argument(
+        "--as",
+        dest="role",
+        action=_SingleSelector,
+        hint="Choose one role for this operation. Run separate commands for other roles.",
+        required=required,
+        **kwargs,
+    )
+
+
 def cli():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
-        "--db", type=Path, help="Private SQLite file (except demo, discover and check)"
+        "--db",
+        type=Path,
+        action=_SingleSelector,
+        hint="Choose one mailbox path before the command.",
+        help="Private SQLite file (except demo, discover and check)",
     )
     commands = parser.add_subparsers(dest="action", required=True)
     demo = commands.add_parser(
@@ -165,7 +180,7 @@ def cli():
         "connect", allow_abbrev=False, help="Print a role-bound client configuration"
     )
     connect.add_argument("room", metavar="ROOM")
-    connect.add_argument("--as", dest="role", required=True)
+    _add_role(connect)
     connect.add_argument(
         "--format", choices=("mcp", "codex", "acp", "dsh-patch"), default="mcp"
     )
@@ -198,7 +213,7 @@ def cli():
         help="Find outstanding messages and replies without reading bodies",
     )
     resume_cmd.add_argument("room", metavar="ROOM")
-    resume_cmd.add_argument("--as", dest="role", required=True)
+    _add_role(resume_cmd)
     resume_cmd.add_argument(
         "--limit", type=int, default=20, help="Maximum per list (1-100)"
     )
@@ -232,7 +247,7 @@ def cli():
             description=help_text + " No message bodies are read or sent.",
         )
         lookup.add_argument("room", metavar="ROOM")
-        lookup.add_argument("--as", dest="role", required=True, metavar="SENDER")
+        _add_role(lookup, metavar="SENDER")
         if action == "lookup-many":
             lookup.add_argument(
                 "--key", dest="keys", required=True, action="append", metavar="TOKEN"
@@ -287,19 +302,32 @@ def cli():
                 action="store_true",
                 help="With --as RECIPIENT, show only this role's receipts and direct reply IDs",
             )
-            cmd.add_argument(
-                "--as",
-                dest="role",
+            _add_role(
+                cmd,
                 metavar="ROLE",
                 required=action == "statuses",
                 default=argparse.SUPPRESS,
                 help="Select the original sender, or the recipient with --own-replies",
             )
         if action == "send":
-            cmd.add_argument("--from", dest="role", required=True)
-            cmd.add_argument("--to", nargs="+", required=True, metavar="ROLE")
+            cmd.add_argument(
+                "--from",
+                dest="role",
+                action=_SingleSelector,
+                hint="Choose one sender. For a retry, keep the original sender and key.",
+                required=True,
+            )
+            cmd.add_argument(
+                "--to",
+                nargs="+",
+                action=_SingleSelector,
+                hint="List all intended recipients together, as in --to ROLE1 ROLE2.",
+                required=True,
+                metavar="ROLE",
+                help="List all recipients after one --to, for example --to dev docs",
+            )
         if action in ("inbox", "reply", "ack", "ack-many"):
-            cmd.add_argument("--as", dest="role", required=True)
+            _add_role(cmd)
         if action in ("send", "reply"):
             cmd.add_argument(
                 "--key",
