@@ -1,13 +1,15 @@
 """Every call opens a fresh SQLite connection to a temporary mailbox."""
 
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from bench_resume import compare, compare_replies
 import link
 
 
@@ -55,6 +57,480 @@ class RoomTest(unittest.TestCase):
         self.assertEqual(self.call("inbox work --as docs")["messages"], [note])
         self.assertEqual(self.call("thread work")["messages"], [note, response])
 
+    def test_conditional_reply_preserves_replay_and_other_recipients(self):
+        self.call("send work --from lead --to docs dev --key question", "Ready?")
+        self.call("ack work 1 --as docs")
+        command = "reply work 1 --as docs --if-unanswered --key "
+        first = self.call(command + "a", "Ready")
+        before = self.path.read_bytes()
+        self.assertEqual(self.call(command + "a", "Ready"), dict(first, duplicate=True))
+        with self.assertRaisesRegex(ValueError, "Key already used"):
+            self.call(command + "a", "Changed")
+        with self.assertRaises(link.CliError) as caught:
+            self.call(command + "b", "Ready")
+        self.assertEqual(caught.exception.report["code"], "reply_already_recorded")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.call("reply work 1 --as dev --key a --if-unanswered", "Pending")
+        self.call("reply work 1 --as docs --key b", "Follow-up")
+        answers = self.call("inbox work --as lead --replies-to 1")["messages"]
+        self.assertEqual(
+            [m["text"] for m in answers], ["Ready", "Pending", "Follow-up"]
+        )
+
+    def test_guarded_reply_distinguishes_begin_failure_from_later_errors(self):
+        self.call("send work --from lead --to dev --key q", "Ready?")
+        command = "reply work 1 --as dev --key a"
+        guarded = command + " --if-unanswered"
+        connect = sqlite3.connect
+        with closing(connect(self.path)) as writer, writer:
+            writer.execute("BEGIN IMMEDIATE")
+            with patch(
+                "sqlite3.connect", side_effect=lambda path: connect(path, timeout=0)
+            ):
+                with self.assertRaises(link.CliError) as failed:
+                    self.call(guarded, "Reviewed")
+                self.assertEqual(failed.exception.report["code"], "reply_not_started")
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.call(command, "Reviewed")
+        with patch(
+            "link.handle", side_effect=sqlite3.OperationalError("storage error")
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.call(guarded, "Reviewed")
+        self.assertEqual(self.call("status work 1")["recipients"], {"dev": "pending"})
+        self.assertEqual(self.call(guarded, "Reviewed"), {"id": 2, "duplicate": False})
+
+    def test_ack_many_commits_once_and_preserves_other_deliveries(self):
+        for key in ("seen", "answered", "new", "skipped"):
+            self.call(f"send work --from lead --to docs dev --key {key}", key)
+        self.call("ack work 1 --as dev")
+        self.call("reply work 2 --as dev --key done", "Done")
+        statements = []
+        connect = sqlite3.connect
+
+        def trace(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(statements.append)
+            return db
+
+        command = "ack-many work 3 1 2 --as dev"
+        with patch("sqlite3.connect", side_effect=trace):
+            result = self.call(command)
+        self.assertEqual(
+            result,
+            dict(
+                receipts=[
+                    dict(id=3, role="dev", status="acknowledged"),
+                    dict(id=1, role="dev", status="acknowledged"),
+                    dict(id=2, role="dev", status="answered"),
+                ]
+            ),
+        )
+        self.assertEqual(statements.count("BEGIN IMMEDIATE"), 1)
+        self.assertEqual(statements.count("COMMIT"), 1)
+        self.assertEqual(sum(sql.startswith("UPDATE") for sql in statements), 1)
+        self.assertFalse(any("body" in sql or "token" in sql for sql in statements))
+        rows = self.call("statuses work 1 2 3 4 --as lead")["statuses"]
+        self.assertEqual(
+            [r["recipients"] for r in rows],
+            [
+                dict(docs="pending", dev=s)
+                for s in ("acknowledged", "answered", "acknowledged", "pending")
+            ],
+        )
+        before = self.path.read_bytes()
+        self.assertEqual(self.call(command), result)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_ack_many_rejects_invalid_selections_and_rolls_back_partial_updates(self):
+        self.call("send work --from lead --to dev --key a", "First")
+        self.call("send work --from lead --to dev --key b", "Second")
+        self.call("send work --from lead --to docs --key c", "Other role")
+        self.call("create side lead dev")
+        self.call("send side --from lead --to dev --key a", "Other room")
+        before = self.path.read_bytes()
+        for bad in (1, 3, 4, 999, 0, -1, 2**63):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.call(f"ack-many work 1 {bad} 2 --as dev")
+        for cmd in (
+            "ack-many work --as dev",
+            "ack-many work 1 2",
+            "ack work 1 2 --as dev",
+        ):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.call(cmd)
+        self.assertEqual(self.path.read_bytes(), before)
+
+        # Force a short update after validation. The successful row must also roll back.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                """CREATE TRIGGER skip_second BEFORE UPDATE ON deliveries
+                   WHEN OLD.message=2 BEGIN SELECT RAISE(IGNORE); END"""
+            )
+        with self.assertRaisesRegex(ValueError, "Incomplete acknowledgment"):
+            self.call("ack-many work 1 2 --as dev")
+        rows = self.call("statuses work 1 2 --as lead")["statuses"]
+        self.assertEqual([row["recipients"]["dev"] for row in rows], ["pending"] * 2)
+
+    def test_resume_on_old_mailbox_before_and_after_create(self):
+        def index_columns():
+            with closing(sqlite3.connect(self.path)) as db:
+                return [
+                    row[2] for row in db.execute("PRAGMA index_info(resume_messages)")
+                ]
+
+        columns = ["room", "id", "source", "reply_to"]
+        self.assertEqual(index_columns(), columns)
+        self.call("send work --from lead --to dev docs --key ask", "Private")
+        self.call("send work --from docs --to lead --key check", "Private")
+        # Simulate the original three-table mailbox on this temporary copy.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DROP INDEX resume_messages")
+            db.execute("DROP INDEX replies_by_parent")
+            db.execute("DROP TABLE exports")
+        before = self.path.read_bytes()
+        cmd = "resume work --as lead --limit 1"
+        first = self.call(cmd)
+        more = cmd + " --cursor " + first["next_cursor"]
+        last = self.call(more)
+        self.assertEqual(last["waiting_on"][0]["recipient"], "docs")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.call("send work --from docs --to extra --key other", "Unrelated")
+        self.assertEqual(index_columns(), [])
+
+        self.call("create new lead dev")
+        self.call("create another lead dev")
+        self.assertEqual(index_columns(), columns)
+        self.assertEqual(self.call(cmd), first)
+        self.assertEqual(self.call(more), last)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM exports").fetchone(), (0,)
+            )
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+    def test_reply_index_installs_only_on_successful_room_creation(self):
+        def columns():
+            with closing(sqlite3.connect(self.path)) as db:
+                return [
+                    row[2] for row in db.execute("PRAGMA index_info(replies_by_parent)")
+                ]
+
+        indexed = ["room", "reply_to", "id", "source"]
+        self.assertEqual(columns(), indexed)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DROP INDEX replies_by_parent")
+        self.call("send work --from lead --to dev docs --key q", "Review")
+        self.call("reply work 1 --as dev --key start", "Partial")
+        self.call("ack work 2 --as lead")
+        self.call("reply work 1 --as docs --key answer", "Ready")
+        self.call("reply work 2 --as lead --key follow", "When?")
+        self.call("reply work 1 --as dev --key finish", "Done")
+        with self.assertRaises(ValueError):
+            self.call("create work lead dev")
+
+        page = "inbox work --as lead --replies-to 1 --limit 2"
+        queries = (
+            page,
+            page + " --after 3",
+            "statuses work 4 1 --as lead --details",
+            "lookup work --as lead --key q --details",
+        )
+        before = self.path.read_bytes()
+        expected = [self.call(cmd) for cmd in queries]
+        self.assertEqual(expected[0]["next_after"], 3)
+        self.assertEqual([m["id"] for m in expected[1]["messages"]], [5])
+        self.assertEqual(
+            expected[2]["statuses"][1]["reply_ids"], {"dev": [2, 5], "docs": [3]}
+        )
+        self.assertEqual(columns(), [])
+        self.assertEqual(self.path.read_bytes(), before)
+
+        self.call("create other lead dev")
+        self.assertEqual(columns(), indexed)
+        with closing(sqlite3.connect(self.path)) as db:
+            indexes = {
+                row[1]: row[4] for row in db.execute("PRAGMA index_list(messages)")
+            }
+            self.assertEqual(indexes["replies_by_parent"], 1)  # Partial index.
+        self.assertEqual([self.call(cmd) for cmd in queries], expected)
+        self.call("reply work 1 --as docs --key update", "Late update")
+        self.assertEqual(self.call(queries[3])["reply_ids"]["docs"], [3, 6])
+
+    def test_inbox_filters_before_python_decodes_unrelated_mail(self):
+        first = self.call("send work --from lead --to dev --key prior", "Earlier")["id"]
+        hidden = self.call("send work --from lead --to docs --key other", "Unrelated")[
+            "id"
+        ]
+        self.call("create side lead dev")
+        self.call("send side --from lead --to dev --key side", "Other room")
+        group = self.call("send work --from lead --to extra dev docs --key g", "Group")[
+            "id"
+        ]
+        self.call(f"ack work {group} --as dev")
+        self.call(f"reply work {group} --as docs --key reply", "Other reply")
+
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA query_only=ON")
+            decoded = []
+
+            def observe(raw):
+                decoded.append(raw.decode())
+                return decoded[-1]
+
+            db.text_factory = observe
+            args = link.cli().parse_args(f"inbox work --as dev --after {first}".split())
+            result = link.handle(db, args)
+            self.assertEqual(decoded.count("Group"), 1)
+            self.assertTrue(
+                set(decoded).isdisjoint(
+                    {"Earlier", "Unrelated", "Other room", "Other reply"}
+                )
+            )
+
+        self.assertEqual(result, self.call(f"inbox work --as dev --only {group}"))
+        self.assertEqual(result["messages"][0]["to"], ["extra", "dev", "docs"])
+        self.assertEqual(
+            self.call(f"inbox work --as dev --after {group}")["messages"], []
+        )
+        with self.assertRaises(ValueError):
+            self.call(f"inbox work --as dev --only {hidden}")
+        thread = self.call(f"thread work --after {first}")["messages"]
+        self.assertEqual(
+            [m["text"] for m in thread], ["Unrelated", "Group", "Other reply"]
+        )
+        self.assertEqual(thread[-1]["reply_to"], group)
+        self.assertEqual(thread[1], result["messages"][0])
+
+    def test_inbox_ids_read_only_selected_bodies_in_request_order(self):
+        first = self.call("send work --from lead --to dev --key a", "First")["id"]
+        self.call("send work --from lead --to dev --key b", "Skip me")
+        last = self.call("send work --from lead --to extra dev docs --key c", "Last")[
+            "id"
+        ]
+        self.call(f"ack work {first} --as dev")
+        command = "inbox work --as dev"
+        selected = f"{command} --ids {last} {first}"
+        expected = [
+            self.call(f"{command} --only {mid}")["messages"][0] for mid in (last, first)
+        ]
+        self.assertEqual(expected[0]["to"], ["extra", "dev", "docs"])
+        self.assertEqual(
+            self.call(f"{command} --ids {last}"), self.call(f"{command} --only {last}")
+        )
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DROP INDEX resume_messages")
+            db.execute("DROP INDEX replies_by_parent")
+            db.execute("PRAGMA query_only=ON")
+            decoded, statements = [], []
+
+            def observe(raw):
+                decoded.append(raw.decode())
+                return decoded[-1]
+
+            db.text_factory = observe
+            db.set_trace_callback(statements.append)
+            result = link.handle(db, link.cli().parse_args(selected.split()))
+            self.assertLessEqual(len(statements), 3)
+            self.assertEqual(decoded.count("First"), 1)
+            self.assertEqual(decoded.count("Last"), 1)
+            self.assertNotIn("Skip me", decoded)
+        before = self.path.read_bytes()
+        self.assertEqual(result, dict(room="work", messages=expected))
+        self.assertEqual(self.call(selected), result)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_invalid_inbox_batch_fails_before_fetching_any_body(self):
+        own = self.call("send work --from lead --to dev --key a", "Mine")["id"]
+        hidden = self.call("send work --from lead --to docs --key b", "Other role")[
+            "id"
+        ]
+        self.call("create side lead dev")
+        side = self.call("send side --from lead --to dev --key c", "Other room")["id"]
+        parser = link.cli()
+        command = "inbox work --as dev --ids"
+        with closing(sqlite3.connect(self.path)) as db:
+
+            def deny_body(action, table, column, *_):
+                if (
+                    action == sqlite3.SQLITE_READ
+                    and table == "messages"
+                    and column == "body"
+                ):
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            db.set_authorizer(deny_body)
+            for bad in (own, hidden, side, 999, 0, -1, 2**63):
+                args = parser.parse_args(f"{command} {own} {bad}".split())
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    link.handle(db, args)
+        invalid = (
+            "",
+            "1 --after 0",
+            "1 --only 1",
+            "1 --limit 2",
+            " ".join(map(str, range(1, 102))),
+        )
+        for suffix in invalid:
+            with (
+                self.subTest(suffix=suffix),
+                redirect_stderr(io.StringIO()),
+                self.assertRaises((ValueError, SystemExit)),
+            ):
+                self.call(f"{command} {suffix}")
+
+    def test_room_and_inbox_reads_do_not_issue_one_select_per_message(self):
+        parser = link.cli()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DROP INDEX resume_messages")
+            db.execute("DROP INDEX replies_by_parent")
+            for i in range(50):
+                args = parser.parse_args(
+                    f"send work --from lead --to docs extra dev --key k{i}".split()
+                )
+                args.text = f"Note {i}"
+                link.handle(db, args)
+            for cmd in ("inbox work --as dev", "thread work"):
+                with self.subTest(command=cmd):
+                    statements = []
+                    db.set_trace_callback(statements.append)
+                    page = link.handle(db, parser.parse_args(cmd.split()))
+                    db.set_trace_callback(None)
+                    self.assertEqual(len(page["messages"]), 50)
+                    self.assertTrue(
+                        all(
+                            row["to"] == ["docs", "extra", "dev"]
+                            for row in page["messages"]
+                        )
+                    )
+                    self.assertLessEqual(len(statements), 2)
+
+    def test_inbox_batch_does_not_decode_the_next_body(self):
+        self.call("send work --from lead --to docs --key first", "Selected")
+        self.call("send work --from lead --to dev --key skip", "Other role")
+        self.call("send work --from lead --to docs --key next", "Next page")
+        args = link.cli().parse_args("inbox work --as docs --limit 1".split())
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA query_only=ON")
+            decoded = []
+
+            def decode(value):
+                decoded.append(value.decode())
+                return decoded[-1]
+
+            db.text_factory = decode
+            page = link.handle(db, args)
+            self.assertEqual(page["next_after"], page["messages"][0]["id"])
+            self.assertEqual(decoded.count("Selected"), 1)
+            self.assertTrue(set(decoded).isdisjoint({"Other role", "Next page"}))
+
+    def test_reply_filter_checks_sender_before_selecting_text(self):
+        self.call("send work --from dev --to lead --key other", "Another sender")
+        self.call("create side lead dev")
+        self.call("send side --from lead --to dev --key elsewhere", "Another room")
+        parser = link.cli()
+        with closing(sqlite3.connect(self.path)) as db:
+
+            def metadata_only(action, table, column, *_):
+                if (
+                    action == sqlite3.SQLITE_READ
+                    and table == "messages"
+                    and column in ("body", "token")
+                ):
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            db.set_authorizer(metadata_only)
+            for parent in (1, 2, 999, 0, -1, 2**63):
+                cmd = f"inbox work --as lead --replies-to {parent} --after 999"
+                with self.subTest(parent=parent), self.assertRaises(ValueError) as exc:
+                    link.handle(db, parser.parse_args(cmd.split()))
+                if 0 < parent <= link.MAX_ID:
+                    self.assertEqual(
+                        str(exc.exception), "Parent message unavailable for this sender"
+                    )
+
+    def test_reply_filter_bounds_body_reads_even_without_an_index(self):
+        self.call("send work --from lead --to dev --key ask", "Parent")
+        self.call("send work --from dev --to lead --key note", "Unrelated")
+        parser = link.cli()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DROP INDEX resume_messages")
+            db.execute("DROP INDEX replies_by_parent")
+            for i in range(101):
+                args = parser.parse_args(f"reply work 1 --as dev --key r{i}".split())
+                args.text = f"Answer {i}"
+                link.handle(db, args)
+        cmd = "inbox work --as lead --replies-to 1"
+        before = self.path.read_bytes()
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA query_only=ON")
+            decoded = []
+
+            def observe(raw):
+                decoded.append(raw.decode())
+                return decoded[-1]
+
+            db.text_factory = observe
+            page = link.handle(db, parser.parse_args(cmd.split()))
+            self.assertEqual([m["id"] for m in page["messages"]], list(range(3, 23)))
+            self.assertEqual(page["next_after"], 22)
+            self.assertEqual(
+                [v for v in decoded if v.startswith("Answer ")],
+                [f"Answer {i}" for i in range(20)],
+            )
+            self.assertTrue(set(decoded).isdisjoint({"Parent", "Unrelated"}))
+        page = self.call(cmd + " --limit 100")
+        self.assertEqual(len(page["messages"]), 100)
+        self.assertEqual(page["next_after"], 102)
+        self.assertEqual(
+            self.call(cmd + " --after 102"),
+            self.call("inbox work --as lead --only 103"),
+        )
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_index_benchmark_checks_all_six_pages_without_speed_thresholds(self):
+        result = compare(2)
+        self.assertEqual(result["settled_pairs"], 2)
+        for name in ("first_ms", "last_ms", "file_bytes"):
+            self.assertEqual(set(result[name]), {"plain", "indexed"})
+        self.assertGreater(result["file_bytes"]["plain"], 0)
+
+    def test_reply_benchmark_compares_equivalent_reads_and_inserts(self):
+        report = compare_replies(3, batch=2)
+        self.assertEqual(report["settled_pairs"], 3)
+        self.assertEqual(report["pairs_per_write"], 2)
+        for metric in (
+            "file_bytes",
+            "oldest_ms",
+            "newest_ms",
+            "full_page_ms",
+            "details_ms",
+            "batch_details_ms",
+            "write_ms",
+        ):
+            self.assertEqual(set(report[metric]), {"resume_only", "with_replies"})
+            self.assertTrue(all(value >= 0 for value in report[metric].values()))
+
+    def test_resume_query_never_requests_message_text_or_retry_keys(self):
+        self.call("send work --from lead --to docs dev --key request", "Private")
+        reads = set()
+
+        def audit(action, table, column, database, trigger):
+            if action == sqlite3.SQLITE_READ and table == "messages":
+                reads.add(column)
+            return sqlite3.SQLITE_OK
+
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.set_authorizer(audit)
+            first = link.resume(db, "work", "lead", 1)
+            last = link.resume(db, "work", "lead", 1, first["next_cursor"])
+            self.assertNotIn("next_cursor", last)
+        self.assertIn("source", reads)
+        self.assertTrue(reads.isdisjoint({"token", "body"}))
+
     def test_key_scope_and_content_conflicts(self):
         send = "send work --from lead --to docs dev --key k"
         mid = self.call(send, "Hello")["id"]
@@ -71,6 +547,134 @@ class RoomTest(unittest.TestCase):
         self.call("send other --from lead --to docs --key k", "Hello")
         self.assertEqual(len(self.call("thread work")["messages"]), 2)
         self.assertEqual(len(self.call("thread other")["messages"]), 1)
+
+    def test_lookup_recovers_a_receipt_by_room_sender_and_exact_key(self):
+        token = "--key=-审查:1"
+        question = self.call(f"send work --from lead --to dev docs {token}", "Ask")
+        mid = question["id"]
+        rid = self.call(f"reply work {mid} --as dev {token}", "Private reply")["id"]
+        self.call("create other lead dev")
+        other = self.call(f"send other --from dev --to lead {token}", "Other")["id"]
+
+        query = f"lookup work --as dev {token}"
+        before = self.path.read_bytes()
+        with patch("link.read_note", side_effect=AssertionError):
+            self.assertEqual(
+                self.call(query),
+                dict(id=rid, reply_to=mid, recipients={"lead": "pending"}),
+            )
+            self.assertEqual(
+                self.call(f"lookup work {token} --as lead --details"),
+                dict(
+                    id=mid,
+                    reply_to=None,
+                    recipients={"dev": "answered", "docs": "pending"},
+                    reply_ids={"dev": [rid], "docs": []},
+                ),
+            )
+            self.assertEqual(self.call(f"lookup other --as dev {token}")["id"], other)
+        self.assertEqual(self.path.read_bytes(), before)
+
+        follow = self.call(f"reply work {rid} --as lead --key follow", "Private")["id"]
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA query_only=ON")
+            reads = set()
+
+            def audit(action, table, column, *_):
+                if action == sqlite3.SQLITE_READ and table == "messages":
+                    reads.add(column)
+                return sqlite3.SQLITE_OK
+
+            db.set_authorizer(audit)
+            args = link.cli().parse_args((query + " --details").split())
+            result = link.handle(db, args)
+        self.assertIn("token", reads)
+        self.assertNotIn("body", reads)
+        self.assertEqual(
+            result,
+            dict(
+                id=rid,
+                reply_to=mid,
+                recipients={"lead": "answered"},
+                reply_ids={"lead": [follow]},
+            ),
+        )
+
+    def test_lookup_requires_a_sender_and_never_falls_back_to_another_scope(self):
+        self.call("send work --from lead --to dev --key Private", "Secret")
+        self.call("create other lead dev")
+        for options in (
+            "work --as dev --key Private",
+            "other --as lead --key Private",
+            "work --as lead --key private",
+        ):
+            with self.subTest(options=options):
+                with self.assertRaises(ValueError) as caught:
+                    self.call(f"lookup {options} --details")
+                self.assertEqual(
+                    str(caught.exception),
+                    "No message found for this room, sender and key",
+                )
+        for key in ("", "not!valid", "x" * 129):
+            with (
+                self.subTest(key=key),
+                self.assertRaisesRegex(ValueError, "Invalid message key"),
+            ):
+                self.call(f"lookup work --as lead --key={key}")
+        for options in ("--key Private", "--as lead", "1 --as lead --key Private"):
+            with (
+                self.subTest(options=options),
+                redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                self.call(f"lookup work {options}")
+
+    def test_lookup_miss_is_only_about_the_current_snapshot(self):
+        query = "lookup work --as lead --key in-flight"
+        args = link.cli().parse_args(
+            "send work --from lead --to dev --key in-flight".split()
+        )
+        args.text = "Not yet committed"
+        with closing(sqlite3.connect(self.path)) as writer, writer:
+            writer.execute("BEGIN IMMEDIATE")
+            sent = link.handle(writer, args)
+            with self.assertRaises(link.CliError) as caught:
+                self.call(query)
+            self.assertEqual(caught.exception.report["code"], "lookup_not_found")
+            self.assertNotIn(args.text, str(caught.exception.report))
+        self.assertEqual(self.call(query)["id"], sent["id"])
+
+    def test_key_and_reply_page_share_a_snapshot_during_a_concurrent_reply(self):
+        self.call("send work --from lead --to dev --key ask", "Ready?")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+        resolve = link._sent_by_key
+
+        def deliver_after_lookup(*args):
+            resolved = resolve(*args)
+            self.call("reply work 1 --as dev --key answer", "Ready.")
+            return resolved
+
+        cmd = "inbox work --as lead --replies-to-key ask"
+        with patch("link._sent_by_key", new=deliver_after_lookup):
+            self.assertEqual(self.call(cmd)["messages"], [])
+        self.assertEqual(self.call(cmd), self.call("inbox work --as lead --only 2"))
+
+    def test_lookup_cannot_recreate_a_mailbox_lost_during_open(self):
+        connect = sqlite3.connect
+        parked = self.path.with_suffix(".offline")
+
+        def disconnect(*args, **kwargs):
+            self.path.rename(parked)
+            return connect(*args, **kwargs)
+
+        with patch("sqlite3.connect", side_effect=disconnect):
+            with self.assertRaises(link.CliError) as caught:
+                self.call("lookup work --as lead --key test")
+        self.assertTrue(parked.is_file())
+        self.assertFalse(self.path.exists())
+        self.assertEqual(caught.exception.report["code"], "lookup_unavailable")
+        self.assertNotIn(str(self.path), str(caught.exception.report))
 
     def test_details_correlate_only_direct_replies_per_recipient(self):
         mid = self.call("send work --from lead --to dev docs extra --key a", "Ready?")[
@@ -99,6 +703,246 @@ class RoomTest(unittest.TestCase):
                 reply_ids={"docs": [], "dev": [first, second], "extra": []},
             ),
         )
+
+    def test_own_replies_are_direct_ordered_and_limited_to_the_recipient(self):
+        self.call("send work --from lead --to dev docs --key ask", "Ready?")
+        query = "status work 1 --as dev --own-replies"
+
+        def expected(state, ids):
+            return dict(id=1, recipients={"dev": state}, reply_ids={"dev": ids})
+
+        self.assertEqual(self.call(query), expected("pending", []))
+        self.call("ack work 1 --as dev")
+        self.call("reply work 1 --as docs --key separate", "Another answer")
+        self.assertEqual(self.call(query), expected("acknowledged", []))
+        first = self.call("reply work 1 --as dev --key a", "Checking")["id"]
+        self.call("reply work 1 --as dev --key a", "Checking")
+        self.call("ack work 3 --as lead")
+        self.call("reply work 3 --as lead --key nested", "Thanks")
+        self.call("reply work 4 --as dev --key deep", "Nested")
+        self.call("send work --from dev --to lead --key unrelated", "Noise")
+        second = self.call("reply work 1 --as dev --key b", "Done")["id"]
+        before = self.path.read_bytes()
+        self.assertEqual(self.call(query), expected("answered", [first, second]))
+        self.assertEqual(
+            self.call("status work 4 --own-replies --as dev"),
+            dict(id=4, recipients=dict(dev="answered"), reply_ids=dict(dev=[5])),
+        )
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_own_replies_require_the_addressed_role_and_never_load_text(self):
+        self.call("send work --from lead --to dev --key ask", "Question")
+        self.call("reply work 1 --as dev --key answer", "Private answer")
+        self.call("create side lead dev")
+        for args in (
+            "work 1",
+            "work 1 --as extra",
+            "work 1 --as lead",
+            "side 1 --as dev",
+            "work 0 --as dev",
+            "work 99 --as dev",
+            "work 1 --as dev --details",
+        ):
+            with (
+                self.subTest(args=args),
+                redirect_stderr(io.StringIO()),
+                self.assertRaises((ValueError, SystemExit)),
+            ):
+                self.call(f"status {args} --own-replies")
+
+        def metadata(action, table, column, *_):
+            if (
+                action == sqlite3.SQLITE_READ
+                and table == "messages"
+                and column in ("body", "token")
+            ):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        command = "status work 1 --as dev --own-replies"
+        with link.read_snapshot(self.path) as db:
+            db.set_authorizer(metadata)
+            result = link.handle(db, link.cli().parse_args(command.split()))
+        self.assertEqual(result["reply_ids"], {"dev": [2]})
+        with self.assertRaises(ValueError):
+            self.call("status work 1 --as dev --details")
+
+    def test_own_replies_uses_one_snapshot_and_rejects_inconsistent_receipts(self):
+        self.call("send work --from lead --to dev --key ask", "Question")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+        command = "status work 1 --as dev --own-replies"
+        with link.read_snapshot(self.path) as reader:
+            query = link.cli().parse_args(command.split())
+            before = link.handle(reader, query)
+            self.call("reply work 1 --as dev --key response", "Answer")
+            self.assertEqual(link.handle(reader, query), before)
+        self.assertEqual(self.call(command)["reply_ids"], {"dev": [2]})
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE deliveries SET status='pending' WHERE message=1")
+        with self.assertRaisesRegex(ValueError, "Inconsistent reply receipt"):
+            self.call(command)
+
+    def test_batch_own_replies_groups_by_original_without_loading_bodies(self):
+        self.call("send work --from lead --to dev docs --key one", "One")
+        self.call("send work --from docs --to dev --key two", "Two")
+        self.call("send work --from lead --to dev --key three", "Three")
+        self.call("ack work 2 --as dev")
+        self.call("reply work 1 --as docs --key other", "Other role")
+        self.call("reply work 1 --as dev --key a", "Partial")
+        self.call("reply work 5 --as lead --key nested", "Follow-up")
+        self.call("reply work 1 --as dev --key b", "Final")
+        self.call("ack work 7 --as lead")
+        command = "statuses work 3 1 2 --as dev --own-replies"
+        expected = [
+            self.call(f"status work {mid} --as dev --own-replies") for mid in (3, 1, 2)
+        ]
+        self.assertEqual(
+            [r["reply_ids"] for r in expected],
+            [{"dev": []}, {"dev": [5, 7]}, {"dev": []}],
+        )
+        self.assertEqual(
+            [r["recipients"]["dev"] for r in expected],
+            ["pending", "answered", "acknowledged"],
+        )
+        before = self.path.read_bytes()
+        self.assertEqual(self.call(command), {"statuses": expected})
+        self.assertEqual(
+            self.call("statuses work 1 --as dev --own-replies"),
+            {"statuses": [expected[1]]},
+        )
+        with link.read_snapshot(self.path) as db:
+            statements = []
+            db.set_trace_callback(statements.append)
+            data = link.handle(db, link.cli().parse_args(command.split()))
+            self.assertEqual(data["statuses"], expected)
+            self.assertFalse(any("body" in sql or "token" in sql for sql in statements))
+            self.assertEqual(sum("reply_to" in sql for sql in statements), 1)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_batch_own_replies_checks_every_delivery_before_reply_ids(self):
+        self.call("send work --from lead --to dev --key first", "First")
+        self.call("send work --from lead --to docs --key private", "Private")
+        self.call("create side lead dev")
+        self.call("send side --from lead --to dev --key third", "Third")
+        self.call("reply work 1 --as dev --key answer", "Answer")
+        parser = link.cli()
+        with link.read_snapshot(self.path) as db:
+            statements = []
+            db.set_trace_callback(statements.append)
+            for bad in (0, 1, 2, 3, 4, 99, 2**63):
+                cmd = f"statuses work 1 {bad} --as dev --own-replies"
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    link.handle(db, parser.parse_args(cmd.split()))
+            self.assertFalse(any("reply_to" in sql for sql in statements))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.call("statuses work 1 --as dev --own-replies --details")
+        with self.assertRaises(ValueError):
+            self.call("statuses work 1 --as dev")
+
+    def test_status_as_checks_the_sender_before_reading_deliveries(self):
+        mid = self.call("send work --from lead --to dev docs --key ask", "Question")[
+            "id"
+        ]
+        rid = self.call(f"reply work {mid} --as dev --key answer", "Answer")["id"]
+        follow = self.call(f"reply work {rid} --as lead --key follow", "Follow-up")[
+            "id"
+        ]
+        self.call("create other lead dev")
+        parser = link.cli()
+        with closing(sqlite3.connect(self.path)) as db:
+            statements = []
+            db.set_trace_callback(statements.append)
+            for flag in ("", " --details"):
+                query = f"status work {mid}{flag}"
+                self.assertEqual(self.call(query + " --as lead"), self.call(query))
+                self.assertEqual(
+                    self.call(f"status work --as lead {mid}{flag}"), self.call(query)
+                )
+                for role in ("dev", "docs", "extra", "outsider"):
+                    with (
+                        self.subTest(flag=flag, role=role),
+                        self.assertRaises(ValueError),
+                    ):
+                        link.handle(
+                            db, parser.parse_args(f"{query} --as {role}".split())
+                        )
+                with self.assertRaises(ValueError):
+                    link.handle(
+                        db,
+                        parser.parse_args(
+                            f"status other {mid}{flag} --as lead".split()
+                        ),
+                    )
+                mixed = f"statuses work {mid} {rid} --as lead{flag}"
+                with self.assertRaises(ValueError):
+                    link.handle(db, parser.parse_args(mixed.split()))
+            self.assertTrue(statements)
+            self.assertFalse(
+                any("deliveries" in sql or "reply_to" in sql for sql in statements)
+            )
+        # Sender is relative to the selected message, even within the same thread.
+        command = f"status work {rid} --details --as dev"
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA query_only=ON")
+
+            def metadata_only(action, table, column, *_):
+                if (
+                    action == sqlite3.SQLITE_READ
+                    and table == "messages"
+                    and column in ("body", "token")
+                ):
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            db.set_authorizer(metadata_only)
+            result = link.handle(db, link.cli().parse_args(command.split()))
+        self.assertEqual(result["reply_ids"], {"lead": [follow]})
+        with self.assertRaisesRegex(ValueError, "did not send"):
+            self.call(f"status work {rid} --as lead --details")
+
+    def test_batch_status_matches_single_reads_in_one_snapshot(self):
+        first = self.call("send work --from lead --to dev docs --key one", "First")[
+            "id"
+        ]
+        second = self.call("send work --from lead --to extra --key two", "Second")["id"]
+        self.call(f"ack work {first} --as docs")
+        self.call(f"reply work {first} --as dev --key answer", "Answer")
+        self.call(f"reply work {second} --as extra --key other", "Other")
+        self.call(f"reply work {first} --as dev --key update", "Update")
+        original = self.path.read_bytes()
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA query_only=ON")
+            for flag in ("", " --details"):
+                command = f"statuses work {second} {first} --as lead{flag}"
+                expected = [
+                    self.call(f"status work {mid} --as lead{flag}")
+                    for mid in (second, first)
+                ]
+                self.assertEqual(self.call(command), {"statuses": expected})
+                statements = []
+                db.set_trace_callback(statements.append)
+                page = link.handle(db, link.cli().parse_args(command.split()))
+                self.assertEqual(page["statuses"], expected)
+                self.assertEqual(
+                    list(page["statuses"][1]["recipients"]), ["dev", "docs"]
+                )
+                self.assertLessEqual(len(statements), 4 if flag else 3)
+                self.assertFalse(
+                    any("body" in sql or "token" in sql for sql in statements)
+                )
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_batch_status_rejects_an_invalid_selection_as_a_whole(self):
+        mid = self.call("send work --from lead --to docs --key a", "Ask")["id"]
+        self.call("create other lead docs")
+        other = self.call("send other --from lead --to docs --key b", "Other")["id"]
+        for bad in (mid, other, 0, -1, 2**63, 99999):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.call(f"statuses work {mid} {bad} --as lead --details")
+        for cmd in ("statuses work --as lead", f"statuses work {mid}"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.call(cmd)
 
     def test_fixed_membership_and_delivery_scope(self):
         self.call("create other lead docs")
@@ -134,7 +978,7 @@ class RoomTest(unittest.TestCase):
         self.assertEqual(
             self.call("inbox 发布 --as 文案")["messages"][0]["source"], "123"
         )
-        for role in ("!", "a/b", "_bad", ".bad", "a" * 65):
+        for role in ("!", "a/b", "a,b", "_bad", ".bad", "a" * 65):
             with self.subTest(role=role), self.assertRaises(ValueError):
                 self.call("create new lead " + role)
 

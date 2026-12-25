@@ -1,0 +1,201 @@
+"""Compare handoff or direct reply reads in disposable SQLite mailboxes."""
+
+from argparse import ArgumentParser, Namespace
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+from statistics import median
+from tempfile import TemporaryDirectory
+from time import perf_counter_ns
+
+from handoff_demo import _history
+from link import (
+    REPLY_INDEX,
+    RESUME_INDEX,
+    check_schema,
+    cli,
+    handle,
+    require,
+    resume,
+    run_mailbox_command,
+)
+
+
+def _settled(path, history):
+    # Create a pre-index room in a new disposable file.
+    with closing(sqlite3.connect(path)) as db, db:
+        check_schema(db, create=True)
+        db.execute(
+            "INSERT INTO rooms VALUES (?,?)",
+            ("demo", json.dumps(["planner", "reviewer", "editor"])),
+        )
+    _history(path, history)
+
+
+def _seed(path, history):
+    _settled(path, history)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+
+        def note(i, action, role, **fields):
+            return handle(
+                db,
+                Namespace(
+                    room="demo",
+                    action=action,
+                    role=role,
+                    key=f"new-{i}",
+                    text="x" * 128,
+                    **fields,
+                ),
+            )
+
+        for i in range(101):
+            mid = note(i, "send", "planner", to=["reviewer", "editor"])["id"]
+            note(i, "reply", "reviewer", id=mid)
+            note(i, "send", "editor", to=["planner"])
+
+
+def _read(path, cursor):
+    start = perf_counter_ns()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        page = resume(db, "demo", "planner", 20, cursor)
+    return page, (perf_counter_ns() - start) / 1_000_000
+
+
+def _copy_with_index(source, destination, index):
+    with (
+        closing(sqlite3.connect(source)) as src,
+        closing(sqlite3.connect(destination)) as dst,
+    ):
+        src.backup(dst)
+        dst.execute(index)
+
+
+def compare(history):
+    with TemporaryDirectory() as folder:
+        plain = Path(folder).resolve() / "plain.db"
+        indexed = plain.with_name("indexed.db")
+        _seed(plain, history)
+        _copy_with_index(plain, indexed, RESUME_INDEX)
+
+        paths = {"plain": plain, "indexed": indexed}
+        result = dict(
+            settled_pairs=history,
+            file_bytes={k: p.stat().st_size for k, p in paths.items()},
+        )
+        cursor = None
+        for i in range(6):
+            page, _ = _read(plain, cursor)
+            require(_read(indexed, cursor)[0] == page, "Index changed a page")
+            expected = 20 if i < 5 else 1
+            for field in ("incoming", "waiting_on", "replies"):
+                require(
+                    len(page[field]) == expected and page["totals"][field] == 101,
+                    "Wrong page length or total",
+                )
+            if i in (0, 5):
+                times = {k: [] for k in paths}
+                for trial in range(7):
+                    for key in paths if trial % 2 else reversed(paths):
+                        output, elapsed = _read(paths[key], cursor)
+                        require(output == page, "Unstable results")
+                        times[key].append(elapsed)
+                name = "first_ms" if i == 0 else "last_ms"
+                result[name] = {k: round(median(v), 3) for k, v in times.items()}
+            cursor = page.get("next_cursor")
+            require(bool(cursor) == (i < 5), "Unexpected pagination boundary")
+        return result
+
+
+def compare_replies(history, batch=100):
+    """Measure the extra index alone using the same queries and settled pairs."""
+    require(history >= 2 and batch >= 1, "Use at least two pairs and a positive batch")
+    with TemporaryDirectory() as folder:
+        base = Path(folder).resolve() / "resume.db"
+        indexed = base.with_name("replies.db")
+        _settled(base, history)
+        with closing(sqlite3.connect(base)) as db:
+            db.execute(RESUME_INDEX)
+        _copy_with_index(base, indexed, REPLY_INDEX)
+        paths = {"resume_only": base, "with_replies": indexed}
+        trials = 7
+        report = dict(
+            settled_pairs=history,
+            pairs_per_write=batch,
+            trials=trials,
+            file_bytes={k: p.stat().st_size for k, p in paths.items()},
+        )
+        parser = cli()
+        last = 2 * history - 1
+        inbox = "inbox demo --as planner --replies-to"
+        cases = {
+            "oldest_ms": f"{inbox} 1",
+            "newest_ms": f"{inbox} {last}",
+            "full_page_ms": f"{inbox} 1 --limit 1",
+            "details_ms": "status demo 1 --as planner --details",
+            "batch_details_ms": f"statuses demo {last} 1 --as planner --details",
+        }
+        for label, command in cases.items():
+            args = parser.parse_args(command.split())
+            times = {k: [] for k in paths}
+            expected = None
+            for trial in range(trials):
+                for key in paths if trial % 2 else reversed(paths):
+                    args.db = paths[key]
+                    start = perf_counter_ns()
+                    output = run_mailbox_command(args)
+                    times[key].append((perf_counter_ns() - start) / 1_000_000)
+                    if expected is None:
+                        expected = output
+                    require(output == expected, f"Unstable result for {label}")
+            if args.action == "inbox":
+                [answer] = expected["messages"]
+                require(
+                    answer["id"] == args.replies_to + 1
+                    and answer["reply_to"] == args.replies_to
+                    and "next_after" not in expected,
+                    "Unexpected reply page",
+                )
+            else:
+                if args.action == "statuses":
+                    rows, parents = expected["statuses"], args.ids
+                else:
+                    rows, parents = [expected], [args.id]
+                require(
+                    [(row["id"], row["reply_ids"]["reviewer"]) for row in rows]
+                    == [(mid, [mid + 1]) for mid in parents],
+                    "Unexpected direct reply IDs",
+                )
+            report[label] = {k: round(median(v), 3) for k, v in times.items()}
+
+        times = {k: [] for k in paths}
+        for trial in range(trials):
+            for key in paths if trial % 2 else reversed(paths):
+                start = perf_counter_ns()
+                _history(paths[key], batch, start=history + trial * batch)
+                times[key].append((perf_counter_ns() - start) / 1_000_000)
+        for path in paths.values():
+            with closing(sqlite3.connect(path)) as db:
+                count = db.execute("SELECT count(*) FROM messages").fetchone()[0]
+                require(count == 2 * (history + trials * batch), "Incomplete writes")
+        report["write_ms"] = {k: round(median(v), 3) for k, v in times.items()}
+        return report
+
+
+if __name__ == "__main__":
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--replies",
+        action="store_true",
+        help="Measure direct reply reads and the cost of indexing replies",
+    )
+    if parser.parse_args().replies:
+        results = dict(sqlite=sqlite3.sqlite_version, replies=compare_replies(20000))
+    else:
+        results = dict(
+            sqlite=sqlite3.sqlite_version, samples=[compare(0), compare(20000)]
+        )
+    print(json.dumps(results, indent=2))

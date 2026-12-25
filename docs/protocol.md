@@ -18,19 +18,223 @@ The database assigns a positive integer ID. It is unique within this database. I
 
 Each mailbox operation starts with `python3 link.py --db PATH`. The commands below return JSON on standard output. Check the exit status before parsing. Argument errors and storage failures exit nonzero. The [discovery, setup and isolated checks](adapters.md) have separate contracts. The standalone commands `demo`, `discover` and `check` reject `--db`.
 
+For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), append `--explain` (English) or `--explain zh` (Chinese) to `resume` or `demo`. Omit this option in scripts to keep the default JSON format.
+
 | Operation | Result |
 | --- | --- |
 | `create ROOM ROLE ROLE ...` | Fixed membership. Recreating a room is rejected. |
 | `send ROOM --from ROLE --to ROLE ... --key KEY` | Atomically adds one message and one pending delivery per recipient. No self-send. Returns `id` and `duplicate`. |
-| `resume ROOM --as ROLE [--limit N]` | [Recovery snapshot](handoff.md) with IDs, roles, states and totals. Each of the three lists defaults to 20 rows and supports 1–100. No message text or keys. |
-| `inbox ROOM --as ROLE [--after N]` | Returns `room` and addressed `messages` in ascending ID order. Reading has no side effects. |
-| `inbox ROOM --as ROLE --only ID` | Returns exactly one addressed message in the same envelope. Absent and unaddressed IDs both fail. Mutually exclusive with `--after`. |
+| `resume ROOM --as ROLE [--limit N] [--cursor VALUE]` | [Recovery snapshot](handoff.md#page-through-outstanding-work) with IDs, roles, states and totals. Each of the three lists defaults to 20 rows and supports 1–100. Only a partial result includes `next_cursor`. No message text or keys. |
+| `inbox ROOM --as ROLE [--after N] [--limit K]` | Returns `room` and addressed `messages` in ascending ID order. Optional [batches](#how-can-i-read-a-busy-inbox-in-batches) of 1–100 messages include `next_after` only when more mail is available. |
+| `inbox ROOM --as SENDER --replies-to ID [--after N] [--limit K]` | Reads [direct replies to one message](#how-do-i-read-direct-replies-to-one-question) you sent, even after acknowledgment. Defaults to 20 per page. Omit `--only` and `--ids`. |
+| `inbox ROOM --as SENDER --replies-to-key KEY [--after N] [--limit K]` | Reads the same [direct replies by retry key](#can-i-read-answers-using-only-the-retry-key) in one snapshot. Omit `--replies-to`, `--only` and `--ids`. |
+| `inbox ROOM --as ROLE --only ID` | Returns exactly one addressed message in the same envelope. Absent and unaddressed IDs both fail. Cannot be combined with `--after` or `--limit`. |
+| `inbox ROOM --as ROLE --ids ID [ID ...]` | Reads 1–100 distinct addressed messages in the requested order. If any ID is missing or outside this inbox, the entire request fails before fetching bodies. Omit `--only`, `--after` and `--limit`. |
 | `thread ROOM [--after N]` | Returns all room messages, including replies between other roles. An inbox is a filter, not a privacy boundary. |
 | `ack ROOM ID --as ROLE` | Marks that recipient acknowledged. Repeated acknowledgments preserve the current state. |
-| `reply ROOM ID --as ROLE --key KEY` | Stores a reply and marks the parent delivery answered in one transaction. Additional replies require fresh keys. |
-| `status ROOM ID [--details]` | Returns `id` and a `recipients` object keyed by role. With `--details`, `reply_ids` lists each recipient's direct replies in ID order, excluding unrelated sends and subsequent follow-ups. No bodies are returned. |
+| `ack-many ROOM ID [ID ...] --as ROLE` | Acknowledges 1–100 distinct addressed IDs in one transaction. Returns `receipts` in request order, each with the same fields as `ack`. If any ID is invalid, missing, outside the room or addressed only to others, no delivery changes. |
+| `reply ROOM ID --as ROLE --key KEY [--if-unanswered]` | Stores a reply and marks the parent delivery answered in one transaction. Additional replies require fresh keys and omission of the flag. |
+| `lookup ROOM --as SENDER --key KEY [--details]` | Finds a sent message or reply by its exact retry key. Returns `id`, `reply_to` and `recipients`. Add `--details` for direct `reply_ids`. No text or key is returned. |
+| `status ROOM ID [--details] [--as SENDER]` | Returns `id` and a `recipients` object keyed by role. With `--details`, `reply_ids` lists each recipient's direct replies in ID order, excluding unrelated sends and subsequent follow-ups. No bodies are returned. Optional `--as` requires that role to have sent the selected message. [MCP always applies that check for details](adapters.md#how-do-i-recover-a-reply-after-acknowledging-it). |
+| `status ROOM ID --as RECIPIENT --own-replies` | [Find only this recipient's receipt and direct reply IDs](#which-replies-did-my-role-send) using the original message ID. Requires one addressed message. Omit `--details`. |
+| `statuses ROOM ID [ID ...] --as SENDER [--details]` | Checks 1–100 distinct IDs sent by one role in a single read transaction. Returns a `statuses` list in request order, even for one ID. Any invalid, missing, out-of-room or other sender's ID rejects the entire batch. |
+| `statuses ROOM ID [ID ...] --as RECIPIENT --own-replies` | [Check 1–100 questions addressed to one role](#which-questions-did-my-role-answer). Returns only that role's receipts and direct reply IDs in request order. Omit `--details`. |
 
 Use `--after` with the last processed ID. Advance a cursor only after storing the result locally. The cursor is exclusive. Use a different cursor per database, room, role and read mode.
+
+For `resume`, pass the whole `next_cursor` back unchanged, even when the next page starts with another recipient of the same message. A fresh `resume` without a cursor includes new arrivals. The token contains labels and IDs, grants no access and should stay private. Use it only with the same mailbox. The CLI checks the room and role but cannot detect a different database with matching names and IDs.
+
+### How can I recover a lost message ID?
+
+Save the retry key before sending. This example discards the result of a reply and starts another process with just the mailbox, room, role and key. The lead and reviewer deliberately use the same key.
+
+```sh
+db="$(mktemp -d)/review.db"
+python3 link.py --db "$db" create review lead reviewer
+printf '%s\n' 'Ready?' | python3 link.py --db "$db" send review --from lead --to reviewer --key check-1
+printf '%s\n' 'Tests passed.' | python3 link.py --db "$db" reply review 1 --as reviewer --key check-1 >/dev/null
+python3 link.py --db "$db" lookup review --as reviewer --key check-1
+```
+
+```json
+{"id":2,"recipients":{"lead":"pending"},"reply_to":1}
+```
+
+The reviewer can see that reply 2 was stored against question 1 and the lead has yet to acknowledge it. The same lookup with `--as lead --details` returns question 1, `reply_to: null` and the direct reply ID 2. Lookup never reads the body, creates a message or records a receipt.
+
+Keys are case-sensitive. If a key starts with a hyphen, use `--key=-example`. A missing match and a key that exists only under another sender or room give the same lookup error. Check the database, room, sender and exact key before [retrying](#delivery-and-retries). A stored message proves local delivery only.
+
+### Which replies did my role send?
+
+Continue the [lost ID example](#how-can-i-recover-a-lost-message-id) as the reviewer. You have question 1 but no longer know the key for your reply. This works even if the lead has acknowledged your answer.
+
+```sh
+python3 link.py --db "$db" status review 1 --as reviewer --own-replies
+```
+
+```json
+{"id":1,"recipients":{"reviewer":"answered"},"reply_ids":{"reviewer":[2]}}
+```
+
+The receipt describes your delivery of **question 1**. ID 2 identifies your answer. Multiple direct replies appear in ascending ID order. A pending or acknowledged question has an empty list. The read uses one snapshot and excludes other roles, replies to later messages, bodies and retry keys. It cannot identify which client wrote an answer or show whether anyone acted on it.
+
+### Can I read answers using only the retry key?
+
+Continue in the same shell after the [lost ID example](#how-can-i-recover-a-lost-message-id). Both roles used `check-1`. Each command resolves the key for its own sender in this room and reads direct replies in one SQLite snapshot.
+
+```sh
+python3 link.py --db "$db" inbox review --as lead --replies-to-key check-1
+python3 link.py --db "$db" inbox review --as reviewer --replies-to-key check-1
+```
+
+The lead sees answer 2 with `reply_to` equal to 1. The reviewer gets an empty `messages` list because nobody has replied to answer 2. A key missing from that sender's history returns [a lookup error](#did-the-lookup-fail-or-is-the-key-missing). Use `lookup` instead if you only need IDs or receipts.
+
+The [same paging rules](#how-do-i-read-direct-replies-to-one-question) apply. Keep the key fixed when passing `next_after` as `--after`. For a leading hyphen, use `--replies-to-key=-example`. Each page reflects committed replies at the time of that read. Reading never acknowledges a reply.
+
+### Did the lookup fail or is the key missing?
+
+For a valid key lookup, the CLI reports either failure with exit status 1, empty stdout and a JSON object on stderr. Read `code` there or in the [MCP error result](adapters.md#can-i-check-what-i-sent-if-i-lost-the-message-id).
+
+| Code | What the reader learned | Next step |
+| --- | --- | --- |
+| `lookup_not_found` | The read completed. No matching message was visible for this sender in this room at that moment. | Check the address and exact key. If a write is still running, let it finish and repeat the read. |
+| `lookup_unavailable` | The read could not establish whether the message exists. | Restore access to the original mailbox, then repeat the read. |
+
+For example, a reader can see `lookup_not_found` while another process has inserted the message but has yet to commit. After the commit, the same read returns the message ID. Neither result justifies sending a new copy with a different key. An interrupted client with no response also has an unknown outcome.
+
+### How can I check several sent messages at once?
+
+A lead needs the latest review first and the earlier test results second. From the repository root, try this in a POSIX shell with Python 3.10+.
+
+```sh
+db="$(mktemp -d)/reviews.db"
+python3 link.py --db "$db" create review lead qa docs
+printf '%s\n' 'Are tests passing?' | python3 link.py --db "$db" send review --from lead --to qa docs --key tests
+printf '%s\n' 'Is the guide ready?' | python3 link.py --db "$db" send review --from lead --to docs --key guide
+printf '%s\n' 'All passed.' | python3 link.py --db "$db" reply review 1 --as qa --key answer
+python3 link.py --db "$db" ack review 2 --as docs
+python3 link.py --db "$db" statuses review 2 1 --as lead --details
+```
+
+The last command returns the same items as separate `status` calls. This snapshot shows that the guide request was acknowledged and only QA answered the first question.
+
+```json
+{
+  "statuses": [
+    {"id": 2, "recipients": {"docs": "acknowledged"}, "reply_ids": {"docs": []}},
+    {"id": 1, "recipients": {"qa": "answered", "docs": "pending"}, "reply_ids": {"qa": [3], "docs": []}}
+  ]
+}
+```
+
+Read just the answer with `python3 link.py --db "$db" inbox review --as lead --only 3`. The [MCP equivalent](adapters.md#how-do-i-check-several-sent-messages-in-one-mcp-call) uses the same sender and ordering rules.
+
+### Which questions did my role answer?
+
+Continue the [two-question example](#how-can-i-check-several-sent-messages-at-once) as `docs`. Answer the first question, then check the second question first.
+
+```sh
+printf '%s\n' 'Release notes ready.' | python3 link.py --db "$db" reply review 1 --as docs --key notes
+python3 link.py --db "$db" statuses review 2 1 --as docs --own-replies
+```
+
+```json
+{
+  "statuses": [
+    {"id": 2, "recipients": {"docs": "acknowledged"}, "reply_ids": {"docs": []}},
+    {"id": 1, "recipients": {"docs": "answered"}, "reply_ids": {"docs": [4]}}
+  ]
+}
+```
+
+Question 2 still needs an answer from `docs`. Question 1 has reply 4 from `docs`. QA's reply 3 stays outside this result. The [MCP call](adapters.md#how-do-i-find-my-own-replies-after-a-restart) reads the same snapshot through one CLI process. The questions can come from different senders. If any ID is repeated, missing, in another room or outside this role's inbox, the whole request fails without partial results.
+
+### How do I read direct replies to one question?
+
+Use the question ID with `--replies-to`. In this fresh mailbox, two reviewers answer question 1. A separate note arrives between the answers. The developer retries the final answer with the same key.
+
+```sh
+db="$(mktemp -d)/review.db"
+python3 link.py --db "$db" create review lead dev docs
+printf '%s\n' 'Ready?' | python3 link.py --db "$db" send review --from lead --to dev docs --key q
+printf '%s\n' 'Checking.' | python3 link.py --db "$db" reply review 1 --as dev --key partial
+printf '%s\n' 'Meeting moved.' | python3 link.py --db "$db" send review --from docs --to lead --key note
+printf '%s\n' 'Guide ready.' | python3 link.py --db "$db" reply review 1 --as docs --key guide
+printf '%s\n' 'Tests passed.' | python3 link.py --db "$db" reply review 1 --as dev --key final
+printf '%s\n' 'Tests passed.' | python3 link.py --db "$db" reply review 1 --as dev --key final
+python3 link.py --db "$db" ack-many review 2 4 5 --as lead
+python3 link.py --db "$db" inbox review --as lead --replies-to 1 --limit 2
+python3 link.py --db "$db" inbox review --as lead --replies-to 1 --limit 2 --after 4
+```
+
+The first page returns 2 and 4 with `next_after` equal to 4. The second returns 5 once and has no continuation. All three answers have `reply_to` equal to 1. Note 3 stays available in the regular inbox. A follow-up to answer 2 would belong to a different parent.
+
+The sending role must own the parent in this room. A valid parent with no replies returns an empty list. An unknown parent, a parent from another room or another sender's message fails. Each read leaves delivery states unchanged.
+
+The default page holds up to 20 replies. Set `--limit` to 1–100 to change it. Pass `next_after` as `--after` with the same parent, database, room and role. Each page can include later arrivals. Save the last processed ID for each parent separately from the general inbox cursor, so unrelated notes stay visible on the next poll. [MCP uses the same filter](adapters.md#how-do-i-recover-a-reply-after-acknowledging-it).
+
+For a large mailbox, [measure lookup time and the cost of indexing replies](handoff.md#how-fast-can-i-reopen-an-old-question) with synthetic data.
+
+### How can I read several replies without the messages in between?
+
+Continue in the same shell after the [two-question example](#how-can-i-check-several-sent-messages-at-once). The docs reviewer sends a separate note before answering question 2.
+
+```sh
+printf '%s\n' 'Meeting moved.' | python3 link.py --db "$db" send review --from docs --to lead --key meeting
+printf '%s\n' 'Guide ready.' | python3 link.py --db "$db" reply review 2 --as docs --key answer
+python3 link.py --db "$db" statuses review 2 1 --as lead --details
+python3 link.py --db "$db" inbox review --as lead --ids 5 3
+```
+
+In this fresh mailbox, the direct reply IDs for questions 2 and 1 are 5 and 3. The last command returns those two replies in that order. Their `reply_to` values are 2 and 1. Note 4 stays in the inbox and its text is never fetched by this selection. For your own data, use the IDs from `reply_ids`.
+
+An exact selection never acknowledges mail or returns `next_after`. Keep your polling cursor unchanged so the next poll can still find skipped messages.
+
+### How do I retry several acknowledgments after a disconnect?
+
+Continue with the [two selected replies](#how-can-i-read-several-replies-without-the-messages-in-between). Once you have saved the replies, explicitly record receipt. If you lost the result, repeat the same command using the same database, room, role and IDs.
+
+```sh
+python3 link.py --db "$db" ack-many review 5 3 --as lead
+python3 link.py --db "$db" resume review --as lead
+```
+
+The first command returns the following result in this example. Both replies leave `resume.replies`, while the separate note 4 stays in `incoming`. You can still read all three by ID.
+
+```json
+{"receipts":[{"id":5,"role":"lead","status":"acknowledged"},{"id":3,"role":"lead","status":"acknowledged"}]}
+```
+
+Only pending deliveries for the named role change. If you answered a message between attempts, the next receipt reports `answered`. Acknowledging a question leaves it in `resume.incoming` until you answer. The transaction covers recording receipts in SQLite. Save or process the messages separately.
+
+### How can I read a busy inbox in batches?
+
+Use `inbox --limit` to read a few messages at a time. This example puts a message for another role between two questions for the reviewer.
+
+```sh
+db="$(mktemp -d)/batch.db"
+python3 link.py --db "$db" create review lead reviewer editor
+printf '%s\n' 'Check the title' | python3 link.py --db "$db" send review --from lead --to reviewer --key a
+printf '%s\n' 'Check the dates' | python3 link.py --db "$db" send review --from lead --to editor --key b
+printf '%s\n' 'Check the totals' | python3 link.py --db "$db" send review --from lead --to reviewer --key c
+python3 link.py --db "$db" inbox review --as reviewer --limit 1
+python3 link.py --db "$db" inbox review --as reviewer --limit 1 --after 1
+```
+
+The first batch returns ID 1 and `next_after: 1`. Pass that number as `--after` to receive ID 3. The last batch has no `next_after`. Save the last processed ID (3 here) for the next poll. Keep the previous ID if a poll is empty. No read acknowledges mail.
+
+Each call sees new arrivals. Without `--limit`, the unfiltered inbox returns every addressed message after the cursor. The limit counts messages. Response size varies with the text and recipients. Reading all batches adds calls and repeated JSON fields. If you only need the outstanding items, [resume without message bodies](handoff.md).
+
+### Why can a room have new replies while my inbox is empty?
+
+In the [review example](../README.md#try-a-round-trip-without-a-model-or-account), the reviewer and editor both receive question 1. The reviewer replies directly to the planner. Run these commands against that same temporary database.
+
+```sh
+python3 link.py --db "$db" inbox launch --as editor --after 1
+python3 link.py --db "$db" thread launch --after 1
+```
+
+The editor gets an empty list. The room thread includes reply 2. SQLite filters deliveries before Python decodes the inbox results. Each addressed group message still lists all recipients in their original order. Anyone with access to the database can read the room.
 
 ## Delivery and retries
 
@@ -40,12 +244,20 @@ Message keys contain 1–128 alphanumeric, underscore, dot, colon or hyphen char
 
 This guarantee covers one local database transaction. A model call, file write, remote delivery or business operation is outside that transaction. On uncertain remote delivery, retain the ticket and check the original operation first. Never infer permission to retry a side effect from a missing reply.
 
-The MCP `send` and `reply` tools reject `file:ID` with a decimal message ID and keys starting with `a2a:` or `poppy:`. Matching is case-sensitive. The CLI accepts these keys so the file, A2A and Poppy adapters can record deliveries. Choose other keys for manual commands.
+MCP `send`, `reply` and `status` by key reject `file:ID` with a decimal message ID and keys starting with `a2a:` or `poppy:`. Matching is case-sensitive. The CLI accepts these keys so the file, A2A and Poppy adapters can record deliveries. Choose other keys for manual commands.
 
-File collection accepts exactly `ticket` and `question` in `question.json`, and `ticket` and `reply` in `reply.json`. Duplicate JSON fields in either file stop collection before delivery. Keep line breaks outside the reply string.
+Add `--if-unanswered` to `link.py reply` to send only the first answer for a particular recipient and original message. The write transaction checks for an identical key replay first. A new key after this role answered gives `reply_already_recorded` on stderr and exits with status 1. A different recipient can still answer. A later ordinary reply can still add a follow-up.
+
+For a guarded reply, `reply_not_started` on stderr with exit status 1 means SQLite failed at `BEGIN IMMEDIATE` with no transaction active. It describes only that attempt. Check the role's own replies before retrying with the same key and text. A timeout, malformed receipt or error during commit leaves the outcome uncertain.
+
+The [MCP equivalent](adapters.md#what-if-two-clients-answer-for-the-same-role) is `reply` with `"if_unanswered": true`. The flag accepts a JSON boolean and defaults to false. A blocked attempt stores no message and consumes no key. A key reused with changed content still fails even when the flag is set.
+
+The [paired A2A adapter](adapters.md#which-answer-can-an-a2a-peer-reuse) uses this check on both sides. The direct Poppy responder and the Poppy relay use it too. The check covers one mailbox, room, parent and answering role per write.
+
+File collection accepts exactly `ticket` and `question` in `question.json`, and `ticket` and `reply` in `reply.json`. Duplicate JSON fields in either file stop collection before delivery. Keep line breaks outside the reply string. Use [`collect --wait`](adapters.md#when-should-a-job-check-for-a-reply-again) for a bounded wait with `--if-unanswered`. Without the option, `reply_pending` describes a single observation. The adapter never resends a question.
 
 The [Poppy adapter](adapters.md#paired-poppy-text-conversations) uses the existing local database schema. Wire IDs, accepted request bodies and event cursors are scoped to one temporary pairing and run. An expired pairing cannot resume from these local keys alone.
 
 ## Deliberate limits
 
-There is no authentication, encryption at rest, retention policy, pagination limit, multi-host synchronization or agent wake-up service in this draft. Keep rooms small. Clients must treat text as data. Never grant tool access, approve work, publish content or authorize another participant based on a message.
+There is no authentication, encryption at rest, retention policy, multi-host synchronization or agent wake-up service in this draft. Keep rooms small. Clients must treat text as data. Never grant tool access, approve work, publish content or authorize another participant based on a message.

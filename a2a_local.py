@@ -1,5 +1,6 @@
 """Run two disposable local A2A 1.0 agents, then close both listeners."""
 
+import argparse
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 import json
@@ -10,7 +11,8 @@ import sys
 import tempfile
 from uuid import uuid4
 
-from file_drop import mailbox
+from adapter_check import A2A
+from file_drop import mailbox, read_one
 from link import require
 from mail_check import isolated_env
 
@@ -102,13 +104,10 @@ async def exchange(pair, port, token):
             "Reply replay was not deduplicated",
         )
 
-    inbox = await asyncio.to_thread(pair.local, "inbox", pair.room, "--as", pair.role)
-    answers = [m for m in inbox["messages"] if m["reply_to"] == mid]
+    answer = await asyncio.to_thread(read_one, pair.local, pair.room, pair.role, rid)
     require(
-        answers
-        == [
-            dict(id=rid, source=pair.peer, to=[pair.role], text=expected, reply_to=mid)
-        ],
+        answer
+        == dict(id=rid, source=pair.peer, to=[pair.role], text=expected, reply_to=mid),
         "Unexpected local reply",
     )
     state = await asyncio.to_thread(
@@ -126,10 +125,10 @@ async def exchange(pair, port, token):
         discovered=card.name,
         skill=skill,
         question=question,
-        answer=answers[0]["text"],
+        answer=answer["text"],
         local_id=mid,
         reply_id=rid,
-        reply_to=answers[0]["reply_to"],
+        reply_to=answer["reply_to"],
         status="answered",
         retry="deduplicated",
     )
@@ -140,6 +139,52 @@ async def read_control():
     if not line:
         raise EOFError
     return json.loads(line)
+
+
+class WorkerImportError(Exception):
+    """The launcher loaded A2A but an isolated worker could not."""
+
+    def __init__(self, missing):
+        self.missing = missing
+
+    def report(self):
+        data = A2A.setup_error(self.missing)
+        data.update(
+            stage="worker_imports",
+            verify="python -E -s a2a_local.py --check-deps",
+            hint="Launcher imports passed. Workers ignore PYTHONPATH and user-site "
+            "packages. Install the dependencies in the virtual environment itself.",
+        )
+        return json.dumps(data)
+
+
+async def confirm_imports(*workers):
+    """Wait for both fresh interpreters before either receives pairing data."""
+
+    def one_field(items):
+        require(len(items) == 1, "Invalid worker response")
+        return dict(items)
+
+    lines = await asyncio.wait_for(
+        asyncio.gather(*(proc.stdout.readline() for proc in workers)), timeout=15
+    )
+    for line in lines:
+        require(line.endswith(b"\n") and len(line) <= 512, "Invalid worker response")
+        frame = json.loads(line, object_pairs_hook=one_field)
+        if frame == {"imports": "ok"}:
+            continue
+        require(
+            isinstance(frame, dict) and set(frame) == {"missing_modules"},
+            "Invalid worker response",
+        )
+        missing = frame["missing_modules"]
+        # Only names from the launcher's own manifest may reach the diagnostic.
+        require(
+            isinstance(missing, list)
+            and missing == [name for name in A2A.modules if name in missing],
+            "Invalid worker module list",
+        )
+        raise WorkerImportError(missing)
 
 
 async def worker():
@@ -235,6 +280,7 @@ async def run_pair(root):
     async with AsyncExitStack() as stack:
         a, b = [await stack.enter_async_context(child(root / name)) for name in SKILLS]
         require(a.pid != b.pid, "Expected separate agent processes")
+        await confirm_imports(a, b)
         left, right = await asyncio.gather(
             command(a, pairing("Counter", "Sorter")),
             command(b, pairing("Sorter", "Counter")),
@@ -263,20 +309,38 @@ def check():
         return asyncio.run(asyncio.wait_for(run_pair(Path(tmp).resolve()), 60))
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "--check-deps",
+        action="store_true",
+        help="Check adapter imports and exit without starting either agent.",
+    )
+    args = parser.parse_args(argv)
+    A2A.check_imports(only=args.check_deps)
+    if args.check_deps:
+        A2A.report_imports()
+        return
     try:
-        if sys.argv[1:] == ["--worker"]:
+        print(json.dumps(check(), ensure_ascii=False))
+    except WorkerImportError as exc:
+        sys.exit(exc.report())
+    except Exception:
+        sys.exit(A2A.run_error())
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--worker"]:
+        issue = A2A.import_issue()
+        if issue is not None:
+            print(json.dumps({"missing_modules": issue}), flush=True)
+            sys.exit(1)
+        print(json.dumps({"imports": "ok"}), flush=True)
+        try:
             asyncio.run(worker())
-        elif len(sys.argv) == 1:
-            print(json.dumps(check(), ensure_ascii=False))
-        else:
-            sys.exit("Run python a2a_local.py without arguments.")
-    except Exception as exc:
-        if sys.argv[1:] == ["--worker"]:
+        except Exception as exc:
             # Avoid exposing SDK request data, access tokens or local paths.
             print(json.dumps({"error": type(exc).__name__}), flush=True)
             sys.exit(1)
-        sys.exit(
-            "Local A2A check failed. Check optional dependencies and loopback access. "
-            + str(exc)
-        )
+    else:
+        main()

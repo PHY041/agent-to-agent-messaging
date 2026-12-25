@@ -4,13 +4,43 @@ import asyncio
 from contextlib import asynccontextmanager
 from functools import partial
 from importlib.util import find_spec
+import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 
-from connection import server
-from file_drop import mailbox
+from connection import ACCESS_FLAGS, PYTHON_ARGS, server
+from file_drop import CollectionError, mailbox
 from link import require
+
+
+class MissingMcpSdk(ValueError):
+    """Suggest a manual, independent check without launching an assistant."""
+
+    def __init__(self, access: str):
+        super().__init__("Use a Python environment with the optional MCP SDK installed")
+        self.access = access
+
+    def report(self, *, batch=False) -> dict:
+        windows = os.name == "nt"
+        launcher = "py -3.11" if windows else "python3.11"
+        python = "./.venv/Scripts/python.exe" if windows else "./.venv/bin/python"
+        retry = [python, "link.py", "check", *ACCESS_FLAGS[self.access]]
+        if batch:
+            retry.append("--batch")
+        return {
+            "error": str(self),
+            "code": "missing_mcp_sdk",
+            "check": "not_run",
+            "mailbox_demo": "py -3 link.py demo" if windows else "python3 link.py demo",
+            "hint": "From the repository root, use a fresh .venv or switch to an existing MCP environment.",
+            "setup": [
+                f"{launcher} -m venv .venv",
+                f"{python} -m pip install -r requirements-mcp.txt",
+            ],
+            "mcp_check": " ".join(retry),
+        }
 
 
 def isolated_env(root: Path) -> dict:
@@ -38,6 +68,94 @@ def isolated_env(root: Path) -> dict:
             PATH=os.environ["SystemRoot"] + r"\System32",
         )
     return env
+
+
+def _check_child_failure(child, access):
+    """Recognize only exact diagnostics this interpreter can generate itself."""
+    if (
+        child.returncode != 1
+        or child.stdout != b""
+        or not isinstance(child.stderr, bytes)
+    ):
+        return
+    lines = child.stderr.splitlines()
+    missing = MissingMcpSdk(access)
+    if lines == [json.dumps(missing.report()).encode("ascii")]:
+        raise missing
+    for stage in CheckFailed.stages(access):
+        for timed_out in (False, True):
+            error = CheckFailed(stage, timed_out=timed_out)
+            if lines == [json.dumps(error.report).encode("ascii")]:
+                raise error
+
+
+def verify_runtime(python: str, access: str) -> None:
+    """Run the disposable check with the server's Python flags, without a user address."""
+    command = [
+        python,
+        *PYTHON_ARGS,
+        str(Path(__file__).resolve().with_name("link.py")),
+        "check",
+        *ACCESS_FLAGS[access],
+    ]
+    retry = " ".join(["python", "link.py", "check", *ACCESS_FLAGS[access]])
+    failure = (
+        "MCP verification failed. Verify requirements-mcp.txt in the virtual "
+        f"environment and run {retry} before exporting settings."
+    )
+    try:
+        with tempfile.TemporaryDirectory(prefix="mail-verify-") as folder:
+            root = Path(folder).resolve()
+            child = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                env=isolated_env(root),
+                cwd=root,
+                timeout=60,
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError(failure) from None
+    # Never forward child output, tracebacks, paths or settings on failure.
+    if child.returncode:
+        _check_child_failure(child, access)
+        raise ValueError(failure)
+    try:
+        report = json.loads(child.stdout)
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError(failure) from None
+    require(isinstance(report, dict), failure)
+    result = report.get("independent_mcp")
+    expected = dict(
+        inbox="verified",
+        replies_to="advertised",
+        replies_to_key="advertised",
+        own_replies="advertised",
+        reply="disabled",
+        send="disabled",
+    )
+    if access != "read":
+        expected.update(
+            reply="verified",
+            reconnect="verified",
+            retry="deduplicated",
+            if_unanswered="verified",
+            own_replies="verified",
+        )
+    if access == "write":
+        expected.update(
+            send="verified",
+            reply_lookup="verified",
+            reply_filter="verified",
+            reply_key_filter="verified",
+        )
+    require(
+        report.get("scope") == "temporary"
+        and report.get("access") == access
+        and isinstance(result, dict)
+        and all(result.get(key) == value for key, value in expected.items()),
+        failure,
+    )
 
 
 @asynccontextmanager
@@ -71,26 +189,132 @@ def isolated_mailbox(root):
     return partial(mailbox, root / "demo.db", env=isolated_env(root), cwd=root)
 
 
-async def round_trip(root, access):
+def _add_filter_controls(local, original_id):
+    """Put a note and another parent's answer in the same sender's inbox."""
+    receipt = local("ack", "demo", str(original_id), "--as", "sender")
+    require(receipt["status"] == "acknowledged", "Missing sender receipt")
+    parent = local(
+        "send",
+        "demo",
+        "--from",
+        "sender",
+        "--to",
+        "reader",
+        "--key",
+        "other",
+        body="Another question",
+    )["id"]
+    note = local(
+        "send",
+        "demo",
+        "--from",
+        "reader",
+        "--to",
+        "sender",
+        "--key",
+        "note",
+        body="Separate note",
+    )["id"]
+    text = "Another answer"
+    answer = local(
+        "reply",
+        "demo",
+        str(parent),
+        "--as",
+        "reader",
+        "--key",
+        "other-answer",
+        body=text,
+    )["id"]
+    require(original_id < parent < note < answer, "Invalid control message order")
+    return note, dict(
+        id=answer, source="reader", to=["sender"], text=text, reply_to=parent
+    )
+
+
+def _optional_field(schema, field, kind):
+    properties = schema.get("properties")
+    required = schema.get("required", [])
+    require(
+        isinstance(properties, dict)
+        and isinstance(required, list)
+        and all(isinstance(key, str) for key in required),
+        "Invalid tool schema",
+    )
+    spec = properties.get(field)
+    require(
+        isinstance(spec, dict) and spec.get("type") == kind and field not in required,
+        "Missing optional argument",
+    )
+    return spec
+
+
+async def _check_reader_tools(session, expected, progress):
+    tools = (await session.list_tools()).tools
+    names = sorted(tool.name for tool in tools)
+    require(names == sorted(expected), "Unexpected tool permissions")
+
+    # An older server may list the right tools but lack optional arguments.
+    # Test behavior separately before marking a capability as verified.
+    previous = progress.stage
+    progress.stage = "reply_schema"
+    schemas = {tool.name: tool.inputSchema for tool in tools}
+    _optional_field(schemas["inbox"], "replies_to", "integer")
+    _optional_field(schemas["inbox"], "replies_to_key", "string")
+    if "reply" in expected:
+        progress.stage = "if_unanswered"
+        guard = _optional_field(schemas["reply"], "if_unanswered", "boolean")
+        require(
+            guard.get("default") is False,
+            "Conditional replies must be opt-in",
+        )
+    progress.stage = "own_replies"
+    own = _optional_field(schemas["status"], "own_replies", "boolean")
+    require(own.get("default") is False, "Recipient selection must be opt-in")
+    progress.stage = previous
+    return names
+
+
+async def _check_reply_filter(session, answer, *, key=None):
+    # An ignored filter can still return the correct first row. A second
+    # page would also be wrong because this parent has exactly one answer.
+    selector = (
+        dict(replies_to=answer["reply_to"]) if key is None else dict(replies_to_key=key)
+    )
+    page = await call(session, "inbox", **selector, limit=1)
+    require(
+        page == dict(room="demo", role="sender", access="read", messages=[answer])
+        and type(page["messages"][0]["id"]) is int
+        and type(page["messages"][0]["reply_to"]) is int,
+        "Unexpected reply filter result",
+    )
+
+
+async def round_trip(root, access, progress=None):
+    if progress is None:
+        progress = _CheckProgress()
     local = isolated_mailbox(root)
     local("create", "demo", "sender", "reader")
     db = root / "demo.db"
     config = server(db, "demo", "reader", access)
-    expected = {"inbox", "resume", "status"}
+    read_tools = {"inbox", "resume", "status"}
+    expected = read_tools.copy()
     if access != "read":
         expected.update(("acknowledge", "reply"))
     if access == "write":
         expected.add("send")
-        async with client(root, server(db, "demo", "sender", access)) as sender:
+        async with progress.session(
+            root, server(db, "demo", "sender", access), "send_question"
+        ) as sender:
             note = dict(to=["reader"], key="question", text="Test question")
             sent = await call(sender, "send", **note)
             mid = sent["id"]
+            require(not sent["duplicate"], "Unexpected duplicate question")
+            progress.stage = "retry_send"
             retried = await call(sender, "send", **note)
-            require(
-                not sent["duplicate"] and retried == dict(id=mid, duplicate=True),
-                "Send retry mismatch",
-            )
+            require(retried == dict(id=mid, duplicate=True), "Send retry mismatch")
     else:
+        progress.stage = "send_question"
         mid = local(
             "send",
             "demo",
@@ -103,9 +327,8 @@ async def round_trip(root, access):
             body="Test question",
         )["id"]
 
-    async with client(root, config) as reader:
-        names = sorted(tool.name for tool in (await reader.list_tools()).tools)
-        require(names == sorted(expected), "Unexpected tool permissions")
+    async with progress.session(root, config, "receive") as reader:
+        names = await _check_reader_tools(reader, expected, progress)
         summary = await call(reader, "resume")
         require(
             summary
@@ -146,22 +369,55 @@ async def round_trip(root, access):
         report = dict(
             tools=names,
             inbox="verified",
+            replies_to="advertised",
+            replies_to_key="advertised",
+            own_replies="advertised",
             reply="disabled",
             send="verified" if access == "write" else "disabled",
         )
         if access == "read":
             return report
+        progress.stage = "acknowledge"
         ack = await call(reader, "acknowledge", message_id=mid)
         require(ack["status"] == "acknowledged", "Missing acknowledgment")
-        response = dict(message_id=mid, text="Test answer", key="answer")
+        progress.stage = "reply"
+        response = dict(
+            message_id=mid, text="Test answer", key="answer", if_unanswered=True
+        )
         first = await call(reader, "reply", **response)
         require(first["duplicate"] is False, "Unexpected duplicate")
 
-    async with client(root, config) as reconnected:
+    async with progress.session(root, config, "retry_reply") as reconnected:
         again = await call(reconnected, "reply", **response)
         require(again == {"id": first["id"], "duplicate": True}, "Retry mismatch")
+        progress.stage = "if_unanswered"
+        # A second key would create a follow-up if the flag were ignored.
+        blocked = await reconnected.call_tool(
+            "reply", dict(response, key="other-answer")
+        )
+        require(
+            blocked.isError is True
+            and blocked.structuredContent
+            == CollectionError("reply_already_recorded").report,
+            "Expected an explicit refusal for a second key",
+        )
+        progress.stage = "verify_reply"
         state = await call(reconnected, "status", message_id=mid)
         require(state["recipients"] == {"reader": "answered"}, "Missing reply state")
+        progress.stage = "own_replies"
+        own = await call(reconnected, "status", message_id=mid, own_replies=True)
+        require(
+            own
+            == dict(
+                id=mid,
+                recipients={"reader": "answered"},
+                reply_ids={"reader": [first["id"]]},
+            )
+            and type(own["id"]) is int
+            and type(own["reply_ids"]["reader"][0]) is int,
+            "Could not recover the recipient's own reply ID",
+        )
+        progress.stage = "verify_reply"
     replies = local("inbox", "demo", "--as", "sender", "--after", str(mid))["messages"]
     require(
         replies
@@ -176,29 +432,374 @@ async def round_trip(root, access):
         ],
         "Reply mismatch",
     )
-    report.update(reply="verified", reconnect="verified", retry="deduplicated")
+    report.update(
+        reply="verified",
+        reconnect="verified",
+        retry="deduplicated",
+        if_unanswered="verified",
+        own_replies="verified",
+    )
+    if access == "write":
+        progress.stage = "prepare_filter"
+        note_id, other = await asyncio.to_thread(
+            _add_filter_controls, local, first["id"]
+        )
+        # The original sender process is gone. Recover from the question ID alone.
+        async with progress.session(
+            root, server(db, "demo", "sender", "read"), "reply_lookup"
+        ) as restored:
+            await _check_reader_tools(restored, read_tools, progress)
+            state = await call(restored, "status", message_id=mid, details=True)
+            require(
+                state
+                == dict(
+                    id=mid,
+                    recipients={"reader": "answered"},
+                    reply_ids={"reader": [first["id"]]},
+                ),
+                "Direct reply IDs mismatch",
+            )
+            only = state["reply_ids"]["reader"][0]
+            selected = await call(restored, "inbox", only=only)
+            require(selected["messages"] == replies, "Recovered reply mismatch")
+            progress.stage = "reply_filter"
+            await _check_reply_filter(restored, replies[0])
+            await _check_reply_filter(restored, other)
+            progress.stage = "reply_key_filter"
+            await _check_reply_filter(restored, replies[0], key=note["key"])
+            await _check_reply_filter(restored, other, key="other")
+        # Check stored receipts independently of the server under test.
+        progress.stage = "verify_receipts"
+        ids = (first["id"], note_id, other["id"])
+        stored = await asyncio.to_thread(
+            local, "statuses", "demo", *map(str, ids), "--as", "reader"
+        )
+        require(
+            stored["statuses"]
+            == [
+                dict(id=rid, recipients={"sender": status})
+                for rid, status in zip(ids, ("acknowledged", "pending", "pending"))
+            ],
+            "Reading changed a delivery",
+        )
+        report.update(
+            reply_lookup="verified",
+            reply_filter="verified",
+            reply_key_filter="verified",
+        )
     return report
 
 
-def run_check(access: str, dsh: str | None) -> dict:
+def _review_reply_ids(rows, ids):
+    require([r["id"] for r in rows] == ids, "Unexpected status order")
+    require(
+        all(r["recipients"] == {"reviewer": "answered"} for r in rows),
+        "Unanswered review",
+    )
+    groups = [r["reply_ids"]["reviewer"] for r in rows]
+    require(all(len(group) == 1 for group in groups), "Missing or duplicate reply")
+    selected = [group[0] for group in groups]
+    require(len(set(selected)) == len(ids), "One answer matched multiple questions")
+    return selected
+
+
+async def _recover_replies(lead, reviews):
+    """Use the original questions, with no reply IDs from the reviewer."""
+    ids = sorted(reviews)
+    state = await call(lead, "status", message_ids=ids, details=True)
+    selected = _review_reply_ids(state["statuses"], ids)
+    inbox = await call(lead, "inbox", only=selected)
+    require(
+        inbox["messages"]
+        == [
+            dict(
+                id=rid,
+                source="reviewer",
+                to=["lead"],
+                text=reviews[mid][1],
+                reply_to=mid,
+            )
+            for rid, mid in zip(selected, ids)
+        ],
+        "Recovered the wrong answers",
+    )
+    return selected
+
+
+class CheckFailed(ValueError):
+    """Only report known check stages, never SDK exceptions or tool results."""
+
+    label = "Temporary MCP check"
+    prefix = "mcp_check"
+    read = {
+        "create_mailbox": "Check temporary directory access and run python link.py demo.",
+        "open_session": "Check requirements-mcp.txt in the same Python environment and retry python link.py check.",
+        "send_question": "Run python link.py demo to check local delivery, then retry the MCP check.",
+        "receive": "Check the reader's tools, role and inbox with python link.py check.",
+        "reply_schema": "Use matching mailbox_mcp.py and link.py files. Check that inbox lists optional replies_to (integer) and replies_to_key (string).",
+        "own_replies": "Use matching mailbox_mcp.py and link.py files. Check that status accepts own_replies=true for one addressed message and returns only this role's reply IDs.",
+        "cleanup": "Check temporary directory permissions and whether a child still holds the database.",
+    }
+    reply = {
+        "acknowledge": "Check that acknowledging the question changes its receipt from pending to acknowledged.",
+        "reply": "Run python link.py check --reply-only and check the reply references the original question.",
+        "retry_reply": "Check that retrying the same reply key and text returns the original reply ID.",
+        "if_unanswered": "Use matching mailbox_mcp.py, file_drop.py and link.py files. With if_unanswered=true a second key must return reply_already_recorded.",
+        "verify_reply": "Check for one stored reply and an answered receipt on the original question.",
+    }
+    write = {
+        "retry_send": "Check that retrying the same question and key returns the original message ID.",
+        "prepare_filter": "Run python link.py demo and check that the temporary mailbox accepts new messages.",
+        "reply_lookup": "Compare status reply_ids with inbox(only=id) after reconnecting as the sender.",
+        "reply_filter": "Check that inbox(replies_to=parent) returns only that parent's answer, including after acknowledgment.",
+        "reply_key_filter": "Compare inbox(replies_to_key=key) with the direct replies for the same sender and question ID.",
+        "verify_receipts": "Check that reading leaves the first answer acknowledged and the note and second answer pending.",
+    }
+    hints = {**read, **reply, **write}
+
+    @classmethod
+    def stages(cls, access):
+        yield from cls.read
+        if access in ("reply-only", "write"):
+            yield from cls.reply
+        if access == "write":
+            yield from cls.write
+
+    def __init__(self, stage, *, timed_out):
+        reason = "timed out" if timed_out else "failed"
+        super().__init__(f"{self.label} {reason} at {stage}.")
+        self.report = {
+            "error": str(self),
+            "code": self.prefix + ("_timeout" if timed_out else "_failed"),
+            "check": "failed",
+            "stage": stage,
+            "hint": self.hints[stage],
+        }
+
+
+class BatchCheckFailed(CheckFailed):
+    label = "Temporary MCP batch check"
+    prefix = "batch_check"
+    hints = {
+        "create_mailbox": "Check temporary directory access and run python link.py demo.",
+        "open_session": "Check requirements-mcp.txt in this virtual environment and run python link.py check.",
+        "send_questions": "Run python link.py check --write to test sending one question first.",
+        "reply": "Check that both questions have one stored answer before retrying.",
+        "own_replies": "Check that status supports message_ids with own_replies=true and returns this role's reply IDs in the requested question order.",
+        "retry_reply": "Check that retrying the same reply key returns the original reply ID.",
+        "recover_replies": "Compare status reply_ids with each reply_to. No acknowledgment was requested.",
+        "acknowledge": "Check both stored receipts before retrying and verify the unrelated note stays pending.",
+        "recover_after_ack": "Receipts were stored. Look up the replies by question ID again before repeating the acknowledgment.",
+        "retry_ack": "Compare receipts and outstanding work before and after reconnecting.",
+        "verify_storage": "Compare CLI reply IDs and delivery states before and after the retries.",
+        "cleanup": "Check temporary directory permissions and whether a child still holds the database.",
+    }
+
+
+class _CheckProgress:
+    # Keep the stage outside the SDK's task groups. They can wrap failures,
+    # and the outer timeout can cancel the check before it returns.
+    stage = "create_mailbox"
+
+    @asynccontextmanager
+    async def session(self, root, config, stage):
+        self.stage = "open_session"
+        async with client(root, config) as session:
+            self.stage = stage
+            yield session
+            # Keep the active stage on failure or cancellation. Only a clean
+            # return from the body starts closing the session.
+            stage, self.stage = self.stage, "cleanup"
+        self.stage = stage
+
+
+async def batch_round_trip(root, progress):
+    """Discard two completed tool results and verify both writes across restarts."""
+    local = isolated_mailbox(root)
+    await asyncio.to_thread(local, "create", "demo", "lead", "reviewer")
+    room = partial(server, root / "demo.db", "demo")
+    cases = [("Tests passing?", "Tests passed."), ("Guide ready?", "Guide ready.")]
+    async with progress.session(root, room("lead", "write"), "send_questions") as lead:
+        sent = await asyncio.gather(
+            *(
+                call(lead, "send", to=["reviewer"], key=f"review-{n}", text=question)
+                for n, (question, _) in enumerate(cases)
+            )
+        )
+    reviews = {item["id"]: case for item, case in zip(sent, cases)}
+    require(
+        len(reviews) == len(cases) and not any(item["duplicate"] for item in sent),
+        "Expected distinct review questions",
+    )
+    earlier, later = sorted(reviews)
+
+    async with progress.session(root, room("reviewer", "write"), "reply") as reviewer:
+        requests = await call(reviewer, "inbox", only=[later, earlier])
+        require(
+            requests["messages"]
+            == [
+                dict(
+                    id=mid,
+                    source="lead",
+                    to=["reviewer"],
+                    text=reviews[mid][0],
+                    reply_to=None,
+                )
+                for mid in (later, earlier)
+            ],
+            "Selected the wrong review questions",
+        )
+        answer = dict(message_id=later, key="first-answer", text=reviews[later][1])
+        # Simulate losing the result after the tool has completed. The next
+        # reviewer session can replay the request without knowing its reply ID.
+        await call(reviewer, "reply", **answer)
+        note = await call(
+            reviewer, "send", to=["lead"], key="note", text="Meeting moved."
+        )
+        last = await call(
+            reviewer,
+            "reply",
+            message_id=earlier,
+            key="last-answer",
+            text=reviews[earlier][1],
+        )
+        require(not note["duplicate"] and not last["duplicate"], "Unexpected retry")
+
+    # Observe the database from independent CLI processes before each retry.
+    # A retry that performed the first successful write must not pass this test.
+    read_answers = partial(
+        local, "statuses", "demo", str(earlier), str(later), "--as", "lead", "--details"
+    )
+    saved = await asyncio.to_thread(read_answers)
+    stored = _review_reply_ids(saved["statuses"], [earlier, later])
+    require(
+        stored[1] < note["id"] < stored[0] == last["id"],
+        "Expected two replies and an intervening note",
+    )
+
+    async with progress.session(
+        root, room("reviewer", "reply-only"), "own_replies"
+    ) as restarted:
+        # Both questions in this fixture went only to the reviewer. Compare
+        # against the sender's receipts in reverse order before retrying.
+        own = await call(
+            restarted, "status", message_ids=[later, earlier], own_replies=True
+        )
+        require(
+            own == {"statuses": saved["statuses"][::-1]}
+            and all(
+                type(row["id"]) is int and type(row["reply_ids"]["reviewer"][0]) is int
+                for row in own["statuses"]
+            ),
+            "Recipient batch did not match the sender's records",
+        )
+        progress.stage = "retry_reply"
+        retry = await call(restarted, "reply", **answer)
+        require(retry == dict(id=stored[1], duplicate=True), "Reply retry mismatch")
+
+    lead_config = room("lead", "reply-only")
+    async with progress.session(root, lead_config, "recover_replies") as restored:
+        selected = await _recover_replies(restored, reviews)
+        require(selected == stored, "Wrong direct replies")
+        before = await call(restored, "resume")
+        pending = [dict(id=note["id"], source="reviewer", status="pending")]
+        require(
+            [r["id"] for r in before["replies"]] == selected
+            and before["incoming"] == pending,
+            "Unexpected pending replies",
+        )
+        progress.stage = "acknowledge"
+        await call(restored, "acknowledge", message_ids=selected)
+
+    # The reviewer sent the replies and note. The lead's resume alone cannot
+    # distinguish an acknowledged reply from an answered one.
+    deliveries = [*selected, note["id"]]
+    read_receipts = partial(
+        local, "statuses", "demo", *map(str, deliveries), "--as", "reviewer"
+    )
+    receipts = await asyncio.to_thread(read_receipts)
+    require(
+        receipts["statuses"]
+        == [dict(id=rid, recipients={"lead": "acknowledged"}) for rid in selected]
+        + [dict(id=note["id"], recipients={"lead": "pending"})],
+        "Unexpected stored receipts",
+    )
+
+    async with progress.session(root, lead_config, "recover_after_ack") as returning:
+        after = await call(returning, "resume")
+        require(
+            after["incoming"] == pending
+            and not after["replies"]
+            and not after["waiting_on"],
+            "Unexpected work after acknowledgment",
+        )
+
+        recovered = await _recover_replies(returning, reviews)
+        require(recovered == selected, "Reply selection changed after reconnect")
+        progress.stage = "retry_ack"
+        replay = await call(returning, "acknowledge", message_ids=recovered)
+        require(
+            replay["receipts"]
+            == [dict(id=rid, role="lead", status="acknowledged") for rid in recovered]
+            and await call(returning, "resume") == after,
+            "Receipt retry changed the mailbox",
+        )
+
+    progress.stage = "verify_storage"
+    final = await asyncio.to_thread(read_answers)
+    require(final == saved, "Stored answers changed on retry")
+    final_receipts = await asyncio.to_thread(read_receipts)
+    require(final_receipts == receipts, "Stored receipts changed on retry")
+    count = sum(len(row["reply_ids"]["reviewer"]) for row in final["statuses"])
+    return dict(
+        questions=len(reviews),
+        recovered=len(recovered),
+        duplicate_replies=count - len(reviews),
+        own_replies="verified",
+        acknowledged=len(replay["receipts"]),
+        unselected=after["incoming"][0]["status"],
+        reply_retry="deduplicated",
+        ack_retry="verified",
+        discarded_results=["reply", "acknowledge"],
+    )
+
+
+def _run_mcp_check(access, batch):
+    progress = _CheckProgress()
+    try:
+        with tempfile.TemporaryDirectory(prefix="mail-check-") as folder:
+            root = Path(folder).resolve()
+            check = (
+                batch_round_trip(root, progress)
+                if batch
+                else round_trip(root, access, progress)
+            )
+            result = asyncio.run(asyncio.wait_for(check, 45))
+            progress.stage = "cleanup"
+    except Exception as exc:
+        timed_out = isinstance(exc, (asyncio.TimeoutError, subprocess.TimeoutExpired))
+        failure = BatchCheckFailed if batch else CheckFailed
+        raise failure(progress.stage, timed_out=timed_out) from None
+    return result
+
+
+def run_check(access: str, dsh: str | None, *, batch=False) -> dict:
+    require(
+        not batch or (access == "write" and dsh is None),
+        "The batch check requires --write without --dsh",
+    )
     if find_spec("mcp") is None:
-        raise ValueError("Use a Python environment with the optional MCP SDK installed")
-    with tempfile.TemporaryDirectory(prefix="mail-check-") as folder:
-        root = Path(folder).resolve()
-        report = dict(scope="temporary", access=access)
-        try:
-            check = round_trip(root, access)
-            report["independent_mcp"] = asyncio.run(asyncio.wait_for(check, 45))
-        except Exception as exc:
-            # Never echo child logs, tool data, paths or SDK exception groups.
-            raise ValueError(
-                "Temporary MCP check failed. Verify the optional SDK and server."
-            ) from exc
-        if dsh:
+        raise MissingMcpSdk(access)
+    result = _run_mcp_check(access, batch)
+    if batch:
+        return dict(scope="temporary", access=access, batch_mcp=result)
+    report = dict(scope="temporary", access=access, independent_mcp=result)
+    if dsh:
+        with tempfile.TemporaryDirectory(prefix="mail-check-") as folder:
             from dsh_probe import probe
 
             # A separate empty database prevents cross-attribution of test replies.
-            blank = root / "dsh"
+            blank = Path(folder).resolve() / "dsh"
             blank.mkdir()
             if dsh == "exchange":
                 from dsh_exchange import exchange
@@ -218,4 +819,4 @@ def run_check(access: str, dsh: str | None) -> dict:
                     report["independent_mcp"]["tools"],
                 )
             )
-        return report
+    return report

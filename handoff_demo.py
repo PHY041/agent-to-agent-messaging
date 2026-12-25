@@ -7,15 +7,15 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
-from link import handle, require
+from link import explain_resume, handle, require
 from mail_check import isolated_mailbox
 
 
-def _history(path, count):
+def _history(path, count, *, start=0):
     # Only seed old, settled mail in-process. Use the same delivery rules as the CLI.
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("PRAGMA foreign_keys=ON")
-        for i in range(count):
+        for i in range(start, start + count):
             original = handle(
                 db,
                 Namespace(
@@ -45,6 +45,27 @@ def _history(path, count):
 
 def _size(value):
     return len(json.dumps(value, ensure_ascii=False).encode("utf8"))
+
+
+def explain_demo(report, language):
+    """Explain the verified synthetic exchange without printing message text."""
+    zh = language == "zh"
+    lines = [explain_resume(report["resume"], language)]
+    rid = report["selected_reply"]["id"]
+    lines.append(
+        f"重试仍返回回信 #{rid}，没有重复入库。"
+        if zh
+        else f"Retry returned reply #{rid} again. No duplicate was stored."
+    )
+    if "json_bytes" in report:
+        sizes = report["json_bytes"]
+        full, selected = sizes["full_inbox"], sizes["resume_and_one_reply"]
+        lines.append(
+            f"JSON 大小  完整收件箱 {full} 字节 | 摘要加一封回信 {selected} 字节"
+            if zh
+            else f"JSON size  Full inbox {full} B | Summary and one reply {selected} B"
+        )
+    return "\n".join(lines)
 
 
 def run_demo(history=0):
@@ -101,7 +122,11 @@ def run_demo(history=0):
         )
         [note] = selected["messages"]
         require(
-            note["reply_to"] == mid and note["text"] == "Please verify the totals.",
+            note["id"] == response["id"]
+            and note["source"] == "reviewer"
+            and note["to"] == ["planner"]
+            and note["reply_to"] == mid
+            and note["text"] == "Please verify the totals.",
             "Wrong reply",
         )
         result = dict(resume=view, selected_reply=note, retry="deduplicated")

@@ -4,17 +4,89 @@ One adapter per pre-verified owner. Conversation state lasts for the life of
 this test process. The CLI owns all mail, including exact reply relationships.
 """
 
+from argparse import Namespace
+import asyncio
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from functools import partial
 from hashlib import sha256
 import json
+from pathlib import Path
 import re
 from secrets import token_urlsafe
+import stat
 from threading import Lock
+from typing import NamedTuple
 
-from file_drop import mailbox
-from link import name, require
+from file_drop import CollectionError, mailbox, valid_lookup
+from link import CliError, LOOKUP_NOT_FOUND, handle, name, read_snapshot, require
+
+
+def mailbox_identity(path):
+    """Bind a pending review to one regular file, even across path reuse."""
+    try:
+        info = path.lstat()
+    except OSError:
+        raise ValueError("Review mailbox unavailable") from None
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Invalid review mailbox")
+    return (
+        path.absolute(),
+        info.st_dev,
+        info.st_ino,
+        getattr(info, "st_birthtime", None),
+    )
+
+
+def saved_answer(db, room, personal, company, mid, key) -> tuple[dict, str] | None:
+    """Check a validated Poppy question before asking a reviewer or a peer."""
+    with read_snapshot(db) as conn:
+
+        def read(action, role, **options):
+            return handle(
+                conn, Namespace(action=action, room=room, role=role, **options)
+            )
+
+        state = read("status", company, id=mid, own_replies=True, details=False)
+        ids = state["reply_ids"][company]
+        if len(ids) > 1:
+            raise CollectionError("reply_already_recorded")
+        try:
+            receipt = read("lookup", company, key=key, details=False)
+        except CliError as exc:
+            if exc.report != LOOKUP_NOT_FOUND:
+                raise
+            if ids:
+                raise CollectionError("reply_already_recorded") from None
+            # Only an unanswered delivery and an unused adapter key allow work.
+            require(
+                state["recipients"][company] in ("pending", "acknowledged"),
+                "Invalid Poppy delivery state",
+            )
+            return None
+
+        # Do not load any answer body until its key, parent and sole ID agree.
+        require(
+            valid_lookup(receipt, [personal], details=False)
+            and receipt["reply_to"] == mid
+            and ids == [receipt["id"]]
+            and state["recipients"][company] == "answered",
+            "Cannot verify a stored Poppy answer",
+        )
+        [reply] = read("inbox", personal, only=receipt["id"], after=None)["messages"]
+        text = reply["text"]
+        require(
+            reply["id"] == receipt["id"]
+            and reply["source"] == company
+            and reply["to"] == [personal]
+            and reply["reply_to"] == mid
+            and isinstance(text, str)
+            and text.strip()
+            and len(text) <= 2000
+            and text.isprintable(),
+            "Invalid Poppy answer",
+        )
+        return {"id": receipt["id"], "duplicate": True}, text
 
 
 def _id(value):
@@ -65,6 +137,7 @@ class _Thread:
         self.local = local
         self.events = []
         self.closed = False
+        self.write_lock = Lock()
         self.parents = {}
         self.pending = set()
         self.after = 0
@@ -132,29 +205,111 @@ class _Thread:
         )
 
 
+class _Review(NamedTuple):
+    request: tuple
+    watch: object
+    task: asyncio.Task
+
+
 class PoppyMailbox:
     """An in-memory Poppy event log with a fresh two-role room per conversation."""
 
     def __init__(self, db, personal, company):
         require(name(personal) != name(company), "Use two distinct roles")
-        self.local = partial(mailbox, db)
+        self.db = Path(db).absolute()
+        self.local = partial(mailbox, self.db)
         self.personal, self.company = personal, company
         self.threads = {}
         self.accepted = {}
         self.lock = Lock()
+        self._reviews = {}
+        self._review_lock = Lock()
+        # One active review per original, including retries after a failed write.
+        self.pending_relays = {}
+        self.pending_direct = {}
+
+    async def review_once(self, address, request, watch, start):
+        """Share one active review for this mailbox and exact original."""
+
+        def finished(task):
+            with self._review_lock:
+                current = self._reviews.get(address)
+                if current is not None and current.task is task:
+                    del self._reviews[address]
+            # The initiating caller may have stopped waiting.
+            if not task.cancelled():
+                task.exception()
+
+        loop = asyncio.get_running_loop()
+        with self._review_lock:
+            active = self._reviews.get(address)
+            first = active is None or active.task.done()
+            if first:
+                task = loop.create_task(start())
+                self._reviews[address] = _Review(request, watch, task)
+                task.add_done_callback(finished)
+            else:
+                task = active.task
+                require(
+                    task.get_loop() is loop
+                    and active.request == request
+                    and active.watch is watch
+                    and task is not asyncio.current_task(),
+                    "Conflicting Poppy review",
+                )
+
+        # Cancelling a caller cannot interrupt a reviewer already reading stdin
+        # in a worker thread. Keep the task registered until it actually ends.
+        if first:
+            receipt, text = await asyncio.shield(task)
+        else:
+            # Wait for completion without propagating a private exception.
+            await asyncio.wait({task})
+            if task.cancelled() or task.exception() is not None:
+                raise ValueError("The concurrent Poppy review failed")
+            receipt, text = task.result()
+        return receipt.copy(), text
 
     def dispatch(self, action, cid, body, cursor=None, wait=False):
+        args = action, cid, body, cursor, wait
         with self.lock:
-            return self._dispatch(action, cid, body, cursor, wait)
+            closing = self.threads.get(cid) if action == "close" else None
+            if closing is None:
+                return self._dispatch(*args)
+        # A conversation keeps the same thread for its lifetime. Wait for its
+        # writer without blocking other rooms, then sync and close together.
+        with closing.write_lock, self.lock:
+            return self._dispatch(*args)
 
-    def address(self, cid, rid):
+    def address(self, cid, rid, *, for_delivery=False):
         """Resolve one accepted Poppy user message to its exact local address."""
         with self.lock:
             thread = self.threads[cid]
+            require(not for_delivery or not thread.closed, "Poppy conversation closed")
             for mid, request_id in thread.parents.items():
                 if request_id == rid:
                     return thread.room, mid
             raise ValueError("Unknown request in this conversation")
+
+    def active_request(self, room, mid, rid):
+        with self.lock:
+            _, thread = self.accepted[rid]
+            require(
+                not thread.closed
+                and thread.room == room
+                and thread.parents.get(mid) == rid,
+                "Inactive Poppy request",
+            )
+            return thread
+
+    @contextmanager
+    def writing(self, room, mid, rid):
+        """Serialize one mailbox write with close, never a review or network wait."""
+        thread = self.active_request(room, mid, rid)
+        # Close can win after validation but cannot interrupt a guarded write.
+        with thread.write_lock:
+            require(not thread.closed, "Poppy conversation closed")
+            yield
 
     def _dispatch(self, action, cid, body, cursor, wait):
         invalid = (400, {"error": "invalid_request"})
@@ -200,6 +355,9 @@ class PoppyMailbox:
                 if "message" in body:
                     return invalid
                 thread.close()
+                for mid in thread.parents:
+                    self.pending_direct.pop((thread.room, mid), None)
+                    self.pending_relays.pop((thread.room, mid), None)
             else:
                 if thread and thread.closed:
                     return 409, {"error": "conversation_closed"}
