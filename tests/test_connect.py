@@ -279,6 +279,7 @@ class ConnectTest(unittest.TestCase):
             send="disabled",
             replies_to="advertised",
             replies_to_key="advertised",
+            status_keys="advertised",
             own_replies="advertised",
         )
         for access, flags in mail_check.ACCESS_FLAGS.items():
@@ -297,10 +298,30 @@ class ConnectTest(unittest.TestCase):
                     reply_lookup="verified",
                     reply_filter="verified",
                     reply_key_filter="verified",
+                    status_keys="verified",
                 )
+            complete = dict(scope="temporary", access=access, independent_mcp=result)
+            child = subprocess.CompletedProcess(
+                [], 0, json.dumps(complete).encode(), b""
+            )
+            with patch("mail_check.subprocess.run", return_value=child):
+                self.assertEqual(self.connect("--verify", *flags), self.connect(*flags))
+            if access == "write":
+                weak = dict(
+                    complete, independent_mcp=dict(result, status_keys="advertised")
+                )
+                child = subprocess.CompletedProcess(
+                    [], 0, json.dumps(weak).encode(), b""
+                )
+                with (
+                    patch("mail_check.subprocess.run", return_value=child),
+                    self.assertRaises(ValueError),
+                ):
+                    self.connect("--verify", *flags)
             for field in {
                 "replies_to",
                 "replies_to_key",
+                "status_keys",
                 "reply_key_filter",
                 "if_unanswered",
                 "own_replies",
@@ -329,6 +350,13 @@ class ConnectTest(unittest.TestCase):
             ("reply_schema", False, []),
             ("reply_schema", False, ["--reply-only"]),
             ("reply_schema", False, ["--write"]),
+            ("key_schema", False, []),
+            ("key_schema", True, ["--reply-only"]),
+            ("key_schema", False, ["--write"]),
+            ("key_scope", False, []),
+            ("key_scope", True, ["--reply-only"]),
+            ("key_scope", False, ["--write"]),
+            ("recover_by_keys", False, ["--write"]),
             ("own_replies", False, []),
             ("own_replies", True, ["--reply-only"]),
             ("own_replies", False, ["--write"]),
@@ -582,6 +610,133 @@ class CheckTest(unittest.TestCase):
             self.assertIn("replies_to", report["hint"])
             self.assertNotIn("private data", str(report))
 
+    def test_reader_rejects_missing_or_malformed_batch_keys_before_tool_calls(self):
+        items = dict(type="string", minLength=1, maxLength=128)
+        keys = dict(
+            type="array", items=items, minItems=1, maxItems=100, uniqueItems=True
+        )
+        for bad, required in (
+            (None, []),
+            ("private schema", []),
+            (dict(keys, type="string"), []),
+            (dict(keys, items=dict(items, type="integer")), []),
+            (dict(keys, items=dict(items, maxLength=1)), []),
+            (dict(keys, maxItems=1), []),
+            (dict(keys, minItems=True), []),
+            (dict(keys, uniqueItems=1), []),
+            (keys, ["keys"]),
+        ):
+            fields = dict(own_replies=dict(type="boolean", default=False))
+            if bad is not None:
+                fields["keys"] = bad
+            schemas = dict(
+                inbox=dict(
+                    properties=dict(
+                        replies_to=dict(type="integer"),
+                        replies_to_key=dict(type="string"),
+                    )
+                ),
+                resume={},
+                status=dict(properties=fields, required=required),
+            )
+            tools = [SimpleNamespace(name=n, inputSchema=s) for n, s in schemas.items()]
+            reader = SimpleNamespace(
+                list_tools=AsyncMock(return_value=SimpleNamespace(tools=tools))
+            )
+            with (
+                self.subTest(bad=bad, required=required),
+                patch("mail_check.find_spec", return_value=object()),
+                patch("mail_check.isolated_mailbox"),
+                patch("mail_check.client", return_value=nullcontext(reader)),
+                patch("mail_check.call", side_effect=AssertionError) as call,
+                self.assertRaises(link.CliError) as caught,
+            ):
+                run("check")
+            call.assert_not_called()
+            report = caught.exception.report
+            self.assertEqual(report["stage"], "key_schema")
+            self.assertIn("keys", report["hint"])
+            self.assertNotIn("private schema", str(report))
+
+    @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
+    def test_read_check_requires_a_working_sender_scoped_key_lookup(self):
+        original = mail_check.call
+        probes = []
+
+        async def foreign_receipt(session, operation, **args):
+            data = await original(session, operation, **args)
+            if "keys" in args:
+                probes.append((operation, args, data["statuses"][0].copy()))
+                data["statuses"][0] = {"index": 0, "id": 1, "text": "private receipt"}
+            return data
+
+        with (
+            patch("mail_check.call", new=foreign_receipt),
+            self.assertRaises(link.CliError) as failure,
+        ):
+            run("check")
+        self.assertEqual(
+            probes,
+            [
+                (
+                    "status",
+                    dict(keys=["question", "unused"], details=True),
+                    dict(index=0, code="lookup_not_found"),
+                )
+            ],
+        )
+        self.assertEqual(failure.exception.report["stage"], "key_scope")
+        self.assertNotIn("private receipt", str(failure.exception.report))
+
+    def test_key_recovery_rejects_wrong_receipts_before_reading_messages(self):
+        first = dict(id=3, source="reviewer", to=["lead"], text="Two", reply_to=2)
+        last = dict(first, id=5, text="One", reply_to=1)
+        pairs = [("second", first), ("first", last)]
+        newer = dict(
+            index=0,
+            id=2,
+            reply_to=None,
+            recipients={"reviewer": "answered"},
+            reply_ids={"reviewer": [3]},
+        )
+        missing = dict(index=1, code="lookup_not_found")
+        older = dict(newer, index=2, id=1, reply_ids={"reviewer": [5]})
+        for rows in (
+            [newer, older],
+            [older, missing, newer],
+            [newer, dict(missing, index=True), older],
+            [newer, dict(missing, code="lookup_unavailable"), older],
+            [newer, missing, dict(older, id=True)],
+            [newer, missing, dict(older, reply_ids={"reviewer": [3]})],
+            [newer, missing, dict(older, reply_ids={"reviewer": [5.0]})],
+            [newer, missing, dict(older, key="private key")],
+        ):
+            with (
+                self.subTest(rows=rows),
+                patch("mail_check.call", return_value=dict(statuses=rows)) as call,
+                self.assertRaisesRegex(ValueError, "receipts by key"),
+            ):
+                asyncio.run(mail_check._check_key_recovery(None, "read", pairs))
+            call.assert_awaited_once_with(
+                None, "status", keys=["second", "note", "first"], details=True
+            )
+
+        status = dict(statuses=[newer, missing, older])
+        for messages in (
+            [last, first],
+            [first, last, first],
+            [first, dict(last, reply_to=True)],
+            [first, dict(last, text="wrong")],
+        ):
+            page = dict(room="demo", role="lead", access="read", messages=messages)
+            with (
+                self.subTest(messages=messages),
+                patch("mail_check.call", side_effect=[status, page]) as call,
+                self.assertRaisesRegex(ValueError, "answers by key"),
+            ):
+                asyncio.run(mail_check._check_key_recovery(None, "read", pairs))
+            call.assert_awaited_with(None, "inbox", only=[3, 5])
+
     def test_conditional_reply_requires_an_optional_boolean_off_by_default(self):
         inbox = dict(
             properties=dict(
@@ -681,6 +836,7 @@ class CheckTest(unittest.TestCase):
             ("recover_replies", 0),
             ("acknowledge", 1),
             ("recover_after_ack", 1),
+            ("recover_by_keys", 1),
             ("retry_ack", 2),
         ):
             acknowledgments = []
@@ -694,6 +850,8 @@ class CheckTest(unittest.TestCase):
                 data = await call(session, operation, **arguments)
                 if stage == "own_replies" and arguments.get("own_replies"):
                     data["statuses"].reverse()
+                if stage == "recover_by_keys" and "keys" in arguments:
+                    data["statuses"][1] = dict(index=1, id=4, text="private receipt")
                 recovery = "recover_after_ack" if acknowledgments else "recover_replies"
                 if (
                     operation == "inbox"
@@ -782,11 +940,20 @@ class CheckTest(unittest.TestCase):
         call = mail_check.call
         requests = {"reply": [], "acknowledge": [], "status": []}
         reviewer_checks = []
+        keys = []
+        reads = []
+        sent = {}
 
         async def discard_results(session, operation, **arguments):
             data = await call(session, operation, **arguments)
+            if operation == "send" and arguments["to"] == ["reviewer"]:
+                sent[data["id"]] = arguments["key"]
+            if operation == "inbox" and keys:
+                reads.append((session, arguments))
             if operation == "status" and arguments.get("own_replies"):
                 reviewer_checks.append((session, arguments, len(requests["reply"])))
+            elif operation == "status" and "keys" in arguments:
+                keys.append((session, arguments, len(requests["acknowledge"])))
             elif operation in requests:
                 requests[operation].append((session, arguments))
                 if operation != "status" and len(requests[operation]) == 1:
@@ -805,6 +972,18 @@ class CheckTest(unittest.TestCase):
             self.assertEqual(actions[0][1], actions[-1][1])
         retry_session = requests["reply"][-1][0]
         ids = [arguments["message_id"] for _, arguments in requests["reply"][:2]]
+        returning, ack = requests["acknowledge"][-1]
+        self.assertEqual(
+            keys,
+            [
+                (
+                    returning,
+                    dict(keys=[sent[ids[0]], "note", sent[ids[1]]], details=True),
+                    1,
+                )
+            ],
+        )
+        self.assertEqual(reads, [(returning, dict(only=ack["message_ids"][::-1]))])
         self.assertEqual(
             reviewer_checks,
             [(retry_session, dict(message_ids=ids, own_replies=True), 2)],
@@ -820,6 +999,7 @@ class CheckTest(unittest.TestCase):
             recovered=2,
             duplicate_replies=0,
             own_replies="verified",
+            status_keys="verified",
             acknowledged=2,
             unselected="pending",
             reply_retry="deduplicated",
@@ -832,9 +1012,12 @@ class CheckTest(unittest.TestCase):
     def test_write_check_verifies_sender_lookup_after_restart(self):
         call = mail_check.call
         queries = []
+        lookups = []
 
         async def capture(session, operation, **arguments):
             result = await call(session, operation, **arguments)
+            if operation == "status" and "note" in arguments.get("keys", []):
+                lookups.append((session, arguments))
             if operation == "inbox" and result["role"] == "sender":
                 queries.append((session, arguments, result))
             return result
@@ -852,8 +1035,17 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(checks["reply_lookup"], "verified")
         self.assertEqual(checks["reply_filter"], "verified")
         self.assertEqual(checks["reply_key_filter"], "verified")
-        self.assertEqual(len(queries), 5)
-        (sender, exact, original), first, second, by_key, other_key = queries
+        self.assertEqual(checks["status_keys"], "verified")
+        self.assertEqual(len(queries), 6)
+        (sender, exact, original), first, second, by_key, other_key, batch = queries
+        self.assertEqual(
+            lookups, [(sender, dict(keys=["other", "note", "question"], details=True))]
+        )
+        self.assertIs(batch[0], sender)
+        self.assertEqual(
+            batch[2]["messages"], second[2]["messages"] + first[2]["messages"]
+        )
+        self.assertEqual(batch[1], dict(only=[m["id"] for m in batch[2]["messages"]]))
         self.assertEqual(
             by_key, (sender, dict(replies_to_key="question", limit=1), first[2])
         )
@@ -869,6 +1061,27 @@ class CheckTest(unittest.TestCase):
             [answer] = result["messages"]
             self.assertEqual(args, dict(replies_to=answer["reply_to"], limit=1))
             self.assertNotIn("next_after", result)
+
+    @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
+    def test_write_check_does_not_trust_advertised_keys_without_recovery(self):
+        call = mail_check.call
+
+        async def wrong_key_order(session, operation, **arguments):
+            data = await call(session, operation, **arguments)
+            if operation == "status" and "note" in arguments.get("keys", []):
+                data["statuses"].reverse()
+            return data
+
+        with (
+            patch("mail_check.call", new=wrong_key_order),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(link.CliError) as caught,
+        ):
+            link.main(["check", "--write"])
+        self.assertEqual(output.getvalue(), "")
+        report = caught.exception.report
+        self.assertEqual(report["stage"], "recover_by_keys")
+        self.assertNotIn("Another answer", str(report))
 
     @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
     def test_reply_check_rejects_a_server_ignoring_own_replies(self):
@@ -1027,6 +1240,7 @@ class CheckTest(unittest.TestCase):
                 inbox="verified",
                 replies_to="advertised",
                 replies_to_key="advertised",
+                status_keys="advertised",
                 reply="verified",
                 send="disabled",
                 if_unanswered="verified",

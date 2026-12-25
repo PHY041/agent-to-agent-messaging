@@ -34,12 +34,14 @@ Use the same interpreter for the following commands and for `connect`. Substitut
 
 | Command | Evidence on success |
 | --- | --- |
-| `python link.py check` | A read-only MCP client inspects the `inbox` arguments and reads a synthetic note. The delivery stays pending. |
+| `python link.py check` | A read-only MCP client inspects the `inbox` and `status` arguments and reads a synthetic note. The delivery stays pending. |
 | `python link.py check --reply-only` | The client also acknowledges and replies. A fresh process recovers the same reply ID, then tries another key with [`if_unanswered`](#what-if-two-clients-answer-for-the-same-role). The sender receives one reply. |
-| `python link.py check --write` | The sender sends and retries a question, then reconnects with read-only access. Look for `verified` under `reply_lookup`, `reply_filter` and `reply_key_filter`. [See what each result verifies](#how-do-i-recover-a-reply-after-acknowledging-it). |
+| `python link.py check --write` | The sender sends and retries a question, then reconnects with read-only access. Look for `verified` under `reply_lookup`, `reply_filter`, `reply_key_filter` and `status_keys`. [See what each result verifies](#how-do-i-recover-a-reply-after-acknowledging-it). |
 | `python link.py check --write --batch` | [Recover two replies after a restart](#recover-two-out-of-order-replies), retry a reply and both receipts, and check that an intervening note remains pending. |
 
-The first three commands check for two optional `inbox` arguments, an integer `replies_to` and a string `replies_to_key`. Look for `advertised` on both `independent_mcp.replies_to` and `independent_mcp.replies_to_key`. Read-only and reply-only checks stop short of testing the filter's results. Running `python link.py check --write` repeats the argument check on the new read-only session and tests the returned answers separately. The batch workflow uses exact reply IDs.
+The first three commands report `advertised` for the optional `inbox` arguments `replies_to` (integer) and `replies_to_key` (string). All four commands check that `status` lists an optional `keys` array of 1–100 distinct strings of 1–128 characters.
+
+The single-message checks also ask the reader to look up another sender's key and an unused key. Both must return indexed misses. This catches a server that lists `keys` but invokes an older CLI. Read-only and reply-only checks report `independent_mcp.status_keys` as `advertised` because two misses cannot establish that an answer can be recovered. Both write checks [recover answers by key](#how-can-i-recover-several-replies-with-only-retry-keys) before reporting `status_keys` as `verified`.
 
 On macOS, **only if you trust the local DSH installation**, add `--dsh acp` (or `--dsh`) to a single-message check to test the ACP `mcpServers` route. Use `--dsh patch` to check the YAML route. Both use the fixed launcher inside `/Applications/DeepSeek Harness.app`. PATH matches and per-user bundles are never launched. This check assumes a trusted local installation and does not verify the vendor signature.
 
@@ -66,6 +68,8 @@ When the independent check fails, the CLI exits with status 1, leaves stdout emp
 | `create_mailbox`, `cleanup` | Check temporary directory access and open files. Run `python link.py demo` to exercise the local mailbox. |
 | `open_session`, `receive` | Use the same interpreter for `python link.py check`. Check the SDK installation first, then the reader's tools, role and inbox. |
 | `reply_schema` | An older server can list the same tools while omitting `replies_to` or `replies_to_key`. Use `mailbox_mcp.py` and `link.py` from one release. Retry with the same permissions. |
+| `key_schema` | Inspect `status` in `tools/list`. Check that `keys` is optional and accepts 1–100 distinct strings of 1–128 characters each. Use matching server and CLI files. |
+| `key_scope` | Check that the CLI supports `lookup-many`. The reader must get two `lookup_not_found` rows in order, including for the key used only by the sender. |
 | `send_question`, `retry_send` | Check the question ID. Retrying with the same key and content should return that ID. |
 | `acknowledge`, `reply`, `retry_reply`, `verify_reply` | Run `python link.py check --reply-only`. The reader should acknowledge the question, answer it and recover the same reply ID after reconnecting. |
 | `if_unanswered` | Use matching versions of `mailbox_mcp.py`, `file_drop.py` and `link.py`. The optional boolean must default to false. With it enabled, a new key after an answer must return `reply_already_recorded`. |
@@ -73,6 +77,7 @@ When the independent check fails, the CLI exits with status 1, leaves stdout emp
 | `prepare_filter`, `reply_lookup` | Check the temporary setup, then compare the sender's `status` results with the single reply fetched by ID. |
 | `reply_filter` | [Test each parent separately](#how-do-i-recover-a-reply-after-acknowledging-it). Each should return its own answer, even after acknowledgment. |
 | `reply_key_filter` | Compare the answers for each sender key with the answers for the corresponding question ID. |
+| `recover_by_keys` | Check the order of the `status` rows and the `reply_to` of each selected answer. A key used only by another sender should return `lookup_not_found` in its own row. |
 | `verify_receipts` | The first answer should remain acknowledged. The separate note and the other answer should remain pending. |
 
 An expired check deadline or local subprocess timeout produces `mcp_check_timeout`. A missing SDK still produces `missing_mcp_sdk` with `check=not_run`. The [batch check](#why-did-the-batch-check-stop) has its own stages. These diagnostics omit message bodies, server logs and local paths. They cover the independent MCP exchange only.
@@ -87,7 +92,8 @@ python link.py check --write --batch
 
 1. The lead submits two questions concurrently and closes its session. The reviewer answers the higher message ID first, discards the result of that call, sends a separate note and then answers the earlier question.
 2. Before retrying, a fresh reviewer process [recovers both reply IDs](#how-do-i-find-my-own-replies-after-a-restart) in one `status` call with the higher question ID first. The check compares them with the lead's independently stored receipts. The reviewer then retries its first reply using the same question ID, key and text. A fresh lead checks the sender, recipient, text and `reply_to` of each answer.
-3. The lead acknowledges only those two replies and discards the result. After reconnecting, it uses `status` with `details=true` to find the replies again, even though they have left `resume.replies`. It verifies both answers before repeating the acknowledgment.
+3. The lead acknowledges only those two replies and discards the result. After reconnecting, it finds both replies by question ID even though they have left `resume.replies`.
+4. The lead queries both original keys with the reviewer's `note` key between them. Only the middle row should report `lookup_not_found`. The lead uses the returned reply IDs to verify both answers before repeating the acknowledgment.
 
 An independent CLI process checks each write **before the retry**. A successful retry alone could hide a missing first write. After both retries the check reads the stored reply IDs and delivery states again. It fails if either changed. The separate note must remain pending.
 
@@ -100,6 +106,7 @@ On success the command exits with status 0. `discarded_results` names the two co
   "batch_mcp": {
     "questions": 2, "recovered": 2, "duplicate_replies": 0,
     "own_replies": "verified",
+    "status_keys": "verified",
     "acknowledged": 2, "unselected": "pending",
     "reply_retry": "deduplicated", "ack_retry": "verified",
     "discarded_results": ["reply", "acknowledge"]
@@ -125,11 +132,13 @@ After the SDK is found, a failed batch check exits with status 1, leaves stdout 
 | --- | --- |
 | `create_mailbox`, `cleanup` | Temporary directory access and open database handles. Try `python link.py demo` separately. |
 | `open_session` | Verify the [MCP dependencies](../requirements-mcp.txt) in the same interpreter. Try `python link.py check`. |
+| `key_schema` | Check that the server lists `status.keys` as an optional array of 1–100 distinct strings. Restart with matching server and CLI files. |
 | `send_questions`, `reply`, `retry_reply` | Run `python link.py check --write` to isolate one exchange. A retry with the same key should return the original reply ID. |
 | `own_replies` | Check that `status` accepts `message_ids` with `own_replies=true` and returns both reviewer receipts in the requested order. The reply retry has yet to run. |
 | `recover_replies` | Each question should have one distinct reply. Check the sender, recipient, text and original ID before acknowledging. |
 | `acknowledge` | Check whether the first acknowledgment reached both selected replies and left the note pending. |
 | `recover_after_ack` | The receipts are stored. Look up both replies by their question IDs and verify their contents before repeating the acknowledgment. |
+| `recover_by_keys` | The first acknowledgment was stored. Compare the replies found by key with the two replies found by ID. The reviewer's note must stay out of the results. |
 | `retry_ack` | Compare the returned receipts with the selected reply IDs and check that pending work stayed the same. |
 | `verify_storage` | Check the question sender’s direct reply IDs and the reviewer’s delivery states before and after retrying. |
 
@@ -163,7 +172,7 @@ python link.py --db "$db" connect launch --as reviewer --reply-only --format acp
 
 ### Can I verify the server before exporting settings?
 
-With `--verify`, the configured Python runs the [independent MCP check](#test-without-a-model) with the server's startup flags and your selected access. Only synthetic messages in a temporary room reach the check. The real address stays in the parent process. Every access level requires evidence of both parent selectors before settings are printed. Read access tests receipt, `--reply-only` adds a reply and a retry after reconnect, and `--write` also requires sending and recovering replies by ID and key. This does not test whether a particular client loaded the settings.
+With `--verify`, the configured Python runs the [independent MCP check](#test-without-a-model) with the server's startup flags and your selected access. Only synthetic messages in a temporary room reach the check. The real address stays in the parent process. All access levels require the two `inbox` parent selectors and the `status.keys` schema. Read access tests receipt, `--reply-only` adds a reply and a retry after reconnect, and `--write` also verifies recovery by multiple keys. Run the separate `--write --batch` check to test acknowledgment retries. Client setup remains a separate step.
 
 On success, stdout contains exactly the same configuration as plain `connect`. On failure, the command exits nonzero with empty stdout and a JSON error on stderr. A recognized [check failure](#why-did-the-mcp-check-stop) preserves the stage and troubleshooting hint for the selected access. If verification cannot confirm a stage, run the suggested standalone check. For `missing_mcp_sdk`, use a virtual environment with the MCP dependencies and rerun the command. The server's `-E -s` flags ignore `PYTHONPATH` and user-site packages even when a shell import succeeds. Omit `--verify` to generate settings without starting any subprocess or requiring an SDK.
 
@@ -244,7 +253,7 @@ Match each row of `statuses` to its input key by zero-based `index`. The first a
 
 Call `inbox` with `{"only":[6,4]}`. Verify each `reply_to` against the corresponding `id` in the first result. This reads both acknowledged answers and skips the unrelated note. Only request IDs you received, up to 100 per call. Both reads leave delivery states unchanged.
 
-If the server rejects `keys`, inspect the `status` input schema from `tools/list`. An older server can pass the ID-based batch check while accepting only one key. Use `mailbox_mcp.py` and `link.py` from the same checkout and restart the server.
+Run `python link.py check --write` to test recovery with a fresh read-only sender. If the check stops at `key_schema`, use `mailbox_mcp.py`, `mail_check.py` and `link.py` from the same checkout and restart the server. At `recover_by_keys`, compare the indexed rows and returned answers with the [CLI example](protocol.md#how-can-i-recover-several-sent-messages-by-key).
 
 With the MCP dependencies installed, reproduce the restart and out-of-order replies in a disposable room.
 
@@ -273,13 +282,16 @@ python link.py check --write
 python -B -m unittest tests.test_mcp.StdioTest.test_status_details_find_direct_replies_for_read_only_sender
 ```
 
-The first command verifies that a retried answer was stored once. The CLI then acknowledges that answer and adds another question, a separate note and an answer to the second question. A new read-only MCP session checks three ways of finding a reply.
+The first command verifies that a retried answer was stored once. The CLI then acknowledges that answer and adds another question, a separate note and an answer to the second question. A new read-only MCP session checks four ways of finding a reply.
 
 | Field under `independent_mcp` | What `verified` means |
 | --- | --- |
 | `reply_lookup` | The sender finds the acknowledged answer's ID using `status(details=true)` and reads that answer with `inbox(only=id)`. |
 | `reply_key_filter` | The sender reads both answers separately with `inbox(replies_to_key=key, limit=1)`. Each matches the answer retrieved by question ID. |
-| `reply_filter` | The sender calls `inbox(replies_to=parent, limit=1)` separately for each question. Each result contains the expected answer with no extra page. A separate CLI read confirms the first answer is still acknowledged and the note and second answer are still pending. |
+| `reply_filter` | The sender calls `inbox(replies_to=parent, limit=1)` separately for each question. Each result contains the expected answer with no extra page. |
+| `status_keys` | The sender requests both keys in reverse question order with another role's key in between. Only that key misses. The returned IDs select both answers in order through `inbox(only=[...])`. |
+
+A separate CLI read confirms the first answer is still acknowledged and the note and second answer are still pending.
 
 ### How do I check several sent messages in one MCP call?
 
