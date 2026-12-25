@@ -372,7 +372,7 @@ The [import check](../adapter_check.py) loads the selected adapters in the curre
 | --- | --- |
 | `missing_adapter_dependencies` | Check `missing_modules`. Use the suggested `setup` commands for a fresh environment, then run `retry`. The combined demo needs both [Poppy](../requirements-poppy.txt) and [A2A](../requirements-a2a.txt). |
 | `adapter_import_failed` | A module failed to load or its installation could not be inspected. Check for incompatible packages, missing transitive dependencies or local files shadowing installed modules. Try the listed setup in a clean environment. |
-| `adapter_run_failed` | The launcher passed its import check. For `--in-memory`, check the adapter environment and temporary directory access. For a listener demo, check worker startup and loopback access. |
+| `adapter_run_failed` | The launcher passed its import check. For a synthetic Poppy run, [look up the failed stage](#where-did-the-poppy-to-a2a-demo-stop). If no stage is available, follow the mode-specific hint. |
 
 Setup failures exit with status 1 and `check=not_run`. The commands are suggestions. Nothing is installed automatically. An import-only retry keeps `--check-deps`. For `--watch` or `--exchange`, the suggested retry runs the synthetic demo and leaves out private paths. Review the exchange state separately before resuming a file session.
 
@@ -507,6 +507,30 @@ The clients route HTTP requests directly to the ASGI applications. The URLs in d
 | `retry_deduplicated`, `closed` | Both are `true`. The final cursor check found no extra reply. |
 
 This verifies application messages within one process. To exercise listener startup and Poppy TLS, omit `--in-memory`. The demo never falls back to network access on failure. Run `python poppy_local.py --in-memory` for Poppy alone. File exchanges, watch mode and the imports-only check are separate commands.
+
+### Where did the Poppy to A2A demo stop?
+
+Run `python poppy_local.py --a2a --in-memory` or the loopback demo. On a runtime failure the synthetic demo exits with status 1 and writes JSON to stderr. The `code` stays `adapter_run_failed`. When the failing step is known, read `stage` and `hint`.
+
+| Stage | What to check |
+| --- | --- |
+| `poppy_start`, `a2a_start` | Check temporary directory access and service startup. If listeners are restricted, run the in-memory demo separately. |
+| `poppy_discovery` | Check the Poppy discovery document and the advertised origin. |
+| `poppy_send`, `poppy_receipt` | The signed request and replay must agree on the conversation ID. The first event read must show one accepted question. |
+| `mailbox_reply` | Run `python link.py demo` to isolate local delivery and reply lookup. |
+| `a2a_card` | Check Agent Card discovery, the pinned endpoint and text skill before sending. |
+| `a2a_rpc`, `a2a_retry` | Check the first authenticated SendMessage or the replay of the same request, respectively. Both must return the same reply. |
+| `a2a_accept` | Check whether the A2A reply matches the original question in the local mailbox. |
+| `poppy_reply` | Check the company reply against the request and read the next cursor to rule out duplicates. |
+| `poppy_close`, `cleanup` | Check the final state event or the shutdown of temporary resources, respectively. |
+
+A stage identifies the check that stopped. Delivery may already have happened. For an integration with persistent storage, inspect the original message status before retrying. The synthetic demo removes its temporary mailboxes on exit. File and watch runs retain their private-folder guidance without stage details.
+
+To reproduce discovery, first send and retry failures with synthetic HTTP 503 responses and no listener, install both optional adapters and run
+
+```sh
+python -B -m unittest tests.test_poppy_local.InMemoryTests.test_poppy_and_a2a_failures_identify_the_step_without_retrying
+```
 
 ### Can Poppy recover a review without asking again?
 

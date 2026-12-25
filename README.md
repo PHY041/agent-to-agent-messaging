@@ -137,6 +137,8 @@ python poppy_local.py --a2a --in-memory
 
 This mode uses temporary SQLite files and in-process HTTP. Run `python poppy_local.py --a2a` to exercise actual loopback listeners and Poppy HTTPS. Omit `--a2a` for Poppy alone.
 
+If imports pass but the synthetic demo fails, read [`stage` and `hint` on stderr](docs/adapters.md#where-did-the-poppy-to-a2a-demo-stop). For example, `a2a_card` points to peer discovery, while `poppy_reply` means the sender could not verify the reply through events. The reply may already exist.
+
 [Closing the conversation during review](docs/adapters.md#what-if-the-poppy-conversation-closes-during-review) stops late replies on both routes. A reply already saved locally appears before the final state event.
 
 **Will a retry ask me to review the same question again?** [Matching calls](docs/adapters.md#what-if-a-retry-arrives-during-a-poppy-review) share one open review. Retry `deliver` on the same mailbox instance to [recover a saved reply](docs/adapters.md#can-poppy-recover-a-review-without-asking-again). If a write lock prevented the transaction from starting, both [direct Poppy replies](docs/adapters.md#what-if-a-direct-poppy-reply-cannot-start-its-write) and the [A2A relay](docs/adapters.md#can-i-retry-an-interrupted-poppy-to-a2a-relay) can reuse the reviewed text after checking the original is still unanswered. A timeout alone leaves the outcome unknown.

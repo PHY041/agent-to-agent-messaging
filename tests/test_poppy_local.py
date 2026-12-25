@@ -1,6 +1,6 @@
 """Signed Poppy file exchange and polling using an in-process transport."""
 
-from contextlib import redirect_stdout
+from contextlib import asynccontextmanager, redirect_stderr, redirect_stdout
 import asyncio
 from importlib.util import find_spec
 from io import StringIO
@@ -10,6 +10,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+import warnings
 
 if any(
     find_spec(name) is None
@@ -37,6 +38,9 @@ class InMemoryTests(unittest.TestCase):
         ):
             try:
                 main(["--in-memory", *args])
+            except SystemExit:
+                self.assertEqual(output.getvalue(), "")
+                raise
             finally:
                 bind.assert_not_called()
                 connect.assert_not_called()
@@ -56,6 +60,130 @@ class InMemoryTests(unittest.TestCase):
     def test_poppy_only_uses_no_a2a_or_listener(self):
         with patch.dict("sys.modules", {"poppy_a2a": None, "a2a": None}):
             self.assertFalse(self.run_demo()["a2a"])
+
+    def fail_at(self, path, occurrence, *args):
+        handle = httpx.ASGITransport.handle_async_request
+        hits = 0
+
+        async def unavailable(transport, request):
+            nonlocal hits
+            if request.url.path.endswith(path):
+                hits += 1
+                if hits == occurrence:
+                    return httpx.Response(503, json={"error": "private-response"})
+            return await handle(transport, request)
+
+        with (
+            patch.object(httpx.ASGITransport, "handle_async_request", unavailable),
+            warnings.catch_warnings(record=True) as notices,
+            redirect_stderr(StringIO()) as errors,
+            self.assertRaises(SystemExit) as error,
+        ):
+            self.run_demo(*args)
+        self.assertEqual(hits, occurrence)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertNotIn("private-response", str([w.message for w in notices]))
+        self.assertNotIn("private-response", error.exception.code)
+        report = json.loads(error.exception.code)
+        self.assertEqual(set(report), {"code", "check", "stage", "error", "hint"})
+        self.assertEqual(report["code"], "adapter_run_failed")
+        self.assertEqual(report["check"], "failed")
+        return report
+
+    def test_poppy_receipt_reply_and_close_failures_are_distinct(self):
+        for path, occurrence, stage in (
+            ("/.well-known/poppy.json", 1, "poppy_discovery"),
+            ("/poppy/conversations", 2, "poppy_send"),
+            ("/events", 1, "poppy_receipt"),
+            ("/events", 2, "poppy_reply"),
+            ("/events", 3, "poppy_reply"),
+            ("/close", 1, "poppy_close"),
+        ):
+            with self.subTest(stage=stage, occurrence=occurrence):
+                report = self.fail_at(path, occurrence)
+                self.assertEqual(report["stage"], stage)
+
+    @unittest.skipUnless(find_spec("a2a") and find_spec("sse_starlette"), "Install A2A")
+    def test_poppy_and_a2a_failures_identify_the_step_without_retrying(self):
+        for path, occurrence, stage, hint in (
+            ("/.well-known/poppy.json", 1, "poppy_discovery", "Poppy"),
+            ("/.well-known/agent-card.json", 1, "a2a_card", "Agent Card"),
+            ("/rpc", 1, "a2a_rpc", "SendMessage"),
+            ("/rpc", 2, "a2a_retry", "same"),
+            ("/events", 2, "poppy_reply", "cursor"),
+            ("/.well-known/agent-card.json", 2, "a2a_card", "Agent Card"),
+        ):
+            with self.subTest(stage=stage, occurrence=occurrence):
+                report = self.fail_at(path, occurrence, "--a2a")
+                self.assertEqual(report["stage"], stage)
+                self.assertIn(hint, report["hint"])
+
+    def test_listener_failure_suggests_a_separate_in_memory_run(self):
+        with (
+            patch("poppy_https.socket", side_effect=PermissionError("private-path")),
+            self.assertRaises(SystemExit) as error,
+        ):
+            main([])
+        report = json.loads(error.exception.code)
+        self.assertEqual(report["stage"], "poppy_start")
+        self.assertIn("--in-memory", report["hint"])
+        self.assertNotIn("private-path", error.exception.code)
+
+    def test_shutdown_failure_does_not_report_a_failed_close_event(self):
+        @asynccontextmanager
+        async def broken_shutdown(build):
+            async with in_process(build) as pair:
+                yield pair
+            raise OSError("private-detail")
+
+        with (
+            patch("poppy_https.in_process", broken_shutdown),
+            self.assertRaises(SystemExit) as error,
+        ):
+            self.run_demo()
+        self.assertEqual(json.loads(error.exception.code)["stage"], "cleanup")
+        self.assertNotIn("private-detail", error.exception.code)
+
+    @unittest.skipUnless(find_spec("a2a") and find_spec("sse_starlette"), "Install A2A")
+    def test_failed_local_reread_stops_before_the_replay(self):
+        from poppy_a2a import MailPair, send
+
+        request = MailPair.request
+        reads = 0
+
+        def read_once(pair, mid):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                raise OSError("private-detail")
+            return request(pair, mid)
+
+        with (
+            patch.object(MailPair, "request", read_once),
+            patch("poppy_a2a.send", wraps=send) as rpc,
+            self.assertRaises(SystemExit) as error,
+        ):
+            self.run_demo("--a2a")
+        self.assertEqual(reads, 2)
+        rpc.assert_awaited_once()
+        self.assertEqual(json.loads(error.exception.code)["stage"], "mailbox_reply")
+        self.assertNotIn("private-detail", error.exception.code)
+
+    @unittest.skipUnless(find_spec("a2a") and find_spec("sse_starlette"), "Install A2A")
+    def test_local_failures_are_not_reported_as_remote_calls(self):
+        for target, stage in (
+            ("poppy_local.read_one", "mailbox_reply"),
+            ("poppy_a2a._endpoint", "a2a_start"),
+            ("poppy_a2a.MailPair.accept", "a2a_accept"),
+        ):
+            with (
+                self.subTest(stage=stage),
+                patch(target, side_effect=OSError("private-detail")),
+                self.assertRaises(SystemExit) as error,
+            ):
+                self.run_demo("--a2a")
+            self.assertNotIn("private-detail", error.exception.code)
+            self.assertEqual(json.loads(error.exception.code)["stage"], stage)
 
     @unittest.skipUnless(find_spec("a2a") and find_spec("sse_starlette"), "Install A2A")
     def test_both_protocols_complete_without_network(self):
@@ -107,7 +235,9 @@ class InMemoryTests(unittest.TestCase):
         ):
             self.run_demo("--a2a")
         self.assertEqual(rejected, [401])
-        self.assertEqual(json.loads(error.exception.code)["code"], "adapter_run_failed")
+        report = json.loads(error.exception.code)
+        self.assertEqual(report["code"], "adapter_run_failed")
+        self.assertEqual(report["stage"], "a2a_rpc")
 
     def test_failure_does_not_fall_back_to_loopback(self):
         with (
@@ -121,6 +251,7 @@ class InMemoryTests(unittest.TestCase):
             self.run_demo()
         report = json.loads(error.exception.code)
         self.assertEqual(report["code"], "adapter_run_failed")
+        self.assertEqual(report["stage"], "poppy_discovery")
         self.assertNotIn("private-path", str(report))
         self.assertNotIn("loopback", report["hint"])
         self.assertIn("in-memory", report["hint"])

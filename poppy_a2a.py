@@ -15,6 +15,7 @@ from a2a_local import listening
 from a2a_mail import AnswerWriteNotStarted, MailPair, received_key, reply_id
 from a2a_peer import peer_client, send
 from a2a_wire import direct_text, peer_context
+from adapter_check import PoppyProgress
 from file_drop import mailbox
 from link import read_snapshot, require
 from poppy_mail import mailbox_identity, saved_answer
@@ -102,6 +103,7 @@ async def relay_answer(
     interactive=False,
     watch=None,
     in_memory=False,
+    progress=None,
 ) -> tuple[dict, str]:
     """Return the receipt and text without asking twice for a saved review."""
     require(type(mid) is int and mid > 0, "Expected a local question ID")
@@ -261,23 +263,34 @@ async def relay_answer(
 
     skill = (_SKILL, "Return a reviewed answer to one paired question.", receive)
     token = token_urlsafe(32)
+    if progress is None:
+        progress = PoppyProgress()
+    progress.stage = "a2a_start"
     async with _endpoint(company, remote, token, skill, in_memory) as (port, options):
         if callable(answer):
             options["read_timeout"] = 150
+        progress.stage = "a2a_card"
         async with peer_client(port, token, **options) as (card, client):
             require(
                 card.name == company and card.skills[0].id == _SKILL,
                 "Unexpected A2A agent or skill",
             )
+            progress.stage = "mailbox_reply"
             await asyncio.to_thread(prepare_send, request)
+            progress.stage = "a2a_rpc"
             first = await send(client, request)
+            progress.stage = "mailbox_reply"
             retry = await asyncio.to_thread(local.request, mid)
             await asyncio.to_thread(prepare_send, retry)
+            progress.stage = "a2a_retry"
             reply = await send(client, retry)
             require(
                 first == reply
                 and direct_text(reply, Role.ROLE_AGENT) == attempt.reviewed,
                 "Unexpected A2A reply",
             )
+            progress.stage = "cleanup"
+    progress.stage = "a2a_accept"
     posted = await asyncio.to_thread(local.accept, mid, reply)
+    progress.stage = "mailbox_reply"
     return posted, attempt.reviewed
