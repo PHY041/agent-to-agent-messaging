@@ -221,8 +221,9 @@ def cli():
         "--cursor", help="Continue a prior resume using its next_cursor"
     )
     resume_cmd.epilog = (
-        "With --explain, each reply includes an inbox command. "
-        "Reuse the same link.py --db PATH prefix to read it."
+        "With --explain, use the inbox command under the open questions to read "
+        "this page's questions together. Each reply has its own command. "
+        "Reuse the same link.py --db PATH prefix."
     )
     for command in (demo, resume_cmd):
         command.add_argument(
@@ -577,7 +578,8 @@ def explain_resume(view, language, *, reply_commands=False):
             state = "尚未确认收件或回复。" if zh else "has not acknowledged or replied."
         lines.append(f"  #{row['id']}  {name(row['recipient'])} {state}")
 
-    for row in section("incoming", "待我回复" if zh else "Awaiting your reply"):
+    incoming = section("incoming", "待我回复" if zh else "Awaiting your reply")
+    for row in incoming:
         source = name(row["source"])
         if row["status"] == "acknowledged":
             state = (
@@ -589,6 +591,14 @@ def explain_resume(view, language, *, reply_commands=False):
             state = "我还没有确认收件。" if zh else "You have not acknowledged it yet."
         sender = f"来自 {source}，" if zh else f"From {source}. "
         lines.append(f"  #{row['id']}  {sender}{state}")
+
+    if reply_commands and incoming:
+        ids = [row["id"] for row in incoming]
+        _validate_ids(ids)
+        label = "读取本页待回复原信" if zh else "Read questions on this page"
+        lines.append(
+            f"  {label} | inbox {room} --as {role} --ids {' '.join(map(str, ids))}"
+        )
 
     for row in section("replies", "收到的回信" if zh else "Replies to review"):
         mid, source, parent = row["id"], name(row["source"]), row["reply_to"]
@@ -609,14 +619,18 @@ def explain_resume(view, language, *, reply_commands=False):
     return "\n".join(lines)
 
 
-def id_placeholders(ids):
-    """Validate a bounded selection before building a parameterized IN clause."""
+def _validate_ids(ids):
     require(
         1 <= len(ids) <= 100
         and all(type(mid) is int and 1 <= mid <= MAX_ID for mid in ids)
         and len(set(ids)) == len(ids),
         "Use 1-100 distinct positive message IDs",
     )
+
+
+def id_placeholders(ids):
+    """Validate a bounded selection before building a parameterized IN clause."""
+    _validate_ids(ids)
     return ",".join("?" for _ in ids)
 
 

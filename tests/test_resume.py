@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from file_drop import mailbox
+from link import MAX_ID, explain_resume
 from mail_check import isolated_env
 
 
@@ -162,6 +163,9 @@ class ResumeTest(unittest.TestCase):
             "#3  From ops. You acknowledged it. Your reply is pending.", first
         )
         self.assertIn("#2  dev replied to #1.", first)
+        self.assertIn(
+            "Read questions on this page | inbox work --as lead --ids 3\n", first
+        )
         self.assertEqual(first.count("--only"), 1)
         self.assertIn("inbox work --as lead --only 2\n", first)
         self.assertIn(f"Next page  --cursor {cursor}\n", first)
@@ -169,6 +173,7 @@ class ResumeTest(unittest.TestCase):
         last = self.explain(after)
         self.assertIn("#1  ops has not acknowledged or replied.", last)
         self.assertIn("Replies to review (0 shown, 1 total)", last)
+        self.assertNotIn("--ids", last)
         self.assertNotIn("--only", last)
         self.assertNotIn("--cursor", last)
         for secret in ("Hidden", "private", str(self.db)):
@@ -181,6 +186,59 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(empty.count("(0 shown, 1 total)"), 3)
         self.assertNotIn("#", empty)
         self.assertNotIn("--cursor", empty)
+
+    def test_explain_read_command_selects_only_visible_unanswered_originals(self):
+        self.call("create 审阅 甲 乙 丙")
+        self.call("send 审阅 --from 甲 --to 乙 --key private1", "Hidden")
+        self.call("ack 审阅 1 --as 乙")
+        self.call("send 审阅 --from 甲 --to 乙 --key private2", "Hidden")
+        self.call("reply 审阅 2 --as 乙 --key done", "Answered")
+        self.call("send 审阅 --from 乙 --to 甲 丙 --key group", "Waiting")
+        self.call("reply 审阅 4 --as 丙 --key answer", "Direct reply")
+        self.call("send 审阅 --from 丙 --to 乙 甲 --key private6", "Hidden")
+        self.call("send 审阅 --from 甲 --to 乙 --key private7", "Hidden")
+        args = "审阅 --as 乙 --limit 2"
+        view = self.call("resume " + args)
+        cursor = view["next_cursor"]
+        self.call("send 审阅 --from 甲 --to 乙 --key late", "Later")
+        before = self.db.read_bytes()
+        for suffix, expected in (("", [1, 6]), (f" --cursor {cursor}", [7])):
+            page = self.explain(args + suffix + " --explain zh")
+            for hidden in ("private", "Hidden", "Answered", "Later", str(self.db)):
+                self.assertNotIn(hidden, page)
+            lines = [line for line in page.splitlines() if "--ids" in line]
+            self.assertEqual(len(lines), 1)
+            label, command = lines[0].strip().split(" | ")
+            self.assertEqual(label, "读取本页待回复原信")
+            self.assertEqual(
+                command, "inbox 审阅 --as 乙 --ids " + " ".join(map(str, expected))
+            )
+            rows = self.call(command)["messages"]
+            self.assertEqual([m["id"] for m in rows], expected)
+            self.assertTrue(all(m["reply_to"] is None for m in rows))
+        self.assertEqual(self.db.read_bytes(), before)
+        self.call("reply 审阅 1 --as 乙 --key finished", "Done")
+        refreshed = self.explain("审阅 --as 乙 --explain")
+        self.assertIn("inbox 审阅 --as 乙 --ids 6 7 8\n", refreshed)
+        self.assertIn("inbox 审阅 --as 乙 --only 5\n", refreshed)
+
+    def test_explain_uses_only_valid_batch_ids_in_read_commands(self):
+        view = self.call("resume work --as dev")
+
+        def render(ids):
+            view["totals"]["incoming"] = len(ids)
+            view["incoming"] = [
+                dict(id=mid, source="lead", status="pending") for mid in ids
+            ]
+            return explain_resume(view, "en", reply_commands=True)
+
+        self.assertNotIn("--ids", render([]))
+        ids = [*range(1, 100), MAX_ID]
+        expected = "inbox work --as dev --ids " + " ".join(map(str, ids))
+        self.assertIn(expected + "\n", render(ids))
+        for bad in ([True], ["1 --after 3"], [0], [MAX_ID + 1], [1, 1], ids + [100]):
+            with self.subTest(ids=bad), self.assertRaises(ValueError):
+                render(bad)
 
     def test_explain_reply_commands_select_only_the_visible_answers(self):
         self.call("create 评审 主持人 编辑 开发")

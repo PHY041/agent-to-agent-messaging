@@ -152,6 +152,7 @@ class DemoTest(unittest.TestCase):
         self.assertIn("Retry returned reply #2 again. No duplicate was stored.", text)
         self.assertNotIn("Please verify the totals.", text)
         self.assertNotIn("--only", text)  # The disposable mailbox is already gone.
+        self.assertNotIn("--ids", text)
         self.assertNotIn("JSON size", text)
 
     def test_resume_measures_actual_outputs(self):
@@ -170,6 +171,7 @@ class DemoTest(unittest.TestCase):
         self.assertIn(f"摘要加一封回信 {sizes['resume_and_one_reply']} 字节", text)
         self.assertNotIn(report["selected_reply"]["text"], text)
         self.assertNotIn("--only", text)
+        self.assertNotIn("--ids", text)
 
     def test_demo_rejects_database_and_out_of_range_history(self):
         for args in (
