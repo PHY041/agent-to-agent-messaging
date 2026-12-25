@@ -268,6 +268,19 @@ class AdapterCheckTests(unittest.TestCase):
             self.assertEqual(data["check"], "failed")
             self.assertNotIn("setup", data)
 
+    def test_private_runs_and_unknown_stages_keep_generic_diagnostics(self):
+        for options in (
+            {"stage": "a2a_rpc", "files": True},
+            {"stage": "private-detail", "in_memory": True},
+        ):
+            with self.subTest(options=options):
+                report = json.loads(adapter_check.RELAY.run_error(**options))
+                self.assertNotIn("stage", report)
+                self.assertNotIn("private-detail", str(report))
+                self.assertNotIn("retry", report)
+                if options.get("files"):
+                    self.assertIn("private folder", report["hint"])
+
     def test_replay_benchmark_does_not_require_http_components(self):
         with (
             patch("adapter_check.find_spec", lambda n: True if n == "a2a" else None),

@@ -1,10 +1,34 @@
-"""Check the imports for one optional demo before touching mail or opening ports."""
+"""Check optional demo imports and report failures without exposing peer data."""
 
 from dataclasses import dataclass
 from importlib import import_module
 from importlib.util import find_spec
 import json
 import os
+
+
+@dataclass
+class PoppyProgress:
+    """One CLI run owns this marker, including work in the paired review task."""
+
+    stage: str | None = None
+
+
+_POPPY_HINTS = {
+    "poppy_start": "Check Poppy startup and temporary directory access.",
+    "poppy_discovery": "Check the Poppy discovery document, origin and signed-out endpoint.",
+    "poppy_send": "Check that the signed request and its retry return the same conversation ID.",
+    "poppy_receipt": "Check for one accepted user message at the request cursor.",
+    "mailbox_reply": "Run python link.py demo to check local delivery and reply IDs.",
+    "a2a_start": "Check the paired A2A service startup and adapter environment.",
+    "a2a_card": "Check the A2A Agent Card, JSON-RPC endpoint and advertised text skill.",
+    "a2a_rpc": "Check SendMessage authorization and the JSON-RPC reply context.",
+    "a2a_retry": "Check that the same A2A request returns the original reply on replay.",
+    "a2a_accept": "Check the returned reply against the original local question and its status.",
+    "poppy_reply": "Check for one matching company reply and no extra event at the next cursor.",
+    "poppy_close": "Check the final cursor and the conversation's closed state.",
+    "cleanup": "Check that the temporary clients, services and mailbox files can close.",
+}
 
 
 @dataclass(frozen=True)
@@ -61,24 +85,29 @@ class Demo:
     def report_imports(self):
         print(json.dumps(dict(check="imports_ok", demo="not_run")))
 
-    def run_error(self, *, files=False, in_memory=False):
-        if in_memory:
-            hint = "Check the in-memory adapter dependencies and temporary directory access."
-        elif files:
+    def run_error(self, *, files=False, in_memory=False, stage=None):
+        report = dict(
+            code="adapter_run_failed",
+            check="failed",
+            error="The local demo failed after the import check.",
+        )
+        if files:
             hint = (
                 "Check private folder permissions and exchange state. "
                 "Watch mode requires a fresh empty directory on a POSIX host."
             )
+        elif type(stage) is str and stage in _POPPY_HINTS:
+            report["stage"] = stage
+            hint = _POPPY_HINTS[stage]
+            if in_memory:
+                hint += " This in-memory run uses no listener."
+            elif stage in ("poppy_start", "a2a_start"):
+                hint += " Check loopback access or run the demo separately with --in-memory."
+        elif in_memory:
+            hint = "Check the in-memory adapter dependencies and temporary directory access."
         else:
             hint = "Check loopback access and the Python environment used by the demo."
-        return json.dumps(
-            dict(
-                code="adapter_run_failed",
-                check="failed",
-                error="The local demo failed after the import check.",
-                hint=hint,
-            )
-        )
+        return json.dumps(dict(report, hint=hint))
 
 
 _HTTP = ("httpx", "starlette", "uvicorn")

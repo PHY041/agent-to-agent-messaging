@@ -17,7 +17,7 @@ import sys
 from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
-from adapter_check import POPPY, RELAY
+from adapter_check import POPPY, RELAY, PoppyProgress
 from file_drop import CollectionError, read_file, read_one
 from link import require
 from poppy_discovery import discover
@@ -75,7 +75,17 @@ def reviewed_answer(rid, text):
 
 
 async def deliver(
-    box, db, cid, rid, expected, interactive, scope, watch=None, *, in_memory=False
+    box,
+    db,
+    cid,
+    rid,
+    expected,
+    interactive,
+    scope,
+    watch=None,
+    *,
+    in_memory=False,
+    progress=None,
 ):
     """Check the addressed inbox and collect exactly one reply to this message."""
     require(Path(db).absolute() == box.db, "Unexpected Poppy mailbox")
@@ -91,7 +101,16 @@ async def deliver(
         (expected, interactive, scope, in_memory),
         watch,
         lambda: _review(
-            box, room, mid, rid, expected, interactive, scope, watch, in_memory
+            box,
+            room,
+            mid,
+            rid,
+            expected,
+            interactive,
+            scope,
+            watch,
+            in_memory,
+            progress,
         ),
     )
 
@@ -165,7 +184,9 @@ async def _direct_answer(box, room, mid, rid, question, interactive, watch, resp
     return posted, review.text
 
 
-async def _review(box, room, mid, rid, expected, interactive, scope, watch, in_memory):
+async def _review(
+    box, room, mid, rid, expected, interactive, scope, watch, in_memory, progress
+):
     personal, company = box.personal, box.company
     original = await asyncio.to_thread(read_one, box.local, room, company, mid)
     require(
@@ -204,6 +225,7 @@ async def _review(box, room, mid, rid, expected, interactive, scope, watch, in_m
             interactive=interactive,
             watch=watch,
             in_memory=in_memory,
+            progress=progress,
         )
         box.pending_relays.pop((room, mid), None)
     else:
@@ -227,7 +249,9 @@ async def _review(box, room, mid, rid, expected, interactive, scope, watch, in_m
     ), answer
 
 
-async def exchange(root, folder=None, use_a2a=False, *, watch=None, in_memory=False):
+async def exchange(
+    root, folder=None, use_a2a=False, *, watch=None, in_memory=False, progress=None
+):
     from poppy_https import in_process, loopback
     from poppy_service import DISCOVERY, OAUTH, service
     from poppy_session import pair
@@ -260,8 +284,12 @@ async def exchange(root, folder=None, use_a2a=False, *, watch=None, in_memory=Fa
         ]
     scope = uuid4()
     turns = []
+    if progress is None:
+        progress = PoppyProgress()
     transport = in_process if in_memory else loopback
+    progress.stage = "poppy_start"
     async with transport(build) as (origin, client):
+        progress.stage = "poppy_discovery"
         doc = await client.get(DISCOVERY)
         require(doc.status_code == 200, "Discovery failed")
         endpoint = discover(origin, doc.json())
@@ -284,6 +312,7 @@ async def exchange(root, folder=None, use_a2a=False, *, watch=None, in_memory=Fa
                 body["message"]["as_of_cursor"] = cursor
             url = endpoint if not cid else f"{endpoint}/{cid}/messages"
             status = 201 if not cid else 202
+            progress.stage = "poppy_send"
             created = await call("POST", url, status, json=body)
             require(
                 created == await call("POST", url, status, json=body), "Unstable retry"
@@ -295,6 +324,7 @@ async def exchange(root, folder=None, use_a2a=False, *, watch=None, in_memory=Fa
             )
             cid = created["conversation_id"]
             events = f"{endpoint}/{cid}/events"
+            progress.stage = "poppy_receipt"
             receipt = await call(
                 "GET", events, 200, params={"cursor": cursor} if cursor else {}
             )
@@ -306,6 +336,7 @@ async def exchange(root, folder=None, use_a2a=False, *, watch=None, in_memory=Fa
                 == dict(body["message"], id=rid, role="user"),
                 "Expected one accepted message",
             )
+            progress.stage = "mailbox_reply"
             summary, answer = await deliver(
                 box,
                 db,
@@ -316,7 +347,9 @@ async def exchange(root, folder=None, use_a2a=False, *, watch=None, in_memory=Fa
                 scope if use_a2a else None,
                 watch,
                 in_memory=in_memory,
+                progress=progress,
             )
+            progress.stage = "poppy_reply"
             result = await call(
                 "GET", events, 200, params={"cursor": receipt["cursor"]}
             )
@@ -340,6 +373,7 @@ async def exchange(root, folder=None, use_a2a=False, *, watch=None, in_memory=Fa
             turns.append(summary)
             if watch:
                 await watch.received(result)
+        progress.stage = "poppy_close"
         closed = await call(
             "POST",
             f"{endpoint}/{cid}/close",
@@ -353,6 +387,7 @@ async def exchange(root, folder=None, use_a2a=False, *, watch=None, in_memory=Fa
             and [item["type"] for item in closed["events"]] == ["state"],
             "Close failed",
         )
+        progress.stage = "cleanup"
 
     if folder:
         # Only the reply event is exported. Never expose keys or the private mailbox.
@@ -412,17 +447,22 @@ def main(argv=None):
     if args.check_deps:
         demo.report_imports()
         return
+    progress = PoppyProgress()
     try:
-        run(args)
+        run(args, progress)
     except Exception:
         sys.exit(
             demo.run_error(
-                files=bool(args.exchange or args.watch), in_memory=args.in_memory
+                files=bool(args.exchange or args.watch),
+                in_memory=args.in_memory,
+                stage=progress.stage,
             )
         )
 
 
-def run(args):
+def run(args, progress=None):
+    if progress is None:
+        progress = PoppyProgress()
     watch = None
     if args.watch:
         from poppy_watch import Watch
@@ -436,8 +476,10 @@ def run(args):
                 args.a2a,
                 watch=watch,
                 in_memory=args.in_memory,
+                progress=progress,
             )
         )
+    progress.stage = None
     print(json.dumps(result))
 
 

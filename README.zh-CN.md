@@ -126,6 +126,8 @@ python poppy_local.py --a2a --in-memory
 
 此模式使用临时 SQLite 文件，HTTP 请求在进程内传递。运行 `python poppy_local.py --a2a` 可另测本机监听端口和 Poppy HTTPS。省略 `--a2a` 可单测 Poppy。
 
+如果依赖检查通过，合成演示却失败了，查看[标准错误输出里的 `stage` 和 `hint`](docs/adapters.md#where-did-the-poppy-to-a2a-demo-stop)。`a2a_card` 表示发现对端时遇到问题，`poppy_reply` 表示发件人未能从事件中核实回信，此时回信可能已经写入。
+
 [审查时关闭会话](docs/adapters.md#what-if-the-poppy-conversation-closes-during-review)，Poppy 直接回复和 A2A 转发都会拦住迟到的答案。已经写入本地信箱的回信会出现在关闭事件之前。
 
 **重试时还要再审一遍吗？** [匹配的并发请求](docs/adapters.md#what-if-a-retry-arrives-during-a-poppy-review)共享同一次审查。在同一个信箱实例上重试 `deliver`，可以[找回已保存的回信](docs/adapters.md#can-poppy-recover-a-review-without-asking-again)。如果写锁导致事务未能启动，[Poppy 直接回复](docs/adapters.md#what-if-a-direct-poppy-reply-cannot-start-its-write)和 [A2A 转发](docs/adapters.md#can-i-retry-an-interrupted-poppy-to-a2a-relay)都能在确认原信仍未答复后沿用已审答案。仅凭超时无法判断是否写入。
