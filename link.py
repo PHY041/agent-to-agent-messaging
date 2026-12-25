@@ -95,6 +95,34 @@ def check_address(db: Path, room: str, role: str) -> list[str]:
         return [name(member) for member in roles]
 
 
+class _SingleSelector(argparse.Action):
+    """A second selector must never replace a read target or a retry key."""
+
+    def __init__(self, *args, hint, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.hint = hint
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            raise CliError(
+                {
+                    "code": "repeated_selector",
+                    "option": option_string,
+                    "error": f"Supply {option_string} only once for this command.",
+                    "hint": self.hint,
+                }
+            )
+        setattr(namespace, self.dest, values)
+
+
+def _selector_id(value):
+    # argparse's default integer conversion includes the supplied value.
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a numeric message ID") from None
+
+
 def cli():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
@@ -212,6 +240,8 @@ def cli():
         else:
             lookup.add_argument(
                 "--key",
+                action=_SingleSelector,
+                hint="Use lookup-many with one --key per distinct retry key.",
                 required=True,
                 metavar="TOKEN",
                 help="Exact key used for send or reply",
@@ -271,7 +301,13 @@ def cli():
         if action in ("inbox", "reply", "ack", "ack-many"):
             cmd.add_argument("--as", dest="role", required=True)
         if action in ("send", "reply"):
-            cmd.add_argument("--key", required=True, metavar="TOKEN")
+            cmd.add_argument(
+                "--key",
+                action=_SingleSelector,
+                hint="Use one key per message. For a retry, reuse the original key and text.",
+                required=True,
+                metavar="TOKEN",
+            )
         if action == "reply":
             cmd.add_argument(
                 "--if-unanswered",
@@ -284,7 +320,9 @@ def cli():
             select.add_argument("--after", type=int, metavar="N")
             select.add_argument(
                 "--only",
-                type=int,
+                action=_SingleSelector,
+                hint="Use inbox with --ids to read several addressed messages.",
+                type=_selector_id,
                 metavar="ID",
                 help="Read one addressed message by its own ID. For a reply, "
                 "use the id in resume. Its reply_to identifies the parent.",
@@ -299,7 +337,10 @@ def cli():
             )
             cmd.add_argument(
                 "--replies-to",
-                type=int,
+                action=_SingleSelector,
+                hint="Use statuses with --details for several parent IDs, "
+                "then inbox with --ids for the returned reply IDs.",
+                type=_selector_id,
                 metavar="PARENT",
                 help="Read direct replies to a message you sent, including acknowledged "
                 "ones. Defaults to 20 per page. Keep this filter with --after. "
@@ -307,6 +348,9 @@ def cli():
             )
             cmd.add_argument(
                 "--replies-to-key",
+                action=_SingleSelector,
+                hint="Use lookup-many with --details for several keys, "
+                "then inbox with --ids for the returned reply IDs.",
                 metavar="TOKEN",
                 help="Read direct replies using your original send or reply key "
                 "instead of a parent ID. Keep the same key with --after. "
