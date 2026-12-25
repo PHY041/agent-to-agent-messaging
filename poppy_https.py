@@ -1,4 +1,4 @@
-"""Disposable HTTPS for an in-process ASGI test on IPv4 loopback only."""
+"""Poppy demo transports for in-process HTTP or disposable loopback HTTPS."""
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -49,6 +49,19 @@ def credentials(root):
     trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     trust.load_verify_locations(cafile=str(certificate))
     return certificate, secret.name, trust
+
+
+@asynccontextmanager
+async def in_process(build_app):
+    """Use an HTTPS origin for Session verification without binding it or using TLS."""
+    origin = f"https://{HOST}:54321"
+    async with httpx.AsyncClient(
+        base_url=origin,
+        trust_env=False,
+        follow_redirects=False,
+        transport=httpx.ASGITransport(app=build_app(origin)),
+    ) as client:
+        yield origin, client
 
 
 @asynccontextmanager

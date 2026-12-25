@@ -130,10 +130,12 @@ The mailbox is the common point between protocols. Each adapter handles its own 
 
 ```sh
 python -m pip install -r requirements-poppy.txt -r requirements-a2a.txt
-python poppy_local.py --a2a
+python poppy_local.py --a2a --in-memory
 ```
 
-The demo sends two signed [Poppy 1.0](https://personalagentprotocol.org/docs/1.0/spec) text requests over local HTTPS. For each, it discovers a paired A2A service, checks its reply and reads the result back through Poppy events. Omit `--a2a` to test Poppy with the mailbox alone. Both checks use synthetic data and disposable identities.
+**Can I test Poppy and A2A without opening a port?** The [in-memory demo](docs/adapters.md#can-i-test-poppy-and-a2a-without-opening-a-port) sends two signed [Poppy 1.0](https://personalagentprotocol.org/docs/1.0/spec) questions. It discovers an A2A peer, repeats each request and checks the reply through Poppy events. Look for reply 2 to question 1 and reply 4 to question 3, with `retry_deduplicated` and `closed` both true.
+
+This mode uses temporary SQLite files and in-process HTTP. Run `python poppy_local.py --a2a` to exercise actual loopback listeners and Poppy HTTPS. Omit `--a2a` for Poppy alone.
 
 [Closing the conversation during review](docs/adapters.md#what-if-the-poppy-conversation-closes-during-review) stops late replies on both routes. A reply already saved locally appears before the final state event.
 

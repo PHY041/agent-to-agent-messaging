@@ -1,6 +1,6 @@
 """Signed Poppy file exchange and polling using an in-process transport."""
 
-from contextlib import asynccontextmanager
+from contextlib import redirect_stdout
 import asyncio
 from importlib.util import find_spec
 from io import StringIO
@@ -19,20 +19,119 @@ if any(
 
 import httpx
 from file_drop import CollectionError
-from poppy_local import deliver, exchange, file_request, reviewed_answer
+from poppy_https import in_process
+from poppy_local import deliver, exchange, file_request, main, reviewed_answer
 from poppy_mail import PoppyMailbox
 from poppy_watch import Watch, publish, wait_file
 
 
-@asynccontextmanager
-async def asgi(build):
-    origin = "https://127.0.0.1:54321"
-    async with httpx.AsyncClient(
-        base_url=origin,
-        trust_env=False,
-        transport=httpx.ASGITransport(app=build(origin)),
-    ) as client:
-        yield origin, client
+class InMemoryTests(unittest.TestCase):
+    def run_demo(self, *args):
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("tempfile.tempdir", temp),
+            patch("socket.socket.bind", side_effect=AssertionError) as bind,
+            patch("socket.socket.connect", side_effect=AssertionError) as connect,
+            patch("poppy_https.credentials", side_effect=AssertionError) as cert,
+            redirect_stdout(StringIO()) as output,
+        ):
+            try:
+                main(["--in-memory", *args])
+            finally:
+                bind.assert_not_called()
+                connect.assert_not_called()
+                cert.assert_not_called()
+                self.assertEqual(list(Path(temp).iterdir()), [])
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["transport"], "asgi")
+        self.assertFalse(report["https_loopback"])
+        self.assertEqual(report["source"], "synthetic")
+        self.assertTrue(report["closed"] and report["retry_deduplicated"])
+        self.assertEqual(
+            [(t["message_id"], t["reply_to"], t["reply_id"]) for t in report["turns"]],
+            [(1, 1, 2), (3, 3, 4)],
+        )
+        return report
+
+    def test_poppy_only_uses_no_a2a_or_listener(self):
+        with patch.dict("sys.modules", {"poppy_a2a": None, "a2a": None}):
+            self.assertFalse(self.run_demo()["a2a"])
+
+    @unittest.skipUnless(find_spec("a2a") and find_spec("sse_starlette"), "Install A2A")
+    def test_both_protocols_complete_without_network(self):
+        calls = []
+        handle = httpx.ASGITransport.handle_async_request
+
+        async def observe(transport, request):
+            calls.append(
+                (
+                    request.method,
+                    request.url.path,
+                    "poppy-session" in request.headers,
+                    "authorization" in request.headers,
+                )
+            )
+            return await handle(transport, request)
+
+        with patch.object(httpx.ASGITransport, "handle_async_request", observe):
+            self.assertTrue(self.run_demo("--a2a")["a2a"])
+        self.assertEqual(
+            calls.count(("GET", "/.well-known/agent-card.json", False, False)), 2
+        )
+        self.assertEqual(calls.count(("POST", "/rpc", False, True)), 4)
+        self.assertEqual(
+            calls.count(("GET", "/.well-known/poppy.json", False, False)), 1
+        )
+        signed = [c for c in calls if c[1].startswith("/poppy/")]
+        self.assertEqual(len(signed), 11)
+        self.assertTrue(all(c[2:] == (True, False) for c in signed))
+
+    @unittest.skipUnless(find_spec("a2a") and find_spec("sse_starlette"), "Install A2A")
+    def test_rejected_rpc_stops_without_retrying_over_network(self):
+        handle = httpx.ASGITransport.handle_async_request
+        rejected = []
+
+        async def strip_authorization(transport, request):
+            if request.url.path == "/rpc":
+                del request.headers["authorization"]
+                response = await handle(transport, request)
+                rejected.append(response.status_code)
+                return response
+            return await handle(transport, request)
+
+        with (
+            patch.object(
+                httpx.ASGITransport, "handle_async_request", strip_authorization
+            ),
+            self.assertRaises(SystemExit) as error,
+        ):
+            self.run_demo("--a2a")
+        self.assertEqual(rejected, [401])
+        self.assertEqual(json.loads(error.exception.code)["code"], "adapter_run_failed")
+
+    def test_failure_does_not_fall_back_to_loopback(self):
+        with (
+            patch.object(
+                httpx.ASGITransport,
+                "handle_async_request",
+                side_effect=OSError("private-path"),
+            ),
+            self.assertRaises(SystemExit) as error,
+        ):
+            self.run_demo()
+        report = json.loads(error.exception.code)
+        self.assertEqual(report["code"], "adapter_run_failed")
+        self.assertNotIn("private-path", str(report))
+        self.assertNotIn("loopback", report["hint"])
+        self.assertIn("in-memory", report["hint"])
+
+    def test_reject_private_sources_before_io(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for kwargs in ({"folder": root}, {"watch": Mock()}):
+                with self.assertRaises(ValueError):
+                    asyncio.run(exchange(root, in_memory=True, **kwargs))
+            self.assertEqual(list(root.iterdir()), [])
 
 
 class LocalTests(unittest.IsolatedAsyncioTestCase):
@@ -41,7 +140,7 @@ class LocalTests(unittest.IsolatedAsyncioTestCase):
         self.root = root
         self.folder = root / "shared"
         self.folder.mkdir(mode=0o700)
-        self.enterContext(patch("poppy_https.loopback", asgi))
+        self.enterContext(patch("poppy_https.loopback", in_process))
         self.output = self.enterContext(patch("sys.stdout", new=StringIO()))
 
     def files(self):

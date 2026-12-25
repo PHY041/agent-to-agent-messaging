@@ -1,4 +1,4 @@
-"""Run a temporary Poppy 1.0 text exchange on HTTPS loopback.
+"""Run a temporary Poppy 1.0 exchange over HTTPS loopback or in memory.
 
 Use two synthetic prompts, review a file request on stdin, or watch a
 private directory for two arithmetic challenges. Never launches a desktop client.
@@ -6,7 +6,7 @@ private directory for two arithmetic challenges. Never launches a desktop client
 
 import argparse
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import json
 import os
@@ -74,18 +74,25 @@ def reviewed_answer(rid, text):
     return obj["text"]
 
 
-async def deliver(box, db, cid, rid, expected, interactive, scope, watch=None):
+async def deliver(
+    box, db, cid, rid, expected, interactive, scope, watch=None, *, in_memory=False
+):
     """Check the addressed inbox and collect exactly one reply to this message."""
     require(Path(db).absolute() == box.db, "Unexpected Poppy mailbox")
     require(isinstance(expected, str) and type(interactive) is bool, "Invalid review")
+    require(
+        not in_memory or (not interactive and watch is None), "Synthetic input only"
+    )
     if scope is not None:
         scope = UUID(str(scope))
     room, mid = box.address(cid, rid, for_delivery=True)
     return await box.review_once(
         (room, mid),
-        (expected, interactive, scope),
+        (expected, interactive, scope, in_memory),
         watch,
-        lambda: _review(box, room, mid, rid, expected, interactive, scope, watch),
+        lambda: _review(
+            box, room, mid, rid, expected, interactive, scope, watch, in_memory
+        ),
     )
 
 
@@ -158,7 +165,7 @@ async def _direct_answer(box, room, mid, rid, question, interactive, watch, resp
     return posted, review.text
 
 
-async def _review(box, room, mid, rid, expected, interactive, scope, watch):
+async def _review(box, room, mid, rid, expected, interactive, scope, watch, in_memory):
     personal, company = box.personal, box.company
     original = await asyncio.to_thread(read_one, box.local, room, company, mid)
     require(
@@ -196,6 +203,7 @@ async def _review(box, room, mid, rid, expected, interactive, scope, watch):
             write_guard=partial(box.writing, room, mid, rid),
             interactive=interactive,
             watch=watch,
+            in_memory=in_memory,
         )
         box.pending_relays.pop((room, mid), None)
     else:
@@ -219,12 +227,13 @@ async def _review(box, room, mid, rid, expected, interactive, scope, watch):
     ), answer
 
 
-async def exchange(root, folder=None, use_a2a=False, *, watch=None):
-    from poppy_https import loopback
+async def exchange(root, folder=None, use_a2a=False, *, watch=None, in_memory=False):
+    from poppy_https import in_process, loopback
     from poppy_service import DISCOVERY, OAUTH, service
     from poppy_session import pair
 
     require(not (watch and folder), "Select a single input source")
+    require(not in_memory or (folder is None and watch is None), "Synthetic input only")
     db = root / "mail.db"
     if watch:
         personal, company = "desktop", "calculator"
@@ -251,7 +260,8 @@ async def exchange(root, folder=None, use_a2a=False, *, watch=None):
         ]
     scope = uuid4()
     turns = []
-    async with loopback(build) as (origin, client):
+    transport = in_process if in_memory else loopback
+    async with transport(build) as (origin, client):
         doc = await client.get(DISCOVERY)
         require(doc.status_code == 200, "Discovery failed")
         endpoint = discover(origin, doc.json())
@@ -305,6 +315,7 @@ async def exchange(root, folder=None, use_a2a=False, *, watch=None):
                 bool(folder),
                 scope if use_a2a else None,
                 watch,
+                in_memory=in_memory,
             )
             result = await call(
                 "GET", events, 200, params={"cursor": receipt["cursor"]}
@@ -349,7 +360,8 @@ async def exchange(root, folder=None, use_a2a=False, *, watch=None):
             json.dump(result, f, ensure_ascii=False)
     return dict(
         poppy="1.0",
-        https_loopback=True,
+        transport="asgi" if in_memory else "loopback",
+        https_loopback=not in_memory,
         identity="temporary_pair",
         a2a=use_a2a,
         source="watched_files"
@@ -367,6 +379,11 @@ async def exchange(root, folder=None, use_a2a=False, *, watch=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--in-memory",
+        action="store_true",
+        help="Run two synthetic turns using ASGI on both routes. No network listener or TLS. SQLite files are temporary.",
+    )
     source.add_argument(
         "--check-deps",
         action="store_true",
@@ -389,6 +406,8 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     demo = RELAY if args.a2a else POPPY
+    if args.in_memory:
+        demo = replace(demo, command=demo.command + " --in-memory")
     demo.check_imports(only=args.check_deps)
     if args.check_deps:
         demo.report_imports()
@@ -396,7 +415,11 @@ def main(argv=None):
     try:
         run(args)
     except Exception:
-        sys.exit(demo.run_error(files=bool(args.exchange or args.watch)))
+        sys.exit(
+            demo.run_error(
+                files=bool(args.exchange or args.watch), in_memory=args.in_memory
+            )
+        )
 
 
 def run(args):
@@ -406,11 +429,16 @@ def run(args):
 
         watch = Watch(args.watch)
     with TemporaryDirectory() as tmp:
-        print(
-            json.dumps(
-                asyncio.run(exchange(Path(tmp), args.exchange, args.a2a, watch=watch))
+        result = asyncio.run(
+            exchange(
+                Path(tmp),
+                args.exchange,
+                args.a2a,
+                watch=watch,
+                in_memory=args.in_memory,
             )
         )
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """Relay one existing Poppy mailbox question to a paired local A2A agent."""
 
 import asyncio
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 import json
 import os
@@ -58,6 +58,27 @@ class _PendingRelay:
             raise ValueError("Cannot verify unused relay mailbox") from None
 
 
+@asynccontextmanager
+async def _endpoint(company, remote, token, skill, in_memory):
+    """Keep discovery and JSON-RPC on the selected transport for the whole turn."""
+    if not in_memory:
+        async with listening(company, remote, token, skill=skill) as port:
+            yield port, {}
+        return
+
+    import httpx
+    from a2a_service import service
+
+    skill_id, description, receive = skill
+
+    async def respond(message):
+        return await asyncio.to_thread(receive, remote, message)
+
+    port = 50123  # Part of the Agent Card URL only. No socket is bound.
+    async with service(port, token, company, skill_id, description, respond) as app:
+        yield port, {"transport": httpx.ASGITransport(app=app)}
+
+
 async def relay(db, room, personal, company, mid, answer, *, scope, remote_db) -> dict:
     """Return just the local receipt, including on a verified local retry."""
     posted, _ = await relay_answer(
@@ -80,6 +101,7 @@ async def relay_answer(
     write_guard=nullcontext,
     interactive=False,
     watch=None,
+    in_memory=False,
 ) -> tuple[dict, str]:
     """Return the receipt and text without asking twice for a saved review."""
     require(type(mid) is int and mid > 0, "Expected a local question ID")
@@ -118,6 +140,7 @@ async def relay_answer(
         message_id,
         question,
         interactive,
+        in_memory,
     )
     if attempt:
         require(
@@ -238,8 +261,9 @@ async def relay_answer(
 
     skill = (_SKILL, "Return a reviewed answer to one paired question.", receive)
     token = token_urlsafe(32)
-    async with listening(company, remote, token, skill=skill) as port:
-        options = {"read_timeout": 150} if callable(answer) else {}
+    async with _endpoint(company, remote, token, skill, in_memory) as (port, options):
+        if callable(answer):
+            options["read_timeout"] = 150
         async with peer_client(port, token, **options) as (card, client):
             require(
                 card.name == company and card.skills[0].id == _SKILL,

@@ -43,6 +43,8 @@ class AdapterCheckTests(unittest.TestCase):
             ("a2a_local.py", ["a2a"], ["a2a", "uvicorn"]),
             ("poppy_local.py", ["poppy"], ["jwt", "cryptography"]),
             ("poppy_local.py --a2a", ["poppy", "a2a"], ["jwt", "a2a"]),
+            ("poppy_local.py --in-memory", ["poppy"], ["jwt", "cryptography"]),
+            ("poppy_local.py --a2a --in-memory", ["poppy", "a2a"], ["jwt", "a2a"]),
             ("bench_a2a_replay.py", ["a2a"], ["a2a"]),
         ):
             with self.subTest(command=command):
@@ -68,6 +70,19 @@ class AdapterCheckTests(unittest.TestCase):
                 self.assertEqual(check.returncode, 1)
                 retry = json.loads(check.stderr)["retry"]
                 self.assertTrue(retry.endswith(" ".join([*args, "--check-deps"])))
+
+    def test_in_memory_is_a_synthetic_run_only(self):
+        help_text = self.bare_python("poppy_local.py", "--help")
+        self.assertIn("--in-memory", help_text.stdout)
+        for extra in (
+            ["--watch", "private-folder"],
+            ["--exchange", "private-folder"],
+            ["--check-deps"],
+        ):
+            result = self.bare_python("poppy_local.py", "--a2a", "--in-memory", *extra)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn("private-folder", result.stderr)
+            self.assertEqual(result.stdout, "")
 
     def test_worker_reports_missing_imports_before_reading_pairing(self):
         result = self.bare_python("a2a_local.py", "--worker")
