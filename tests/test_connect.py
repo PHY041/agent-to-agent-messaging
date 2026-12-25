@@ -175,9 +175,12 @@ class ConnectTest(unittest.TestCase):
         ]
         original = self.db.read_bytes()
         plain = subprocess.check_output(command, env=env, cwd=self.root, timeout=15)
-        self.assertEqual(
-            json.loads(plain)["mcpServers"]["agent_mail"]["command"], str(python)
-        )
+        configured = Path(json.loads(plain)["mcpServers"]["agent_mail"]["command"])
+        # macOS can expand /var to /private/var. Compare the venv directory
+        # without following bin/python's symlink to the base interpreter.
+        self.assertTrue(configured.is_absolute())
+        self.assertEqual(configured.name, python.name)
+        self.assertTrue(configured.parent.samefile(python.parent))
         failed = subprocess.run(
             [*command, "--verify"],
             env=env,
@@ -193,6 +196,7 @@ class ConnectTest(unittest.TestCase):
         self.assertIn("PYTHONPATH", report["hint"])
         self.assertTrue(report["mcp_check"].endswith("link.py check --reply-only"))
         self.assertNotIn(str(self.root), str(report))
+        self.assertNotIn(str(self.root.resolve()), str(report))
         self.assertNotIn("试验", str(report))
         self.assertEqual(self.db.read_bytes(), original)
 
