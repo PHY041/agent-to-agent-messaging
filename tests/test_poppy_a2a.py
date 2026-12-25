@@ -303,6 +303,17 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows(peer), [])
         return peer
 
+    async def test_retry_cannot_switch_transport(self):
+        args = self.delivery()
+        args = args[:-2] + (False, args[-1])
+        peer = await self.fail_startup(args)
+        with (
+            patch("poppy_a2a.send", side_effect=AssertionError),
+            self.assertRaisesRegex(ValueError, "Changed relay pairing"),
+        ):
+            await deliver(*args, in_memory=True)
+        self.assertEqual(self.rows(peer), [])
+
     async def test_resume_after_listener_startup_failure(self):
         args = self.delivery()
         peer = await self.fail_startup(args)

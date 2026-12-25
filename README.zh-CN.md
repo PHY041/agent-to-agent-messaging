@@ -119,10 +119,12 @@ python a2a_local.py
 
 ```sh
 python -m pip install -r requirements-poppy.txt -r requirements-a2a.txt
-python poppy_local.py --a2a
+python poppy_local.py --a2a --in-memory
 ```
 
-程序以临时配对身份发送两轮 [Poppy 1.0](https://personalagentprotocol.org/docs/1.0/spec) 文本消息。两轮共用一个本机 HTTPS 会话和一个信箱房间，各轮通过 A2A 将消息送到新的临时接收库。回信按原编号写回，个人助手按游标取回事件。检查每轮的 `reply_to` 是否等于 `message_id`，以及 `retry_deduplicated`、`closed` 是否为真。省略 `--a2a` 可单测 Poppy。两种演示都只用合成数据，结束后释放本机端口。
+**不开放端口能验证 Poppy 和 A2A 互通吗？** [进程内演示](docs/adapters.md#can-i-test-poppy-and-a2a-without-opening-a-port)用临时身份发送两轮带签名的 [Poppy 1.0](https://personalagentprotocol.org/docs/1.0/spec) 消息，发现 A2A 对端，重试每封请求，再按游标读取回信。检查回信 2 是否对应原信 1，回信 4 是否对应原信 3，以及 `retry_deduplicated`、`closed` 是否均为真。
+
+此模式使用临时 SQLite 文件，HTTP 请求在进程内传递。运行 `python poppy_local.py --a2a` 可另测本机监听端口和 Poppy HTTPS。省略 `--a2a` 可单测 Poppy。
 
 [审查时关闭会话](docs/adapters.md#what-if-the-poppy-conversation-closes-during-review)，Poppy 直接回复和 A2A 转发都会拦住迟到的答案。已经写入本地信箱的回信会出现在关闭事件之前。
 

@@ -372,7 +372,7 @@ The [import check](../adapter_check.py) loads the selected adapters in the curre
 | --- | --- |
 | `missing_adapter_dependencies` | Check `missing_modules`. Use the suggested `setup` commands for a fresh environment, then run `retry`. The combined demo needs both [Poppy](../requirements-poppy.txt) and [A2A](../requirements-a2a.txt). |
 | `adapter_import_failed` | A module failed to load or its installation could not be inspected. Check for incompatible packages, missing transitive dependencies or local files shadowing installed modules. Try the listed setup in a clean environment. |
-| `adapter_run_failed` | The launcher passed its import check. Check worker startup and loopback access. A timeout, closed pipe or invalid startup report gives no evidence of a missing package. |
+| `adapter_run_failed` | The launcher passed its import check. For `--in-memory`, check the adapter environment and temporary directory access. For a listener demo, check worker startup and loopback access. |
 
 Setup failures exit with status 1 and `check=not_run`. The commands are suggestions. Nothing is installed automatically. An import-only retry keeps `--check-deps`. For `--watch` or `--exchange`, the suggested retry runs the synthetic demo and leaves out private paths. Review the exchange state separately before resuming a file session.
 
@@ -489,6 +489,24 @@ Poppy's `as_of_request` and `as_of_cursor` indicate what the sender has seen. Th
 Both the direct responder and the A2A relay use [conditional writes](#which-answer-can-an-a2a-peer-reuse). If a different writer saves the company reply first, the delayed responder cannot append another answer. While the conversation is open, direct company replies in that room appear in Poppy events regardless of the writer. Only put text intended for the visitor in those replies.
 
 This implementation is a small development profile. It supports one printable agent text line per message, up to 2,000 characters. Polls return immediately. Conversation state and replay checks last only for the run. It omits account login, online client key discovery, human handoff, push, streaming, structured payloads and production hosting. The local HTTPS certificate is trusted only by the temporary client. Poppy and A2A use separate credentials. No client receives another client's keys or filesystem access through this protocol.
+
+### Can I test Poppy and A2A without opening a port?
+
+With [Poppy](../requirements-poppy.txt) and [A2A](../requirements-a2a.txt) installed, run the synthetic exchange from the checkout.
+
+```sh
+python poppy_local.py --a2a --in-memory
+```
+
+The clients route HTTP requests directly to the ASGI applications. The URLs in discovery documents identify those applications. No port is bound. Each turn still checks the Poppy Session, discovers an A2A Agent Card, sends the same authenticated JSON-RPC request twice and verifies one reply against the original question. Temporary SQLite files keep the two mailboxes separate and are removed on exit.
+
+| Inspect the JSON | Expected result |
+| --- | --- |
+| `transport`, `https_loopback`, `a2a` | `"asgi"`, `false`, `true` |
+| `turns` | Each `reply_to` equals its `message_id`. Reply 2 answers 1 and reply 4 answers 3. |
+| `retry_deduplicated`, `closed` | Both are `true`. The final cursor check found no extra reply. |
+
+This verifies application messages within one process. To exercise listener startup and Poppy TLS, omit `--in-memory`. The demo never falls back to network access on failure. Run `python poppy_local.py --in-memory` for Poppy alone. File exchanges, watch mode and the imports-only check are separate commands.
 
 ### Can Poppy recover a review without asking again?
 

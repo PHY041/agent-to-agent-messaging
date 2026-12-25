@@ -61,16 +61,22 @@ class Demo:
     def report_imports(self):
         print(json.dumps(dict(check="imports_ok", demo="not_run")))
 
-    def run_error(self, *, files=False):
+    def run_error(self, *, files=False, in_memory=False):
+        if in_memory:
+            hint = "Check the in-memory adapter dependencies and temporary directory access."
+        elif files:
+            hint = (
+                "Check private folder permissions and exchange state. "
+                "Watch mode requires a fresh empty directory on a POSIX host."
+            )
+        else:
+            hint = "Check loopback access and the Python environment used by the demo."
         return json.dumps(
             dict(
                 code="adapter_run_failed",
                 check="failed",
                 error="The local demo failed after the import check.",
-                hint="Check private folder permissions and exchange state. "
-                "Watch mode requires a fresh empty directory on a POSIX host."
-                if files
-                else "Check loopback access and the Python environment used by the demo.",
+                hint=hint,
             )
         )
 
