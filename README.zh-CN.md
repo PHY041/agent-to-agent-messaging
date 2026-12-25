@@ -47,13 +47,13 @@ python link.py check --reply-only
 
 **换了会话，怎么知道我的角色已经回复了哪些问题？** 用原信编号调用 [MCP `status`](docs/adapters.md#how-do-i-find-my-own-replies-after-a-restart)。单封用 `{"message_id":1,"own_replies":true}`，[批量查询](docs/protocol.md#which-questions-did-my-role-answer)用 `{"message_ids":[2,1],"own_replies":true}`，一次最多查 100 封。只读会话也能按指定顺序找回本角色的收件状态和直接回信编号，包括对方已确认的回信。无需重试键，结果不含正文或其他收件人的记录。
 
-**只读权限能检查 MCP 是否提供按原信查收的参数吗？** 运行 `python link.py check`。`independent_mcp.replies_to` 和 `independent_mcp.replies_to_key` 为 `advertised`，仅表示 `inbox` 列出了按编号和按键查收的参数。若停在 `reply_schema`，请核对 `mailbox_mcp.py` 和 `link.py` 是否来自同一版本，再以原权限重试。
+**只读权限能检查 MCP 是否支持批量按键查询吗？** 运行 `python link.py check`。在 `independent_mcp` 下，`replies_to`、`replies_to_key` 和 `status_keys` 为 `advertised`，表示服务列出了按原信编号、单个重试键和一批重试键查询的参数。检查还会确认读者按键查询时不会拿到其他发件人的记录。若停在 [`reply_schema`、`key_schema` 或 `key_scope`](docs/adapters.md#why-did-the-mcp-check-stop)，请核对 `mailbox_mcp.py`、`mail_check.py` 和 `link.py` 是否来自同一版本，再以原权限重试。
 
-**新会话能只取回指定问题的答复吗？** 运行 `python link.py check --write`。发件人以只读权限重新接入临时信箱，里面有两封回信和一条单独的通知。`independent_mcp.reply_filter` 和 `independent_mcp.reply_key_filter` 均为 `verified`，表示[按原信编号和重试键分别查收](docs/adapters.md#how-do-i-recover-a-reply-after-acknowledging-it)都只取回了相应的答复，包括一封已确认的回信。三条消息的收件状态保持不变。
+**新会话能只取回指定问题的答复吗？** 运行 `python link.py check --write`。发件人以只读权限重新接入临时信箱，[按原信编号和重试键分别查收](docs/adapters.md#how-do-i-recover-a-reply-after-acknowledging-it)。查看 `independent_mcp` 下的 `reply_filter`、`reply_key_filter` 和 `status_keys`。最后一项为 `verified` 表示批量按键找回了两封答复，包括一封已确认的回信，且没有混入另一角色发的通知。
 
 **自检失败，先查哪一步？** 看标准错误里的 [`stage` 和 `hint`](docs/adapters.md#why-did-the-mcp-check-stop)。停在 `open_session` 时先查当前 Python 环境。遇到 `retry_reply`，核对同键重试是否返回原回信编号。`reply_filter` 提示检查是否漏信或混入别的答复，`verify_receipts` 提示核对读取前后的收件状态。`connect --verify` 验证失败时不会输出配置。
 
-**发完回信却丢了返回结果，重试会重复发吗？** 在同一个虚拟环境运行 `python link.py check --write --batch`。[双请求演示](docs/adapters.md#recover-two-out-of-order-replies)用临时信箱丢弃一次回信和一次批量确认的返回结果，再从新会话重试。两封乱序回信都应对上原信。`batch_mcp` 中的 `recovered` 和 `acknowledged` 都应为 2，`duplicate_replies` 为 0，夹在中间的通知仍为 `pending`。
+**发完回信却丢了返回结果，重试会重复发吗？** 在同一个虚拟环境运行 `python link.py check --write --batch`。[双请求演示](docs/adapters.md#recover-two-out-of-order-replies)丢弃一次回信和一次批量确认的返回结果，再从新会话重试。`batch_mcp.status_keys` 为 `verified` 表示两封已确认的乱序回信都能按键找回并对上原信。`duplicate_replies` 应为 0，夹在中间的通知仍为 `pending`。
 
 如果演示启动后失败，查看[标准错误中的 `stage` 和 `hint`](docs/adapters.md#why-did-the-batch-check-stop)。停在 `open_session` 时，先检查 MCP 运行环境。停在 `recover_replies` 时，先核对回信与原信的编号对应关系。此时还没发出任何确认请求。
 

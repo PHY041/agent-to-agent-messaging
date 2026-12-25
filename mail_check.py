@@ -130,6 +130,7 @@ def verify_runtime(python: str, access: str) -> None:
         inbox="verified",
         replies_to="advertised",
         replies_to_key="advertised",
+        status_keys="advertised",
         own_replies="advertised",
         reply="disabled",
         send="disabled",
@@ -148,6 +149,7 @@ def verify_runtime(python: str, access: str) -> None:
             reply_lookup="verified",
             reply_filter="verified",
             reply_key_filter="verified",
+            status_keys="verified",
         )
     require(
         report.get("scope") == "temporary"
@@ -249,6 +251,34 @@ def _optional_field(schema, field, kind):
     return spec
 
 
+def _check_key_schema(schema):
+    keys = _optional_field(schema, "keys", "array")
+    items = keys.get("items")
+    require(
+        keys.get("uniqueItems") is True
+        and type(keys.get("minItems")) is int
+        and keys["minItems"] == 1
+        and type(keys.get("maxItems")) is int
+        and keys["maxItems"] == 100
+        and isinstance(items, dict)
+        and items.get("type") == "string"
+        and type(items.get("minLength")) is int
+        and items["minLength"] == 1
+        and type(items.get("maxLength")) is int
+        and items["maxLength"] == 128,
+        "Unexpected status key selection",
+    )
+
+
+async def _check_batch_reader(session, progress):
+    previous = progress.stage
+    progress.stage = "key_schema"
+    tools = (await session.list_tools()).tools
+    (status,) = [t for t in tools if t.name == "status"]
+    _check_key_schema(status.inputSchema)
+    progress.stage = previous
+
+
 async def _check_reader_tools(session, expected, progress):
     tools = (await session.list_tools()).tools
     names = sorted(tool.name for tool in tools)
@@ -271,8 +301,51 @@ async def _check_reader_tools(session, expected, progress):
     progress.stage = "own_replies"
     own = _optional_field(schemas["status"], "own_replies", "boolean")
     require(own.get("default") is False, "Recipient selection must be opt-in")
+    progress.stage = "key_schema"
+    _check_key_schema(schemas["status"])
     progress.stage = previous
     return names
+
+
+def _same_json(actual, expected):
+    """Distinguish true from 1 even inside nested lists of receipt IDs."""
+    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+async def _check_key_recovery(session, access, pairs):
+    """Read the later question first. Only the other role sent the note."""
+    (later_key, later), (earlier_key, earlier) = pairs
+
+    def receipt(index, answer):
+        return dict(
+            index=index,
+            id=answer["reply_to"],
+            reply_to=None,
+            recipients={answer["source"]: "answered"},
+            reply_ids={answer["source"]: [answer["id"]]},
+        )
+
+    expected = dict(
+        statuses=[
+            receipt(0, later),
+            dict(index=1, code="lookup_not_found"),
+            receipt(2, earlier),
+        ]
+    )
+    state = await call(
+        session, "status", keys=[later_key, "note", earlier_key], details=True
+    )
+    require(_same_json(state, expected), "Unexpected receipts by key")
+    rows = state["statuses"]
+    ids = [
+        rows[i]["reply_ids"][answer["source"]][0]
+        for i, answer in ((0, later), (2, earlier))
+    ]
+    inbox = await call(session, "inbox", only=ids)
+    page = dict(
+        room="demo", role=later["to"][0], access=access, messages=[later, earlier]
+    )
+    require(_same_json(inbox, page), "Unexpected answers by key")
 
 
 async def _check_reply_filter(session, answer, *, key=None):
@@ -366,11 +439,20 @@ async def round_trip(root, access, progress=None):
         )
         state = await call(reader, "status", message_id=mid)
         require(state["recipients"] == {"reader": "pending"}, "Unexpected receipt")
+        # A new server can advertise keys while invoking an older CLI. Both
+        # another role's key and an unused key must be misses for this reader.
+        progress.stage = "key_scope"
+        result = await call(reader, "status", keys=["question", "unused"], details=True)
+        misses = [dict(index=i, code="lookup_not_found") for i in range(2)]
+        require(
+            _same_json(result, dict(statuses=misses)), "Unexpected reader key scope"
+        )
         report = dict(
             tools=names,
             inbox="verified",
             replies_to="advertised",
             replies_to_key="advertised",
+            status_keys="advertised",
             own_replies="advertised",
             reply="disabled",
             send="verified" if access == "write" else "disabled",
@@ -468,6 +550,10 @@ async def round_trip(root, access, progress=None):
             progress.stage = "reply_key_filter"
             await _check_reply_filter(restored, replies[0], key=note["key"])
             await _check_reply_filter(restored, other, key="other")
+            progress.stage = "recover_by_keys"
+            await _check_key_recovery(
+                restored, "read", [("other", other), (note["key"], replies[0])]
+            )
         # Check stored receipts independently of the server under test.
         progress.stage = "verify_receipts"
         ids = (first["id"], note_id, other["id"])
@@ -486,6 +572,7 @@ async def round_trip(root, access, progress=None):
             reply_lookup="verified",
             reply_filter="verified",
             reply_key_filter="verified",
+            status_keys="verified",
         )
     return report
 
@@ -503,6 +590,12 @@ def _review_reply_ids(rows, ids):
     return selected
 
 
+def _review_answer(reviews, mid, rid):
+    return dict(
+        id=rid, source="reviewer", to=["lead"], text=reviews[mid][1], reply_to=mid
+    )
+
+
 async def _recover_replies(lead, reviews):
     """Use the original questions, with no reply IDs from the reviewer."""
     ids = sorted(reviews)
@@ -511,16 +604,7 @@ async def _recover_replies(lead, reviews):
     inbox = await call(lead, "inbox", only=selected)
     require(
         inbox["messages"]
-        == [
-            dict(
-                id=rid,
-                source="reviewer",
-                to=["lead"],
-                text=reviews[mid][1],
-                reply_to=mid,
-            )
-            for rid, mid in zip(selected, ids)
-        ],
+        == [_review_answer(reviews, mid, rid) for rid, mid in zip(selected, ids)],
         "Recovered the wrong answers",
     )
     return selected
@@ -537,6 +621,8 @@ class CheckFailed(ValueError):
         "send_question": "Run python link.py demo to check local delivery, then retry the MCP check.",
         "receive": "Check the reader's tools, role and inbox with python link.py check.",
         "reply_schema": "Use matching mailbox_mcp.py and link.py files. Check that inbox lists optional replies_to (integer) and replies_to_key (string).",
+        "key_schema": "Use matching mailbox_mcp.py and link.py files. Check that status lists optional keys for 1-100 distinct strings of 1-128 characters.",
+        "key_scope": "Check that link.py supports lookup-many. Another sender's key and an unused key must each return lookup_not_found for the reader.",
         "own_replies": "Use matching mailbox_mcp.py and link.py files. Check that status accepts own_replies=true for one addressed message and returns only this role's reply IDs.",
         "cleanup": "Check temporary directory permissions and whether a child still holds the database.",
     }
@@ -553,6 +639,7 @@ class CheckFailed(ValueError):
         "reply_lookup": "Compare status reply_ids with inbox(only=id) after reconnecting as the sender.",
         "reply_filter": "Check that inbox(replies_to=parent) returns only that parent's answer, including after acknowledgment.",
         "reply_key_filter": "Compare inbox(replies_to_key=key) with the direct replies for the same sender and question ID.",
+        "recover_by_keys": "Check status(keys=..., details=true) for ordered receipts, a missing key from another sender and matching replies via inbox(only=...).",
         "verify_receipts": "Check that reading leaves the first answer acknowledged and the note and second answer pending.",
     }
     hints = {**read, **reply, **write}
@@ -581,6 +668,8 @@ class BatchCheckFailed(CheckFailed):
     label = "Temporary MCP batch check"
     prefix = "batch_check"
     hints = {
+        "key_schema": CheckFailed.read["key_schema"],
+        "recover_by_keys": CheckFailed.write["recover_by_keys"],
         "create_mailbox": "Check temporary directory access and run python link.py demo.",
         "open_session": "Check requirements-mcp.txt in this virtual environment and run python link.py check.",
         "send_questions": "Run python link.py check --write to test sending one question first.",
@@ -619,11 +708,12 @@ async def batch_round_trip(root, progress):
     await asyncio.to_thread(local, "create", "demo", "lead", "reviewer")
     room = partial(server, root / "demo.db", "demo")
     cases = [("Tests passing?", "Tests passed."), ("Guide ready?", "Guide ready.")]
+    tokens = [f"review-{n}" for n in range(len(cases))]
     async with progress.session(root, room("lead", "write"), "send_questions") as lead:
         sent = await asyncio.gather(
             *(
-                call(lead, "send", to=["reviewer"], key=f"review-{n}", text=question)
-                for n, (question, _) in enumerate(cases)
+                call(lead, "send", to=["reviewer"], key=key, text=question)
+                for key, (question, _) in zip(tokens, cases)
             )
         )
     reviews = {item["id"]: case for item, case in zip(sent, cases)}
@@ -632,6 +722,8 @@ async def batch_round_trip(root, progress):
         "Expected distinct review questions",
     )
     earlier, later = sorted(reviews)
+    # gather returns results in submission order, which can differ from ID order.
+    keys = {item["id"]: key for item, key in zip(sent, tokens)}
 
     async with progress.session(root, room("reviewer", "write"), "reply") as reviewer:
         requests = await call(reviewer, "inbox", only=[later, earlier])
@@ -699,6 +791,7 @@ async def batch_round_trip(root, progress):
 
     lead_config = room("lead", "reply-only")
     async with progress.session(root, lead_config, "recover_replies") as restored:
+        await _check_batch_reader(restored, progress)
         selected = await _recover_replies(restored, reviews)
         require(selected == stored, "Wrong direct replies")
         before = await call(restored, "resume")
@@ -726,6 +819,7 @@ async def batch_round_trip(root, progress):
     )
 
     async with progress.session(root, lead_config, "recover_after_ack") as returning:
+        await _check_batch_reader(returning, progress)
         after = await call(returning, "resume")
         require(
             after["incoming"] == pending
@@ -736,6 +830,12 @@ async def batch_round_trip(root, progress):
 
         recovered = await _recover_replies(returning, reviews)
         require(recovered == selected, "Reply selection changed after reconnect")
+        progress.stage = "recover_by_keys"
+        pairs = [
+            (keys[mid], _review_answer(reviews, mid, rid))
+            for mid, rid in ((later, stored[1]), (earlier, stored[0]))
+        ]
+        await _check_key_recovery(returning, "reply-only", pairs)
         progress.stage = "retry_ack"
         replay = await call(returning, "acknowledge", message_ids=recovered)
         require(
@@ -756,6 +856,7 @@ async def batch_round_trip(root, progress):
         recovered=len(recovered),
         duplicate_replies=count - len(reviews),
         own_replies="verified",
+        status_keys="verified",
         acknowledged=len(replay["receipts"]),
         unselected=after["incoming"][0]["status"],
         reply_retry="deduplicated",
