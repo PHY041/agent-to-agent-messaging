@@ -26,8 +26,8 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 | `send ROOM --from ROLE --to ROLE ... --key KEY` | Atomically adds one message and one pending delivery per recipient. No self-send. Returns `id` and `duplicate`. |
 | `resume ROOM --as ROLE [--limit N] [--cursor VALUE]` | [Recovery snapshot](handoff.md#page-through-outstanding-work) with IDs, roles, states and totals. Each of the three lists defaults to 20 rows and supports 1–100. Only a partial result includes `next_cursor`. No message text or keys. |
 | `inbox ROOM --as ROLE [--after N] [--limit K]` | Returns `room` and addressed `messages` in ascending ID order. Optional [batches](#how-can-i-read-a-busy-inbox-in-batches) of 1–100 messages include `next_after` only when more mail is available. |
-| `inbox ROOM --as SENDER --replies-to ID [--after N] [--limit K]` | Reads [direct replies to one message](#how-do-i-read-direct-replies-to-one-question) you sent, even after acknowledgment. Defaults to 20 per page. Omit `--only` and `--ids`. |
-| `inbox ROOM --as SENDER --replies-to-key KEY [--after N] [--limit K]` | Reads the same [direct replies by retry key](#can-i-read-answers-using-only-the-retry-key) in one snapshot. Omit `--replies-to`, `--only` and `--ids`. |
+| `inbox ROOM --as SENDER --replies-to ID [--after N] [--limit K] [--wait SECONDS]` | Reads [direct replies to one message](#how-do-i-read-direct-replies-to-one-question) you sent, even after acknowledgment. Defaults to 20 per page. Optionally [wait for a reply](#how-do-i-wait-for-a-new-reply-to-one-question). |
+| `inbox ROOM --as SENDER --replies-to-key KEY [--after N] [--limit K] [--wait SECONDS]` | Reads the same [direct replies by retry key](#can-i-read-answers-using-only-the-retry-key). Each read resolves the key and its replies in one snapshot. |
 | `inbox ROOM --as ROLE --only ID` | Returns exactly one addressed message in the same envelope. Absent and unaddressed IDs both fail. Cannot be combined with `--after` or `--limit`. |
 | `inbox ROOM --as ROLE --ids ID [ID ...]` | Reads 1–100 distinct addressed messages in the requested order. If any ID is missing or outside this inbox, the entire request fails before fetching bodies. Omit `--only`, `--after` and `--limit`. |
 | `inbox ROOM --as ROLE --unanswered --ids ID [ID ...]` | [Rechecks selected originals](handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer) in one read-only snapshot. Use `--only ID` in place of `--ids` for one original. |
@@ -106,7 +106,7 @@ Check each answer's `reply_to` against its question ID. The note stays pending. 
 
 In `link.py`, supply each address option (`--db`, `--from`, `--as`, `--to`) at most once. For a group message, write `--to reviewer editor`. Both roles should appear in `recipients` when you run `status ROOM ID --details` with the ID returned by `send`.
 
-Use `--key` once per `send`, `reply` or `lookup`. In `inbox`, pick one message with `--only` or one parent with `--replies-to` or `--replies-to-key`.
+Use `--key` once per `send`, `reply` or `lookup`. In `inbox`, pick one message with `--only` or one parent with `--replies-to` or `--replies-to-key`. Supply `--wait` at most once for that parent.
 
 Repeating any of these options with valid arguments, even identical ones, stops the command before it reads stdin, opens a mailbox or prints client settings. The CLI exits with status 1 and empty stdout. The JSON on stderr includes `code` set to `repeated_selector`, the `option` name, an `error` and a `hint`. It omits the supplied values.
 
@@ -221,11 +221,36 @@ python3 link.py --db "$db" inbox review --as lead --replies-to 1 --limit 2 --aft
 
 The first page returns 2 and 4 with `next_after` equal to 4. The second returns 5 once and has no continuation. All three answers have `reply_to` equal to 1. Note 3 stays available in the regular inbox. A follow-up to answer 2 would belong to a different parent.
 
-The sending role must own the parent in this room. A valid parent with no replies returns an empty list. An unknown parent, a parent from another room or another sender's message fails. Each read leaves delivery states unchanged.
+The sending role must own the parent in this room. By default, a valid parent with no replies returns an empty list. An unknown parent, a parent from another room or another sender's message fails. Each read leaves delivery states unchanged.
 
 The default page holds up to 20 replies. Set `--limit` to 1–100 to change it. Pass `next_after` as `--after` with the same parent, database, room and role. Each page can include later arrivals. Save the last processed ID for each parent separately from the general inbox cursor, so unrelated notes stay visible on the next poll. [MCP uses the same filter](adapters.md#how-do-i-recover-a-reply-after-acknowledging-it).
 
 For a large mailbox, [measure lookup time and the cost of indexing replies](handoff.md#how-fast-can-i-reopen-an-old-question) with synthetic data.
+
+### How do I wait for a new reply to one question?
+
+Use the CLI's `--wait` with either `--replies-to ID` or `--replies-to-key KEY`. In this POSIX shell example, the lead has processed reply 2. A separate note arrives before the developer finishes testing.
+
+```sh
+db="$(mktemp -d)/review.db"
+python3 link.py --db "$db" create review lead dev
+printf '%s\n' 'Ready?' | python3 link.py --db "$db" send review --from lead --to dev --key q
+printf '%s\n' 'Checking.' | python3 link.py --db "$db" reply review 1 --as dev --key start
+printf '%s\n' 'Meeting moved.' | python3 link.py --db "$db" send review --from dev --to lead --key note
+(
+  sleep 1
+  printf '%s\n' 'Tests passed.' | python3 link.py --db "$db" reply review 1 --as dev --key final
+) >/dev/null &
+writer=$!
+python3 link.py --db "$db" inbox review --as lead --replies-to 1 --after 2 --wait 30
+wait "$writer"
+```
+
+The inbox command returns reply 4 with `reply_to` equal to 1. Note 3 stays pending. Replacing `--replies-to 1` with `--replies-to-key q` gives the same result. Without `--after 2`, the earlier reply can satisfy the wait immediately, even if acknowledged.
+
+Choose 1–240 whole seconds. The CLI checks immediately and returns the first nonempty JSON page with the usual `--limit` and `next_after` rules. It releases database locks between reads. It never acknowledges mail, resends the question or starts an assistant. Omit `--only`, `--ids` and `--unanswered`. Without `--wait`, the CLI checks once. MCP also checks once.
+
+If the deadline expires before a matching page returns, the CLI exits with status 1, leaves stdout empty and writes JSON with `code` set to `reply_timeout` on stderr. A reply can still arrive later. A sender key missing on the first check gives [`lookup_not_found`](#did-the-lookup-fail-or-is-the-key-missing). If the CLI cannot verify the mailbox or detects a change of parent during the wait, it reports `lookup_unavailable`. Stop, check the cause and keep the same parent and cursor for the next read.
 
 ### How can I read several replies without the messages in between?
 

@@ -1,0 +1,204 @@
+"""Bounded direct-reply reads against a disposable mailbox."""
+
+from contextlib import closing, redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import link
+
+
+class ReplyWaitTest(unittest.TestCase):
+    inbox = "inbox review --as lead"
+    question = "send review --from lead --to dev --key original"
+    reply = "reply review 1 --as dev --key"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.db = Path(temp.name) / "review.db"
+        self.call("create review lead dev")
+        self.call(self.question, "Ready?")
+
+    def invoke(self, command):
+        link.main(["--db", str(self.db), *command.split()])
+
+    def call(self, command, text=""):
+        with (
+            patch("sys.stdin", io.StringIO(text)),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.invoke(command)
+        return json.loads(out.getvalue())
+
+    def assert_failure(self, options, code):
+        with (
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(link.CliError) as caught,
+        ):
+            self.invoke(f"{self.inbox} {options}")
+        self.assertEqual(output.getvalue(), "")
+        report = caught.exception.report
+        self.assertEqual(report["code"], code)
+        for private in (str(self.db), "private-key", "Other mailbox"):
+            self.assertNotIn(private, str(report))
+
+    def test_wait_releases_locks_and_ignores_old_and_unrelated_answers(self):
+        self.call(f"{self.reply} start", "Started")
+        self.call("send review --from lead --to dev --key other", "Other?")
+        query = f"{self.inbox} --replies-to-key original --after 2 --limit 1"
+        with patch("link.sleep", side_effect=AssertionError):
+            self.assertEqual(self.call(query)["messages"], [])
+
+        def publish(delay):
+            self.assertGreater(delay, 0)
+            with closing(sqlite3.connect(self.db, timeout=0)) as writer, writer:
+                writer.execute("BEGIN EXCLUSIVE")
+            if pause.call_count == 1:
+                self.call("reply review 3 --as dev --key noise", "Unrelated")
+            else:
+                self.assertEqual(pause.call_count, 2)
+                self.call(f"{self.reply} done", "Done")
+                self.call("ack review 5 --as lead")
+                self.call(f"{self.reply} detail", "Details")
+                self.call("send review --from dev --to lead --key note", "Note")
+
+        with patch("link.sleep", side_effect=publish) as pause:
+            page = self.call(query + " --wait 30")
+        self.assertEqual(pause.call_count, 2)
+        self.assertEqual(page["next_after"], 5)
+        self.assertEqual(page, self.call(query))
+        before = self.db.read_bytes()
+        with patch("link.sleep", side_effect=AssertionError):
+            tail = self.call(
+                f"{self.inbox} --replies-to 1 --after 5 --limit 1 --wait 240"
+            )
+        self.assertEqual(tail, self.call(f"{self.inbox} --only 6"))
+        self.assertEqual(self.db.read_bytes(), before)
+        statuses = self.call("statuses review 4 5 6 7 --as dev")["statuses"]
+        self.assertEqual(
+            [row["recipients"]["lead"] for row in statuses],
+            ["pending", "acknowledged", "pending", "pending"],
+        )
+
+    def test_timeout_leaves_late_reply_for_the_same_query(self):
+        now = 0
+
+        def wake(delay):
+            nonlocal now
+            self.assertGreater(delay, 0)
+            self.assertLessEqual(delay, 1 - now)
+            now += delay
+            if now == 1:
+                self.call(f"{self.reply} late", "Late")
+
+        with (
+            patch("link.monotonic", side_effect=lambda: now),
+            patch("link.sleep", side_effect=wake),
+        ):
+            self.assert_failure("--replies-to 1 --wait 1", "reply_timeout")
+        self.assertEqual(now, 1)
+        self.assertEqual(
+            self.call(f"{self.inbox} --replies-to 1"),
+            self.call(f"{self.inbox} --only 2"),
+        )
+        self.assertEqual(
+            self.call("status review 2")["recipients"], {"lead": "pending"}
+        )
+
+    def test_missing_sender_key_fails_without_sleeping(self):
+        self.call("send review --from dev --to lead --key private-key", "Private")
+        with patch("link.sleep", side_effect=AssertionError):
+            self.assert_failure(
+                "--replies-to-key private-key --wait 1", "lookup_not_found"
+            )
+
+    def test_wait_rejects_a_key_reassigned_to_a_different_parent(self):
+        self.call("send review --from lead --to dev --key other", "Other?")
+        self.call("reply review 2 --as dev --key done", "Other mailbox")
+
+        def reassign(_):
+            with closing(sqlite3.connect(self.db)) as db, db:
+                db.execute("UPDATE messages SET token='retired' WHERE id=1")
+                db.execute("UPDATE messages SET token='original' WHERE id=2")
+
+        with patch("link.sleep", side_effect=reassign) as pause:
+            self.assert_failure(
+                "--replies-to-key original --wait 1", "lookup_unavailable"
+            )
+        pause.assert_called_once()
+
+    def test_wait_discards_a_page_that_finishes_at_the_deadline(self):
+        self.call(f"{self.reply} done", "Other mailbox")
+        now = 0
+        read = link.read_messages
+
+        def slow_read(*args):
+            nonlocal now
+            page = read(*args)
+            now += 1
+            return page
+
+        with (
+            patch("link.monotonic", side_effect=lambda: now),
+            patch("link.read_messages", side_effect=slow_read),
+            patch("link.sleep", side_effect=AssertionError),
+        ):
+            self.assert_failure("--replies-to 1 --wait 1", "reply_timeout")
+        self.assertEqual(
+            self.call("status review 2")["recipients"], {"lead": "pending"}
+        )
+
+    def test_wait_stops_when_the_mailbox_disappears_or_is_replaced(self):
+        def replace(_):
+            self.db.rename(saved)
+            if recreate:
+                self.call("create review lead dev")
+                self.call(self.question, "Different question")
+                self.call(f"{self.reply} found", "Other mailbox")
+
+        saved = self.db.with_suffix(".saved")
+        for recreate in (False, True):
+            with (
+                self.subTest(recreate=recreate),
+                patch("link.sleep", side_effect=replace) as pause,
+            ):
+                self.assert_failure(
+                    "--replies-to-key original --wait 1", "lookup_unavailable"
+                )
+                pause.assert_called_once()
+                self.assertEqual(self.db.exists(), recreate)
+            if saved.exists():
+                saved.replace(self.db)
+
+    def test_wait_requires_one_parent_and_one_bounded_duration(self):
+        parent = "--replies-to 1"
+        for options in (
+            "",
+            f"{parent} --replies-to-key original",
+            f"{parent} --only 1",
+            f"{parent} --ids 1",
+            f"{parent} --unanswered",
+            f"{parent} --limit 0",
+            f"{parent} --after -1",
+        ):
+            with (
+                self.subTest(options=options),
+                patch("link.sleep", side_effect=AssertionError),
+                self.assertRaises(ValueError),
+            ):
+                self.call(f"{self.inbox} {options} --wait 1")
+        self.assert_failure(f"{parent} --wait 2 --wait 1", "repeated_selector")
+        for invalid in (0, -1, 241, 1.5, "private-key"):
+            with (
+                self.subTest(invalid=invalid),
+                redirect_stderr(io.StringIO()) as err,
+                self.assertRaises(SystemExit) as stopped,
+            ):
+                self.call(f"{self.inbox} {parent} --wait={invalid}")
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertNotIn("private-key", err.getvalue())
