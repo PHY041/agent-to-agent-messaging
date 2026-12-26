@@ -13,7 +13,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import link
 import mail_check
@@ -276,6 +276,7 @@ class ConnectTest(unittest.TestCase):
         checks = dict(
             inbox="verified",
             unanswered="verified",
+            recipient_wait="verified",
             reply="disabled",
             send="disabled",
             replies_to="advertised",
@@ -307,7 +308,7 @@ class ConnectTest(unittest.TestCase):
             )
             with patch("mail_check.subprocess.run", return_value=child):
                 self.assertEqual(self.connect("--verify", *flags), self.connect(*flags))
-            for field in ("unanswered", "status_keys"):
+            for field in ("unanswered", "recipient_wait", "status_keys"):
                 if result[field] != "verified":
                     continue
                 weak = dict(complete, independent_mcp={**result, field: "advertised"})
@@ -322,6 +323,7 @@ class ConnectTest(unittest.TestCase):
                     self.connect("--verify", *flags)
             for field in {
                 "unanswered",
+                "recipient_wait",
                 "replies_to",
                 "replies_to_key",
                 "status_keys",
@@ -363,6 +365,10 @@ class ConnectTest(unittest.TestCase):
             ("unanswered", False, []),
             ("unanswered", True, ["--reply-only"]),
             ("unanswered", False, ["--write"]),
+            ("recipient_wait_schema", False, []),
+            ("recipient_wait", False, []),
+            ("recipient_wait", True, ["--reply-only"]),
+            ("recipient_wait", False, ["--write"]),
             ("recover_by_keys", False, ["--write"]),
             ("own_replies", False, []),
             ("own_replies", True, ["--reply-only"]),
@@ -617,12 +623,14 @@ class CheckTest(unittest.TestCase):
             self.assertIn("replies_to", report["hint"])
             self.assertNotIn("private data", str(report))
 
-    def test_reader_rejects_bad_key_and_unanswered_schemas_before_tool_calls(self):
+    def test_reader_rejects_bad_optional_schemas_before_tool_calls(self):
         items = dict(type="string", minLength=1, maxLength=128)
         keys = dict(
             type="array", items=items, minItems=1, maxItems=100, uniqueItems=True
         )
         flag = dict(type="boolean", default=False)
+        author = dict(type="string", minLength=1, maxLength=64)
+        wait = dict(type="integer", minimum=1, maximum=240)
         for field, bad in (
             ("keys", None),
             ("keys", "private schema"),
@@ -640,6 +648,18 @@ class CheckTest(unittest.TestCase):
             ("unanswered", dict(flag, default=True)),
             ("unanswered", dict(flag, default=0)),
             ("unanswered", "required"),
+            ("replies_from", None),
+            ("replies_from", "required"),
+            ("replies_from", dict(author, type="integer")),
+            ("replies_from", dict(author, minLength=True)),
+            ("replies_from", dict(author, maxLength=64.0)),
+            ("replies_from", dict(author, maxLength=63)),
+            ("wait", None),
+            ("wait", "required"),
+            ("wait", dict(wait, type="number")),
+            ("wait", dict(wait, minimum=True)),
+            ("wait", dict(wait, maximum=240.0)),
+            ("wait", dict(wait, maximum=241)),
         ):
             schemas = dict(
                 inbox=dict(
@@ -647,6 +667,8 @@ class CheckTest(unittest.TestCase):
                         replies_to=dict(type="integer"),
                         replies_to_key=dict(type="string"),
                         unanswered=flag,
+                        replies_from=author,
+                        wait=wait,
                     )
                 ),
                 resume={},
@@ -674,7 +696,9 @@ class CheckTest(unittest.TestCase):
                 run("check")
             call.assert_not_called()
             report = caught.exception.report
-            stage = "key_schema" if field == "keys" else "unanswered_schema"
+            stage = {"keys": "key_schema", "unanswered": "unanswered_schema"}.get(
+                field, "recipient_wait_schema"
+            )
             self.assertEqual(report["stage"], stage)
             self.assertIn(field, report["hint"])
             self.assertNotIn("private schema", str(report))
@@ -758,6 +782,81 @@ class CheckTest(unittest.TestCase):
         self.assertEqual([item["status"] for item in observed], ["acknowledged"])
         self.assertEqual(caught.exception.report["stage"], "unanswered")
         self.assertNotIn("Test question", str(caught.exception.report))
+
+    def test_recipient_wait_checks_timeout_both_selectors_and_receipts(self):
+        answer = dict(id=6, reply_to=4, source="docs", to=["reader"], text="Docs ready")
+        data = dict(room="demo", role="reader", access="read", messages=[answer])
+
+        def error(report):
+            return SimpleNamespace(isError=True, structuredContent=report)
+
+        def page(**changes):
+            return SimpleNamespace(
+                isError=False, structuredContent=dict(data, **changes)
+            )
+
+        def probe(first=None, by_id=None, by_key=None, acknowledged=None):
+            results = [
+                first or error(link.REPLY_TIMEOUT),
+                by_id or page(),
+                by_key or page(),
+            ]
+            session = SimpleNamespace(call_tool=AsyncMock(side_effect=results))
+            rows = [dict(id=i) for i in (4, 5, 6)]
+            for mid in (5, 6):
+                state = "acknowledged" if acknowledged == mid else "pending"
+                rows.append(dict(id=mid, recipients={"reader": state}))
+            local = Mock(side_effect=rows)
+            asyncio.run(mail_check._check_recipient_wait(session, "read", local))
+            return session.call_tool.await_args_list
+
+        selection = dict(replies_from="docs", limit=1)
+        self.assertEqual(
+            probe(),
+            [
+                call("inbox", dict(selection, replies_to=4, wait=1)),
+                call("inbox", dict(selection, replies_to=4, wait=2)),
+                call("inbox", dict(selection, replies_to_key="review", wait=2)),
+            ],
+        )
+        for wrong in (
+            dict(first=page(messages=[])),
+            dict(first=error(link.LOOKUP_UNAVAILABLE)),
+            dict(by_id=page(messages=[dict(answer, source="dev")])),
+            dict(by_key=page(next_after=6)),
+            dict(by_key=page(messages=[dict(answer, reply_to=4.0)])),
+            dict(acknowledged=5),
+            dict(acknowledged=6),
+        ):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                probe(**wrong)
+
+    @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
+    def test_read_check_rejects_an_ignored_recipient_without_disclosing_mail(self):
+        from mcp import ClientSession
+
+        original = ClientSession.call_tool
+        early = []
+
+        async def ignore_recipient(session, operation, arguments):
+            arguments = arguments.copy()
+            ignored = arguments.pop("replies_from", None)
+            result = await original(session, operation, arguments)
+            if ignored:
+                early.extend(result.structuredContent["messages"])
+            return result
+
+        with (
+            patch.object(ClientSession, "call_tool", new=ignore_recipient),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(link.CliError) as failure,
+        ):
+            link.main(["check"])
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual([row["source"] for row in early], ["dev"])
+        report = failure.exception.report
+        self.assertEqual(report["stage"], "recipient_wait")
+        self.assertNotIn(early[0]["text"], str(report))
 
     @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
     def test_read_check_requires_a_working_sender_scoped_key_lookup(self):
@@ -1129,6 +1228,7 @@ class CheckTest(unittest.TestCase):
         checks = report["independent_mcp"]
         self.assertEqual(checks["send"], "verified")
         self.assertEqual(checks["unanswered"], "verified")
+        self.assertEqual(checks["recipient_wait"], "verified")
         self.assertEqual(checks["retry"], "deduplicated")
         self.assertEqual(checks["if_unanswered"], "verified")
         self.assertEqual(checks["own_replies"], "verified")
@@ -1231,7 +1331,11 @@ class CheckTest(unittest.TestCase):
         seen = []
 
         async def ignore_parent(session, operation, **arguments):
-            if operation == "inbox" and "replies_to" in arguments:
+            if (
+                operation == "inbox"
+                and "replies_to" in arguments
+                and "replies_from" not in arguments
+            ):
                 arguments.pop("replies_to")
                 result = await call(session, operation, **arguments)
                 seen.append(result)
@@ -1341,6 +1445,7 @@ class CheckTest(unittest.TestCase):
                 tools=["acknowledge", "inbox", "reply", "resume", "status"],
                 inbox="verified",
                 unanswered="verified",
+                recipient_wait="verified",
                 replies_to="advertised",
                 replies_to_key="advertised",
                 status_keys="advertised",
