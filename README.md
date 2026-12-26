@@ -77,7 +77,7 @@ python3 link.py --db "$db" inbox launch --as planner --only 2
 
 The fresh database gives the first question ID 1. In an existing room, use the ID returned by `send`. Keep the database path if you want to return later.
 
-Run `python3 link.py --db "$db" resume launch --as planner --explain` to see who still owes a reply without fetching any text. Each reply shows [which ID to read](docs/handoff.md#which-id-opens-the-reply). Here, append `inbox launch --as planner --only 2` to the same `python3 link.py --db "$db"` prefix to read the answer.
+Run `python3 link.py --db "$db" resume launch --as planner --explain` to see who still owes a reply without reading message text. Append the `inbox` command on the editor's line to the same `python3 link.py --db "$db"` prefix to [wait up to 30 seconds for the editor](docs/handoff.md#how-do-i-wait-for-one-reviewer-after-a-handoff). The command on the reviewer's line [opens reply 2](docs/handoff.md#which-id-opens-the-reply).
 
 **Which questions still need my reply?** Run `python3 link.py --db "$db" resume launch --as editor --explain`. The editor acknowledged question 1 and still owes an answer. Run `python3 link.py --db "$db" inbox launch --as editor --unanswered --ids 1` to [recheck it before reading](docs/handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer). If another editor session has since answered, the command lists 1 in `answered_ids` and skips the body.
 

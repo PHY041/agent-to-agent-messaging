@@ -157,7 +157,11 @@ class ResumeTest(unittest.TestCase):
         cursor = view["next_cursor"]
         first = self.explain(args + " --explain")
         self.assertIn("Waiting on others (1 shown, 2 total)", first)
-        self.assertIn("#1  docs acknowledged receipt and still owes a reply.", first)
+        self.assertIn(
+            "#1  docs acknowledged receipt and still owes a reply. | "
+            "inbox work --as lead --replies-to 1 --replies-from docs --wait 30\n",
+            first,
+        )
         self.assertNotIn("#1  ops", first)
         self.assertIn(
             "#3  From ops. You acknowledged it. Your reply is pending.", first
@@ -187,6 +191,64 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(empty.count("(0 shown, 1 total)"), 3)
         self.assertNotIn("#", empty)
         self.assertNotIn("--cursor", empty)
+
+    def test_explain_wait_commands_follow_each_visible_recipient(self):
+        self.call("create 评审 主持人 编辑 开发 运维")
+        self.call(
+            "send 评审 --from 主持人 --to 编辑 开发 运维 --key private1", "Hidden"
+        )
+        self.call("ack 评审 1 --as 编辑")
+        self.call("reply 评审 1 --as 开发 --key private2", "Hidden update")
+        args = "评审 --as 主持人"
+
+        def commands(suffix=""):
+            page = self.explain(args + suffix + " --explain zh")
+            for secret in ("Hidden", "private", str(self.db)):
+                self.assertNotIn(secret, page)
+            return [
+                line.split(" | ")[-1] for line in page.splitlines() if "--wait" in line
+            ]
+
+        before = self.db.read_bytes()
+        cursor = self.call("resume " + args + " --limit 1")["next_cursor"]
+        copied = commands()
+        self.assertEqual(
+            copied,
+            [
+                f"inbox 评审 --as 主持人 --replies-to 1 --replies-from {peer} --wait 30"
+                for peer in ("编辑", "运维")
+            ],
+        )
+        self.assertEqual(commands(" --limit 1"), copied[:1])
+        self.assertEqual(commands(f" --limit 1 --cursor {cursor}"), copied[1:])
+        self.assertEqual(self.db.read_bytes(), before)
+
+        self.call("reply 评审 1 --as 开发 --key private3", "Hidden progress")
+        self.call("reply 评审 1 --as 运维 --key private4", "Hidden status")
+        self.assertEqual(commands(), copied[:1])
+        self.call("reply 评审 1 --as 编辑 --key private5", "Hidden review")
+        before = self.db.read_bytes()
+        for command, mid in zip(copied, (5, 4)):
+            self.assertEqual(
+                self.call(command), self.call(f"inbox {args} --only {mid}")
+            )
+        self.assertEqual(commands(), [])
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_explain_wait_commands_require_valid_parent_ids(self):
+        self.call("send work --from lead --to docs --key ask", "Ready?")
+        view = self.call("resume work --as lead")
+        self.assertNotIn("--wait", explain_resume(view, "en", reply_commands=False))
+        row = view["waiting_on"][0]
+        row["id"] = MAX_ID
+        self.assertIn(
+            f"--replies-to {MAX_ID} --replies-from docs --wait 30",
+            explain_resume(view, "en", reply_commands=True),
+        )
+        for bad in (True, "1 --after 3", 0, MAX_ID + 1):
+            with self.subTest(mid=bad), self.assertRaises(ValueError):
+                row["id"] = bad
+                explain_resume(view, "en", reply_commands=True)
 
     def test_explain_read_command_selects_only_visible_unanswered_originals(self):
         self.call("create 审阅 甲 乙 丙")

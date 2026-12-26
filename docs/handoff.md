@@ -34,6 +34,16 @@ The editor's new question #3 leaves #1 open. Only the reviewer replied directly 
 
 For the room in the walkthrough, run `python3 link.py --db "$db" resume launch --as planner --explain`. This reads only delivery metadata and leaves all states unchanged. Each section gives the number of rows on this page and the total across pages. If a `--cursor` appears, append that option and its value to the same command to continue. Omit `--explain` for JSON. MCP always returns structured data.
 
+## How do I wait for one reviewer after a handoff?
+
+Under **Waiting on others**, `resume --explain` gives each recipient on this page a separate command, even when several people received the same question. In the walkthrough, the planner is still waiting for the editor.
+
+```text
+  #1  editor acknowledged receipt and still owes a reply. | inbox launch --as planner --replies-to 1 --replies-from editor --wait 30
+```
+
+Copy the part starting with `inbox` after `python3 link.py --db "$db"`. If the editor has since answered question 1, the command returns [the editor's replies](protocol.md#how-do-i-read-replies-from-one-recipient) immediately. Otherwise it waits up to 30 seconds. Another update from the reviewer won't end the wait. Reading leaves receipts unchanged. On `reply_timeout`, run the same command again.
+
 ## How do I read only the questions I still need to answer?
 
 Run `resume --explain` as the recipient. In this fresh mailbox, the reviewer acknowledged question 1, answered question 2 and has yet to acknowledge question 3.
