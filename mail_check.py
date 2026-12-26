@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from time import monotonic
 
 from connection import ACCESS_FLAGS, PYTHON_ARGS, server
 from file_drop import CollectionError, mailbox
@@ -131,6 +132,7 @@ def verify_runtime(python: str, access: str) -> None:
         unanswered="verified",
         pending_replies="verified",
         recipient_wait="verified",
+        pending_recipient_wait="verified",
         replies_to="advertised",
         replies_to_key="advertised",
         status_keys="advertised",
@@ -421,10 +423,24 @@ async def _check_unanswered(session, access, pending, answered):
     require(_same_json(page, expected), "Unexpected handoff selection")
 
 
-async def _check_recipient_wait(session, access, local):
-    """Exercise the installed CLI behind the MCP schema without granting write access."""
+async def _expect_reply_timeout(session, **selection):
     from link import REPLY_TIMEOUT
 
+    # A one-shot empty read can return the right error before a reply has
+    # had a chance to arrive. Measure the full call from the client's side.
+    seconds = 1
+    deadline = monotonic() + seconds
+    missing = await session.call_tool("inbox", dict(selection, wait=seconds))
+    require(
+        monotonic() >= deadline
+        and missing.isError is True
+        and _same_json(missing.structuredContent, REPLY_TIMEOUT),
+        "Expected a timeout for the outstanding recipient",
+    )
+
+
+async def _check_recipient_wait(session, access, local):
+    """Exercise the installed CLI behind the MCP schema without granting write access."""
     question = await asyncio.to_thread(
         local,
         "send",
@@ -457,14 +473,7 @@ async def _check_recipient_wait(session, access, local):
     # A server ignoring the author would return the first answer immediately.
     first = await answer("dev", "Work in progress")
     selection = dict(replies_from="docs", limit=1)
-    missing = await session.call_tool(
-        "inbox", dict(selection, replies_to=parent, wait=1)
-    )
-    require(
-        missing.isError is True
-        and _same_json(missing.structuredContent, REPLY_TIMEOUT),
-        "Expected a timeout for the outstanding recipient",
-    )
+    await _expect_reply_timeout(session, **selection, replies_to=parent)
 
     text = "Docs ready"
     last = await answer("docs", text)
@@ -523,12 +532,6 @@ async def _check_pending_replies(session, access, local, first, pending):
         page = await call(session, "inbox", **selector, limit=1, pending_replies=True)
         require(_same_json(page, expected), "Unexpected pending reply page")
 
-    # A correct-looking response can still hide a write. Check the stored
-    # receipts and the exact follow-up independently of the MCP server.
-    stored = await asyncio.to_thread(
-        local, "statuses", "demo", *map(str, ids), "--as", "reader", "--own-replies"
-    )
-
     def receipt(mid, state, replies):
         return dict(id=mid, recipients={"reader": state}, reply_ids={"reader": replies})
 
@@ -537,7 +540,40 @@ async def _check_pending_replies(session, access, local, first, pending):
         receipt(pending["id"], "pending", []),
         receipt(first, "acknowledged", []),
     ]
+    await _check_reply_receipts(local, receipts)
+    return receipts
+
+
+async def _check_reply_receipts(local, receipts):
+    # A correct-looking page can still hide a write. Check the exact stored
+    # statuses and follow-up IDs independently of the MCP server.
+    ids = [str(row["id"]) for row in receipts]
+    stored = await asyncio.to_thread(
+        local, "statuses", "demo", *ids, "--as", "reader", "--own-replies"
+    )
     require(_same_json(stored, dict(statuses=receipts)), "Reply receipts changed")
+
+
+async def _check_pending_recipient_wait(session, access, local, parent, receipts):
+    """A saved wait must skip handled replies even when another role has pending mail."""
+    selection = dict(replies_from="dev", pending_replies=True, limit=1)
+    # Both dev replies were handled. Only docs has a pending reply.
+    await _expect_reply_timeout(session, **selection, replies_to_key="review")
+
+    text = "Final review ready"
+    new = await asyncio.to_thread(
+        local, "reply", "demo", str(parent), "--as", "dev", "--key", "final", body=text
+    )
+    mid = new["id"]
+    expected = _reader_page(
+        access, dict(id=mid, source="dev", to=["reader"], text=text, reply_to=parent)
+    )
+    for selector in (dict(replies_to=parent), dict(replies_to_key="review")):
+        page = await call(session, "inbox", **selector, **selection, wait=2)
+        require(_same_json(page, expected), "Unexpected pending recipient reply")
+
+    latest = dict(id=mid, recipients={"reader": "pending"}, reply_ids={"reader": []})
+    await _check_reply_receipts(local, [*receipts, latest])
 
 
 async def round_trip(root, access, progress=None):
@@ -624,13 +660,20 @@ async def round_trip(root, access, progress=None):
         progress.stage = "recipient_wait"
         first_id, pending = await _check_recipient_wait(reader, access, local)
         progress.stage = "pending_replies"
-        await _check_pending_replies(reader, access, local, first_id, pending)
+        receipts = await _check_pending_replies(
+            reader, access, local, first_id, pending
+        )
+        progress.stage = "pending_recipient_wait"
+        await _check_pending_recipient_wait(
+            reader, access, local, pending["reply_to"], receipts
+        )
         report = dict(
             tools=names,
             inbox="verified",
             unanswered="verified",
             pending_replies="verified",
             recipient_wait="verified",
+            pending_recipient_wait="verified",
             replies_to="advertised",
             replies_to_key="advertised",
             status_keys="advertised",
@@ -807,7 +850,8 @@ class CheckFailed(ValueError):
         "pending_replies_schema": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check that inbox lists pending_replies as an optional boolean with default false.",
         "pending_replies": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check inbox --pending-replies by parent ID and key before paging. Only exact reply lists include handled_ids. All reads must leave receipts unchanged.",
         "recipient_wait_schema": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check that inbox lists optional replies_from (1-64 characters) and wait (1-240 whole seconds).",
-        "recipient_wait": "Use matching mailbox_mcp.py, mail_check.py and link.py files. With replies_from and wait, expect reply_timeout until that recipient answers. Check both question ID and retry key and leave receipts unchanged.",
+        "recipient_wait": "Use matching mailbox_mcp.py, mail_check.py and link.py files. With replies_from and wait, expect reply_timeout only after the full wait. Check both question ID and retry key and leave receipts unchanged.",
+        "pending_recipient_wait": "Check pending_replies with replies_from and wait. Expect reply_timeout only after the full wait for handled replies, then only the new reply by question ID and retry key. Leave receipts unchanged.",
         "key_schema": "Use matching mailbox_mcp.py and link.py files. Check that status lists optional keys for 1-100 distinct strings of 1-128 characters.",
         "key_scope": "Check that link.py supports lookup-many. Another sender's key and an unused key must each return lookup_not_found for the reader.",
         "own_replies": "Use matching mailbox_mcp.py and link.py files. Check that status accepts own_replies=true for one addressed message and returns only this role's reply IDs.",

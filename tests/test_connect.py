@@ -278,6 +278,7 @@ class ConnectTest(unittest.TestCase):
             unanswered="verified",
             pending_replies="verified",
             recipient_wait="verified",
+            pending_recipient_wait="verified",
             reply="disabled",
             send="disabled",
             replies_to="advertised",
@@ -313,6 +314,7 @@ class ConnectTest(unittest.TestCase):
                 "unanswered",
                 "pending_replies",
                 "recipient_wait",
+                "pending_recipient_wait",
                 "status_keys",
             ):
                 if result[field] != "verified":
@@ -331,6 +333,7 @@ class ConnectTest(unittest.TestCase):
                 "unanswered",
                 "pending_replies",
                 "recipient_wait",
+                "pending_recipient_wait",
                 "replies_to",
                 "replies_to_key",
                 "status_keys",
@@ -380,6 +383,9 @@ class ConnectTest(unittest.TestCase):
             ("recipient_wait", False, []),
             ("recipient_wait", True, ["--reply-only"]),
             ("recipient_wait", False, ["--write"]),
+            ("pending_recipient_wait", False, []),
+            ("pending_recipient_wait", True, ["--reply-only"]),
+            ("pending_recipient_wait", False, ["--write"]),
             ("recover_by_keys", False, ["--write"]),
             ("own_replies", False, []),
             ("own_replies", True, ["--reply-only"]),
@@ -907,7 +913,7 @@ class CheckTest(unittest.TestCase):
                 isError=False, structuredContent=dict(data, **changes)
             )
 
-        def probe(first=None, by_id=None, by_key=None, acknowledged=None):
+        def probe(first=None, by_id=None, by_key=None, acknowledged=None, elapsed=1):
             results = [
                 first or error(link.REPLY_TIMEOUT),
                 by_id or page(),
@@ -919,7 +925,8 @@ class CheckTest(unittest.TestCase):
                 state = "acknowledged" if acknowledged == mid else "pending"
                 rows.append(dict(id=mid, recipients={"reader": state}))
             local = Mock(side_effect=rows)
-            asyncio.run(mail_check._check_recipient_wait(session, "read", local))
+            with patch("mail_check.monotonic", side_effect=[0, elapsed]):
+                asyncio.run(mail_check._check_recipient_wait(session, "read", local))
             return session.call_tool.await_args_list
 
         selection = dict(replies_from="docs", limit=1)
@@ -932,6 +939,7 @@ class CheckTest(unittest.TestCase):
             ],
         )
         for wrong in (
+            dict(elapsed=0.999),
             dict(first=page(messages=[])),
             dict(first=error(link.LOOKUP_UNAVAILABLE)),
             dict(by_id=page(messages=[dict(answer, source="dev")])),
@@ -969,6 +977,97 @@ class CheckTest(unittest.TestCase):
         report = failure.exception.report
         self.assertEqual(report["stage"], "recipient_wait")
         self.assertNotIn(early[0]["text"], str(report))
+
+    def test_pending_recipient_wait_checks_timeout_both_selectors_and_receipts(self):
+        answer = dict(
+            id=9, reply_to=4, source="dev", to=["reader"], text="Final review ready"
+        )
+        data = dict(room="demo", role="reader", access="read", messages=[answer])
+        fresh = SimpleNamespace(isError=False, structuredContent=data)
+        timeout = SimpleNamespace(isError=True, structuredContent=link.REPLY_TIMEOUT)
+        old = dict(
+            id=5, recipients={"reader": "acknowledged"}, reply_ids={"reader": []}
+        )
+        new = dict(id=9, recipients={"reader": "pending"}, reply_ids={"reader": []})
+
+        def probe(first=timeout, by_id=fresh, by_key=fresh, latest=new, elapsed=1):
+            session = SimpleNamespace(
+                call_tool=AsyncMock(side_effect=[first, by_id, by_key])
+            )
+            local = Mock(side_effect=[dict(id=9), dict(statuses=[old, latest])])
+            with patch("mail_check.monotonic", side_effect=[0, elapsed]):
+                asyncio.run(
+                    mail_check._check_pending_recipient_wait(
+                        session, "read", local, 4, [old]
+                    )
+                )
+            local.assert_called_with(
+                "statuses", "demo", "5", "9", "--as", "reader", "--own-replies"
+            )
+            return session.call_tool.await_args_list
+
+        selection = dict(replies_from="dev", pending_replies=True, limit=1)
+        self.assertEqual(
+            probe(),
+            [
+                call("inbox", dict(selection, replies_to_key="review", wait=1)),
+                call("inbox", dict(selection, replies_to=4, wait=2)),
+                call("inbox", dict(selection, replies_to_key="review", wait=2)),
+            ],
+        )
+        for wrong in (
+            dict(elapsed=0),
+            dict(first=fresh),
+            dict(by_id=timeout),
+            dict(
+                by_key=SimpleNamespace(
+                    isError=False, structuredContent=dict(data, next_after=9)
+                )
+            ),
+            dict(latest=dict(new, recipients={"reader": "acknowledged"})),
+        ):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                probe(**wrong)
+
+    @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
+    def test_recipient_wait_rejects_handled_replies_by_id_and_key(self):
+        from mcp import ClientSession
+
+        original = ClientSession.call_tool
+
+        async def ignore_pending(session, operation, arguments):
+            combined = (
+                operation == "inbox"
+                and arguments.get("pending_replies")
+                and arguments.get("wait")
+                and arguments.get("replies_from") == "dev"
+                and selector in arguments
+            )
+            if combined:
+                arguments = arguments.copy()
+                del arguments["pending_replies"]
+            result = await original(session, operation, arguments)
+            if combined:
+                stale.extend(result.structuredContent["messages"])
+            elif "only" in arguments and arguments.get("pending_replies"):
+                handled.extend(result.structuredContent["handled_ids"])
+            return result
+
+        for selector in ("replies_to", "replies_to_key"):
+            with self.subTest(selector=selector):
+                handled, stale = [], []
+                with (
+                    patch.object(ClientSession, "call_tool", new=ignore_pending),
+                    redirect_stdout(io.StringIO()) as output,
+                    self.assertRaises(link.CliError) as failure,
+                ):
+                    link.main(["check"])
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual([row["source"] for row in stale], ["dev"])
+                self.assertIn(stale[0]["id"], handled)
+                report = failure.exception.report
+                self.assertEqual(report["stage"], "pending_recipient_wait")
+                self.assertNotIn(stale[0]["text"], str(report))
 
     @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
     def test_read_check_requires_a_working_sender_scoped_key_lookup(self):
@@ -1342,6 +1441,7 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(checks["unanswered"], "verified")
         self.assertEqual(checks["pending_replies"], "verified")
         self.assertEqual(checks["recipient_wait"], "verified")
+        self.assertEqual(checks["pending_recipient_wait"], "verified")
         self.assertEqual(checks["retry"], "deduplicated")
         self.assertEqual(checks["if_unanswered"], "verified")
         self.assertEqual(checks["own_replies"], "verified")
@@ -1563,6 +1663,7 @@ class CheckTest(unittest.TestCase):
                 unanswered="verified",
                 pending_replies="verified",
                 recipient_wait="verified",
+                pending_recipient_wait="verified",
                 replies_to="advertised",
                 replies_to_key="advertised",
                 status_keys="advertised",
