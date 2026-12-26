@@ -340,6 +340,105 @@ class RoomTest(unittest.TestCase):
         self.assertEqual(self.call(selected), result)
         self.assertEqual(self.path.read_bytes(), before)
 
+    def test_unanswered_rechecks_only_the_selected_role_and_preserves_order(self):
+        for key in ("first", "second", "third", "fourth", "later"):
+            self.call(f"send work --from lead --to dev docs --key {key}", key)
+        self.call("ack work 1 --as dev")
+        self.call("reply work 3 --as docs --key other", "Other role")
+        self.call("reply work 2 --as dev --key partial", "Partial")
+        self.call("reply work 2 --as dev --key done", "Complete")
+        self.call("reply work 4 --as dev --key review", "Reviewed")
+        before = self.path.read_bytes()
+        inbox = "inbox work --as dev"
+        expected = self.call(f"{inbox} --ids 3 1")
+        self.assertNotIn("answered_ids", expected)
+        query = f"{inbox} --ids 4 3 2 1 --unanswered"
+        self.assertEqual(self.call(query), dict(expected, answered_ids=[4, 2]))
+        with link.read_snapshot(self.path) as db:
+            decoded = []
+
+            def observe(raw):
+                decoded.append(raw.decode())
+                return decoded[-1]
+
+            db.text_factory = observe
+            link.handle(db, link.cli().parse_args(query.split()))
+            for body in ("second", "fourth", "later", "Other role", "Partial"):
+                self.assertNotIn(body, decoded)
+        self.assertEqual(
+            self.call(f"{inbox} --only 1 --unanswered"),
+            dict(self.call(f"{inbox} --only 1"), answered_ids=[]),
+        )
+        self.assertEqual(
+            self.call(f"{inbox} --unanswered --only 2"),
+            dict(room="work", messages=[], answered_ids=[2]),
+        )
+        self.assertEqual(len(self.call(f"{inbox} --ids 4 3 2 1")["messages"]), 4)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_unanswered_fails_before_body_access_on_invalid_or_completed_batches(self):
+        self.call("create side lead dev")
+        self.call("send work --from lead --to dev --key ask", "Question")
+        self.call("send work --from lead --to docs --key other", "Other")
+        self.call("send side --from lead --to dev --key side", "Side")
+        self.call("send work --from dev --to lead --key mine", "Mine")
+        self.call("reply work 4 --as lead --key direct", "Reply")
+        self.call("send work --from lead --to dev --key closed", "Closed")
+        self.call("reply work 6 --as dev --key yes", "Done")
+        base = "inbox work --as dev --unanswered"
+        parser = link.cli()
+        with link.read_snapshot(self.path) as db:
+
+            def no_body(action, table, column, *_):
+                if action == sqlite3.SQLITE_READ and column in ("body", "token"):
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            db.set_authorizer(no_body)
+            for tail in (
+                "",
+                "--after 0",
+                "--ids 1 --limit 1",
+                "--only 1 --replies-to 4",
+                "--ids 1 --replies-to-key mine",
+                "--ids 1 1",
+                "--ids 1 2",
+                "--ids 1 3",
+                "--ids 1 4",
+                "--ids 1 5",
+                "--only 5",
+                "--ids 1 99",
+                "--ids 1 0",
+                f"--ids 1 {2**63}",
+                "--ids " + " ".join(map(str, range(1, 102))),
+            ):
+                with self.subTest(tail=tail), self.assertRaises(ValueError):
+                    link.handle(db, parser.parse_args(f"{base} {tail}".split()))
+            full = link.handle(db, parser.parse_args(f"{base} --ids 6".split()))
+            self.assertEqual(full, dict(room="work", messages=[], answered_ids=[6]))
+
+    def test_unanswered_read_is_one_snapshot_across_a_concurrent_reply(self):
+        self.call("send work --from lead --to dev --key ask", "Question")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+        query = "inbox work --as dev --unanswered --ids 1"
+        with link.read_snapshot(self.path) as reader:
+            args = link.cli().parse_args(query.split())
+            first = link.handle(reader, args)
+            self.call("reply work 1 --as dev --key yes", "Done")
+            self.assertEqual(link.handle(reader, args), first)
+        self.assertEqual(first["answered_ids"], [])
+        self.assertEqual(first["messages"][0]["id"], 1)
+        with patch("link.read_snapshot", wraps=link.read_snapshot) as snapshot:
+            self.assertEqual(
+                self.call(query), dict(room="work", messages=[], answered_ids=[1])
+            )
+            snapshot.assert_called_once_with(self.path)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE deliveries SET status='pending' WHERE message=1")
+        with self.assertRaisesRegex(ValueError, "Inconsistent reply receipt"):
+            self.call(query)
+
     def test_invalid_inbox_batch_fails_before_fetching_any_body(self):
         own = self.call("send work --from lead --to dev --key a", "Mine")["id"]
         hidden = self.call("send work --from lead --to docs --key b", "Other role")[

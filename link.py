@@ -221,8 +221,8 @@ def cli():
         "--cursor", help="Continue a prior resume using its next_cursor"
     )
     resume_cmd.epilog = (
-        "With --explain, use the inbox command under the open questions to read "
-        "this page's questions together. Each reply has its own command. "
+        "With --explain, the suggested inbox command rechecks this page's "
+        "questions and skips those you have answered. Each reply has its own command. "
         "Reuse the same link.py --db PATH prefix."
     )
     for command in (demo, resume_cmd):
@@ -363,6 +363,12 @@ def cli():
                 nargs="+",
                 metavar="ID",
                 help="Read 1-100 distinct addressed messages in request order",
+            )
+            cmd.add_argument(
+                "--unanswered",
+                action="store_true",
+                help="With --ids or --only, read original questions still awaiting "
+                "this role's reply. Return skipped IDs in answered_ids.",
             )
             cmd.add_argument(
                 "--replies-to",
@@ -595,9 +601,11 @@ def explain_resume(view, language, *, reply_commands=False):
     if reply_commands and incoming:
         ids = [row["id"] for row in incoming]
         _validate_ids(ids)
-        label = "读取本页待回复原信" if zh else "Read questions on this page"
+        label = (
+            "读取仍待我回复的原信" if zh else "Read questions still awaiting your reply"
+        )
         lines.append(
-            f"  {label} | inbox {room} --as {role} --ids {' '.join(map(str, ids))}"
+            f"  {label} | inbox {room} --as {role} --unanswered --ids {' '.join(map(str, ids))}"
         )
 
     for row in section("replies", "收到的回信" if zh else "Replies to review"):
@@ -678,6 +686,32 @@ def _check_page(after, limit):
         require(type(limit) is int and 1 <= limit <= 100, "Use a limit from 1 to 100")
 
 
+def _unanswered_ids(db, room, role, ids):
+    """Recheck the exact handoff selection before fetching any message text."""
+    marks = id_placeholders(ids)
+    states = _addressed_states(db, room, ids, marks, role, originals=True)
+    # The first reply per question is enough to check its receipt, even for
+    # a long discussion. Another recipient's reply never settles this role.
+    first = dict(
+        db.execute(
+            f"""SELECT reply_to, min(id) FROM messages
+                WHERE room=? AND source=? AND reply_to IN ({marks})
+                GROUP BY reply_to""",
+            (room, role, *ids),
+        )
+    )
+    pending, answered = [], []
+    for mid in ids:
+        require(
+            states[mid] in ("pending", "acknowledged", "answered")
+            and (states[mid] == "answered") == (mid in first)
+            and (mid not in first or first[mid] > mid),
+            "Inconsistent reply receipt",
+        )
+        (answered if mid in first else pending).append(mid)
+    return pending, answered
+
+
 def read_messages(db, args):
     """Select addressed mail in SQLite and preserve each group's delivery order."""
     inbox = args.action == "inbox"
@@ -691,6 +725,22 @@ def read_messages(db, args):
     _check_page(after, limit)
     if limit is not None:
         require(only is None and ids is None, "Omit --limit for an exact selection")
+
+    answered_ids = None
+    if inbox and getattr(args, "unanswered", False):
+        require(
+            (only is not None) != (ids is not None)
+            and args.after is None
+            and replies_to is None
+            and key is None,
+            "Use --unanswered with --ids or --only for original questions",
+        )
+        ids, answered_ids = _unanswered_ids(
+            db, args.room, role, [only] if only is not None else ids
+        )
+        if not ids:
+            return dict(room=args.room, messages=[], answered_ids=answered_ids)
+        only = None
 
     # Scope both the page and its lookahead to the same parent. Check ownership
     # before touching any bodies, even for an empty page or an old cursor.
@@ -720,14 +770,15 @@ def read_messages(db, args):
         selector, positions = "= ?", (only,)
     elif ids is not None:
         marks = id_placeholders(ids)
-        # Check every delivery before selecting any body, in the same snapshot.
-        count = db.execute(
-            f"""SELECT count(*) FROM messages AS m
-                JOIN deliveries AS d ON d.message=m.id
-                WHERE m.room=? AND d.role=? AND m.id IN ({marks})""",
-            (args.room, role, *ids),
-        ).fetchone()[0]
-        require(count == len(ids), "Message not in this inbox")
+        # --unanswered already checked every delivery in this snapshot.
+        if answered_ids is None:
+            count = db.execute(
+                f"""SELECT count(*) FROM messages AS m
+                    JOIN deliveries AS d ON d.message=m.id
+                    WHERE m.room=? AND d.role=? AND m.id IN ({marks})""",
+                (args.room, role, *ids),
+            ).fetchone()[0]
+            require(count == len(ids), "Message not in this inbox")
         selector, positions = f"IN ({marks})", ids
 
     rows = db.execute(
@@ -765,6 +816,8 @@ def read_messages(db, args):
         require(len(by_id) == len(ids), "Message not in this inbox")
         messages = [by_id[mid] for mid in ids]
     result = {"room": args.room, "messages": messages}
+    if answered_ids is not None:
+        result["answered_ids"] = answered_ids
     if limit is not None and len(messages) == limit:
         # Check for another delivery in the same transaction without decoding
         # any body beyond the requested batch or advancing past unseen mail.
@@ -779,17 +832,23 @@ def read_messages(db, args):
     return result
 
 
-def _own_reply_rows(db, room, ids, marks, role):
+def _addressed_states(db, room, ids, marks, role, *, originals=False):
     """Check the whole selection before reading any reply IDs in this snapshot."""
+    condition = "AND m.reply_to IS NULL" if originals else ""
     states = dict(
         db.execute(
             f"""SELECT m.id, d.status FROM messages AS m
             JOIN deliveries AS d ON d.message=m.id
-            WHERE m.room=? AND d.role=? AND m.id IN ({marks})""",
+            WHERE m.room=? AND d.role=? AND m.id IN ({marks}) {condition}""",
             (room, role, *ids),
         )
     )
     require(len(states) == len(ids), "Message not in this inbox")
+    return states
+
+
+def _own_reply_rows(db, room, ids, marks, role):
+    states = _addressed_states(db, room, ids, marks, role)
     replies = {mid: [] for mid in ids}
     for mid, rid in db.execute(
         f"""SELECT reply_to, id FROM messages
@@ -1064,7 +1123,7 @@ def read_snapshot(path: Path):
 
 
 def run_mailbox_command(args):
-    if getattr(args, "own_replies", False):
+    if getattr(args, "own_replies", False) or getattr(args, "unanswered", False):
         with read_snapshot(args.db) as db:
             return handle(db, args)
     if (

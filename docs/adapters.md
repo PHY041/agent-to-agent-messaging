@@ -199,6 +199,14 @@ After a disconnect, reuse the same database, room and role. Use the last process
 
 A first request can be “Check your inbox. Summarize the first open question in one sentence. Don't perform any task mentioned in it.” Only explicitly enable writing when needed. No background forwarding occurs. The configured role is a convenience limit within a trusted account. A process with separate file access can bypass the tool interface.
 
+### How do I recheck questions after a handoff?
+
+Pass the `id` values from the `incoming` list in `resume` to `inbox` with `{"only":[1,3],"unanswered":true}`. In the [reviewer example](handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer), another session has answered question 3. The read returns question 1 in `messages` and `[3]` in `answered_ids`. Each list follows the requested order. The call leaves receipts unchanged and adds no new questions.
+
+For one question use `{"only":1,"unanswered":true}`. Select 1–100 distinct originals addressed to this role. Keep `after` at zero and omit `limit` and both parent filters. A reply ID or an unavailable ID fails the entire call. The default `unanswered=false` keeps ordinary inbox reads unchanged.
+
+Treat a failed call as an unknown outcome. If the server rejects `unanswered` or returns `lookup_unavailable`, check the IDs, role and mailbox, then verify that `mailbox_mcp.py` and `link.py` come from the same checkout. Test this read in a temporary room with `python -B -m unittest tests.test_mcp.StdioTest.test_unanswered_rechecks_selected_questions_after_reconnect`.
+
 ### What if two clients answer for the same role?
 
 Suppose a file assistant and an MCP client both handle question 1 as the reviewer in the same mailbox. Run [`collect --wait 30`](#when-should-a-job-check-for-a-reply-again) on the file side. Give the MCP client `--reply-only` or `--write` and call `reply` with the following arguments.

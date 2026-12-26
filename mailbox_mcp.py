@@ -160,6 +160,54 @@ def valid_lookup_batch(data, count, members, role, details):
     return True
 
 
+def valid_unanswered(page, ids, room, role, members):
+    """Both lists must partition the requested originals in request order."""
+    if not isinstance(page, dict) or set(page) != {"room", "messages", "answered_ids"}:
+        return False
+    rows, answered = page["messages"], page["answered_ids"]
+    if not (
+        page["room"] == room
+        and isinstance(rows, list)
+        and isinstance(answered, list)
+        and len(rows) + len(answered) == len(ids)
+        and all(type(mid) is int for mid in answered)
+    ):
+        return False
+    skipped = set(answered)
+    if answered != [mid for mid in ids if mid in skipped]:
+        return False
+    expected = [mid for mid in ids if mid not in skipped]
+    roster = set(members)
+    for row, mid in zip(rows, expected, strict=True):
+        if not isinstance(row, dict) or set(row) != {
+            "id",
+            "source",
+            "to",
+            "text",
+            "reply_to",
+        }:
+            return False
+        source, targets, text = row["source"], row["to"], row["text"]
+        if not (
+            type(row["id"]) is int
+            and row["id"] == mid
+            and row["reply_to"] is None
+            and isinstance(source, str)
+            and source in roster
+            and isinstance(targets, list)
+            and role in targets
+            and source not in targets
+            and all(isinstance(peer, str) and peer in roster for peer in targets)
+            and len(set(targets)) == len(targets)
+            and isinstance(text, str)
+            and len(text) <= 2000
+            and text.strip()
+            and text.isprintable()
+        ):
+            return False
+    return True
+
+
 def valid_reply_page(page, room, role, members, after, limit):
     """A failed child must never look like a successful empty key lookup."""
     if not isinstance(page, dict) or page.get("room") != room:
@@ -233,6 +281,7 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         # Reserve zero for omission. Explicit null must never broaden a filtered read.
         replies_to: MessageID = Field(default_factory=int),
         replies_to_key: Key = Field(default_factory=str),
+        unanswered: StrictBool = False,
     ) -> Annotated[CallToolResult, dict[str, Any]]:
         """Read addressed messages after a cursor, by parent, or by exact IDs.
 
@@ -245,6 +294,12 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         both parent selectors and limit, and leave after at zero. Use each reply's own id
         from resume. Every selected ID must belong to this inbox. Reading never
         acknowledges.
+
+        To recheck a saved list of incoming questions, pass their original IDs
+        as only and set unanswered=true. Pending and acknowledged questions
+        appear in messages. IDs already answered by this role appear in
+        answered_ids. Both lists keep input order. Use reply(if_unanswered=true)
+        to guard against later answers.
         """
         if sum((only is not None, bool(replies_to), bool(replies_to_key))) > 1:
             raise ValueError(
@@ -265,12 +320,25 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
                 selector += (f"--replies-to-key={replies_to_key}",)
         if limit is not None:
             selector += ("--limit", str(limit))
+        if unanswered:
+            if only is None:
+                raise ValueError(
+                    "Set only to the selected question IDs with unanswered=true."
+                )
+            ids = only if isinstance(only, list) else [only]
+            if len(set(ids)) != len(ids):
+                raise ValueError("Use distinct message IDs.")
+            selector += ("--unanswered",)
         try:
             result = mailbox(db, "inbox", room, "--as", role, *selector)
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            if unanswered:
+                return lookup_error()
             if replies_to_key:
                 return lookup_error(exc)
             raise
+        if unanswered and not valid_unanswered(result, ids, room, role, members):
+            return lookup_error()
         if replies_to_key and not valid_reply_page(
             result, room, role, members, after, limit or 20
         ):

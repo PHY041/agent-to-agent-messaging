@@ -30,6 +30,7 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 | `inbox ROOM --as SENDER --replies-to-key KEY [--after N] [--limit K]` | Reads the same [direct replies by retry key](#can-i-read-answers-using-only-the-retry-key) in one snapshot. Omit `--replies-to`, `--only` and `--ids`. |
 | `inbox ROOM --as ROLE --only ID` | Returns exactly one addressed message in the same envelope. Absent and unaddressed IDs both fail. Cannot be combined with `--after` or `--limit`. |
 | `inbox ROOM --as ROLE --ids ID [ID ...]` | Reads 1–100 distinct addressed messages in the requested order. If any ID is missing or outside this inbox, the entire request fails before fetching bodies. Omit `--only`, `--after` and `--limit`. |
+| `inbox ROOM --as ROLE --unanswered --ids ID [ID ...]` | [Rechecks selected originals](handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer) in one read-only snapshot. Use `--only ID` in place of `--ids` for one original. |
 | `thread ROOM [--after N]` | Returns all room messages, including replies between other roles. An inbox is a filter, not a privacy boundary. |
 | `ack ROOM ID --as ROLE` | Marks that recipient acknowledged. Repeated acknowledgments preserve the current state. |
 | `ack-many ROOM ID [ID ...] --as ROLE` | Acknowledges 1–100 distinct addressed IDs in one transaction. Returns `receipts` in request order, each with the same fields as `ack`. If any ID is invalid, missing, outside the room or addressed only to others, no delivery changes. |
@@ -40,6 +41,8 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 | `status ROOM ID --as RECIPIENT --own-replies` | [Find only this recipient's receipt and direct reply IDs](#which-replies-did-my-role-send) using the original message ID. Requires one addressed message. Omit `--details`. |
 | `statuses ROOM ID [ID ...] --as SENDER [--details]` | Checks 1–100 distinct IDs sent by one role in a single read transaction. Returns a `statuses` list in request order, even for one ID. Any invalid, missing, out-of-room or other sender's ID rejects the entire batch. |
 | `statuses ROOM ID [ID ...] --as RECIPIENT --own-replies` | [Check 1–100 questions addressed to one role](#which-questions-did-my-role-answer). Returns only that role's receipts and direct reply IDs in request order. Omit `--details`. |
+
+With `--unanswered`, select 1–100 distinct original messages addressed to this role. Omit `--after`, `--limit`, `--replies-to` and `--replies-to-key`. A reply ID or an unavailable ID rejects the entire request. `messages` contains pending and acknowledged originals. `answered_ids` lists the originals this role already answered, without their bodies. Each list preserves request order. If this role has answered every question, `messages` is empty. Another recipient's reply leaves this role's question open.
 
 Use `--after` with the last processed ID. Advance a cursor only after storing the result locally. The cursor is exclusive. Use a different cursor per database, room, role and read mode.
 

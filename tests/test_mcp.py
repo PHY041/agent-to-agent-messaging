@@ -919,6 +919,136 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 "3",
             )
 
+    async def test_unanswered_rechecks_selected_questions_after_reconnect(self):
+        def send(author, text, targets, parent=None):
+            note = SimpleNamespace(
+                room="desk", role=author, key=text.replace(" ", "-"), text=text
+            )
+            return post(db, note, targets, parent)["id"]
+
+        peers = ["reviewer", "observer"]
+        with closing(sqlite3.connect(self.db)) as db, db:
+            first = send("editor", "First", peers)
+            second = send("editor", "Already handled", peers)
+            last = send("editor", "Last", peers)
+        async with self.client("reviewer") as reader:
+            snapshot = await reader.call_tool("resume", {})
+            ids = [r["id"] for r in snapshot.structuredContent["incoming"]]
+            self.assertEqual(ids, [first, second, last])
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            send("observer", "Other role", ["editor"], first)
+            send("reviewer", "Done", ["editor"], second)
+            send("editor", "Later", peers)
+            foreign = send("editor", "Private", ["observer"])
+            question = send("reviewer", "Mine", ["editor"])
+            reply = send("editor", "Reply", ["reviewer"], question)
+        mailbox(self.db, "ack", "desk", str(last), "--as", "reviewer")
+        before = self.db.read_bytes()
+        async with self.client("reviewer") as returning:
+            tools = {
+                t.name: t.inputSchema for t in (await returning.list_tools()).tools
+            }
+            self.assertIs(tools["inbox"]["properties"]["unanswered"]["default"], False)
+            read = returning.call_tool
+            args = dict(only=ids[::-1], unanswered=True)
+            selected = await read("inbox", args)
+            self.assertFalse(selected.isError)
+            page = selected.structuredContent
+            self.assertEqual(page["answered_ids"], [second])
+            self.assertEqual([m["id"] for m in page["messages"]], [last, first])
+            self.assertNotIn("Already handled", str(selected))
+            single = await read("inbox", dict(only=last, unanswered=True))
+            self.assertEqual(
+                single.structuredContent,
+                dict(page, messages=page["messages"][:1], answered_ids=[]),
+            )
+            skipped = await read("inbox", dict(only=second, unanswered=True))
+            self.assertEqual(skipped.structuredContent, dict(page, messages=[]))
+            exact = await read("inbox", dict(only=second))
+            self.assertNotIn("answered_ids", exact.structuredContent)
+            self.assertEqual(exact.structuredContent["messages"][0]["id"], second)
+            for invalid in (
+                {},
+                dict(only=None),
+                dict(only=[first, first]),
+                dict(only=[last, foreign]),
+                dict(only=[first, reply]),
+                dict(only=ids, after=1),
+                dict(only=ids, limit=2),
+                dict(only=ids, replies_to=question),
+                dict(only=ids, replies_to_key="Mine"),
+                dict(only=ids, unanswered="true"),
+                dict(only=ids, unanswered=1),
+                dict(only=ids, unanswered=None),
+            ):
+                with self.subTest(args=invalid):
+                    bad = await read("inbox", {"unanswered": True, **invalid})
+                    self.assertTrue(bad.isError)
+                    self.assertNotIn("messages", bad.structuredContent or {})
+                    self.assertNotIn("Already handled", str(bad))
+        self.assertEqual(self.db.read_bytes(), before)
+
+    async def test_unanswered_requires_a_complete_ordered_split_from_one_read(self):
+        app = build(self.db, "desk", "editor", False)
+        args = dict(only=[4, 2, 3, 1], unanswered=True)
+        note = dict(
+            id=4, source="reviewer", to=["editor"], text="Private", reply_to=None
+        )
+        other = dict(note, id=3)
+        page = dict(room="desk", messages=[note, other], answered_ids=[2, 1])
+        with patch("mailbox_mcp.mailbox", return_value=page.copy()) as command:
+            result = await app.call_tool("inbox", args)
+            command.assert_called_once_with(
+                self.db,
+                "inbox",
+                "desk",
+                "--as",
+                "editor",
+                "--ids",
+                "4",
+                "2",
+                "3",
+                "1",
+                "--unanswered",
+            )
+            self.assertEqual(
+                result.structuredContent, dict(page, role="editor", access="read")
+            )
+        for bad in (
+            dict(room="desk", messages=[note, other]),
+            dict(page, room="another"),
+            dict(page, next_after=3),
+            dict(page, role="observer"),
+            dict(page, messages=[other, note]),
+            dict(page, messages=[note, note]),
+            *(
+                dict(page, answered_ids=ids)
+                for ids in ([2], [2, 4], [1, 2], [2, 2], [2, True], [2, 9])
+            ),
+            *(
+                dict(page, messages=[dict(note, **fields), other])
+                for fields in (
+                    dict(id=4.0),
+                    dict(reply_to=1),
+                    dict(key="Private"),
+                    dict(text=3),
+                    dict(to=["observer"]),
+                    dict(to=["editor", "editor"]),
+                    dict(to=["editor", "guest"]),
+                    dict(source="editor"),
+                    dict(source="guest"),
+                )
+            ),
+        ):
+            with self.subTest(data=bad), patch("mailbox_mcp.mailbox", return_value=bad):
+                failure = await app.call_tool("inbox", args)
+                self.assertTrue(failure.isError)
+                self.assertEqual(
+                    failure.structuredContent["code"], "lookup_unavailable"
+                )
+                self.assertNotIn("Private", str(failure))
+
     async def test_replies_by_key_reject_invalid_pages_without_echoing_content(self):
         app = build(self.db, "desk", "editor", False)
         note = dict(id=3, source="reviewer", to=["editor"], text="Private", reply_to=1)

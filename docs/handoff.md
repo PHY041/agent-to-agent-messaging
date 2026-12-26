@@ -49,19 +49,22 @@ printf '%s\n' 'Guide ready.' | python3 link.py --db "$review_db" reply review 2 
 python3 link.py --db "$review_db" resume review --as reviewer --explain
 ```
 
-Under **Awaiting your reply**, the summary offers one command for the visible `incoming` IDs, even if only one remains.
+Under **Awaiting your reply**, the summary offers one command for the visible `incoming` IDs. An empty page and the disposable `demo` omit it.
 
 ```text
-  Read questions on this page | inbox review --as reviewer --ids 1 3
+  Read questions still awaiting your reply | inbox review --as reviewer --unanswered --ids 1 3
 ```
 
-Copy the part starting with `inbox` after the same interpreter and database prefix.
+To simulate a handoff, let another session answer question 3 as the same reviewer. Then run the suggested `inbox` command with the original database prefix.
 
 ```sh
-python3 link.py --db "$review_db" inbox review --as reviewer --ids 1 3
+printf '%s\n' 'Build ready.' | python3 link.py --db "$review_db" reply review 3 --as reviewer --key build-answer --if-unanswered
+python3 link.py --db "$review_db" inbox review --as reviewer --unanswered --ids 1 3
 ```
 
-This second command reads the text of questions 1 and 3 in order. It skips the answered question and leaves receipts unchanged. The IDs reflect the earlier snapshot. If another session may have replied, refresh `resume` before acting. An empty `incoming` page and the disposable `demo` omit this command.
+The read rechecks just those two IDs in one snapshot. `messages` contains question 1 because acknowledging it left the answer open. `answered_ids` contains `[3]` and the read skips its body. No new question fills the gap. Receipts stay unchanged. The [MCP inbox](adapters.md#how-do-i-recheck-questions-after-a-handoff) supports the same check.
+
+Reading leaves the work available to other sessions. Another session can still answer after the read. Use [`reply --if-unanswered`](protocol.md#delivery-and-retries) on each competing writer to guard the first reply.
 
 ## Which ID opens the reply?
 
