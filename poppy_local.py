@@ -434,12 +434,28 @@ def main(argv=None):
         type=Path,
         help="Watch a new empty private directory for two arithmetic test rounds. No stdin.",
     )
+    source.add_argument(
+        "--inspect-watch",
+        type=Path,
+        metavar="DIR",
+        help="Check retained --watch files offline without replaying either turn. No SDK required.",
+    )
     parser.add_argument(
         "--a2a",
         action="store_true",
         help="Relay each addressed message over a paired local A2A endpoint",
     )
     args = parser.parse_args(argv)
+    if args.inspect_watch is not None:
+        if args.a2a:
+            parser.error("--inspect-watch cannot be combined with --a2a")
+        from poppy_inspect import inspect_watch
+
+        report = inspect_watch(args.inspect_watch)
+        if report["check"] != "consistent":
+            sys.exit(json.dumps(report))
+        print(json.dumps(report))
+        return
     demo = RELAY if args.a2a else POPPY
     if args.in_memory:
         demo = replace(demo, command=demo.command + " --in-memory")

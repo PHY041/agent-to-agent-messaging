@@ -768,6 +768,28 @@ On a request or receipt stage, the suffix `_timeout` means the reader ran out of
 
 `published_replies` counts successful event file writes (0–2). For example, `watch_receipt_timeout` with a count of 2 means both files were published and the final receipt is still unconfirmed. The count alone cannot establish delivery. Inspect any `events-1.json` and `events-2.json` before retrying. Avoid automatic resends. Start each new run in a fresh folder.
 
+### How can I check the files after the listener exits?
+
+Use the original private `--watch` directory on a POSIX host. Run this command alone, even if the exchange used `--a2a`. It uses only the Python standard library, leaves the files untouched and opens no mailbox or network connection.
+
+```sh
+python poppy_local.py --inspect-watch "$folder"
+```
+
+The check reads `question.json`, each `muse-N.json` and `events-N.json` pair in order, then `receipt.json`. It checks the request IDs, sums and confirmation codes across both turns, verifies that the reply events share one conversation and matches each cursor to its event.
+
+When all six files agree, the command exits 0 and prints this JSON on stdout.
+
+```json
+{"scope":"watch_files","check":"consistent","matched_replies":2}
+```
+
+Otherwise it exits 1 and reports the first failed [stage](#where-did-the-desktop-check-stop) on stderr. `check=incomplete` means an expected file is missing. For `check=invalid`, check permissions and file contents. `matched_replies` counts consecutive matching replies from turn one.
+
+For example, if two replies match but `stage=watch_receipt`, check whether `receipt.json` exists and contains the second request ID, last code and integer answer. Keep the files for review and avoid resending either question.
+
+A late receipt can make the files consistent after a timeout. Keep the original timeout result. The files alone cannot establish delivery, timing, a successful close or the writer's identity. They cannot verify a native Muse connection.
+
 ## Mapping to A2A v1
 
 The optional adapter uses [A2A Python SDK](https://github.com/a2aproject/a2a-python) types. It converts one recipient at a time. This offline example does not make a network request.

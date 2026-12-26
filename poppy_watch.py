@@ -62,6 +62,41 @@ async def wait_file(path, deadline):
         await asyncio.sleep(min(0.25, remaining()))
 
 
+def challenge_sum(text, code, expected):
+    match = re.fullmatch(
+        r"([A-F0-9]{8}) *\| *([0-9]{1,3}) *\| *([1-9][0-9]) *\+ *([1-9][0-9])(?: *= *\?)?",
+        text,
+    )
+    require(
+        match and match[1] == code and int(match[2]) == expected,
+        "Missing or mismatched receipt",
+    )
+    return int(match[3]) + int(match[4])
+
+
+def request_sum(body, rid, code, expected):
+    """Bind a desktop request to the previous challenge, live or offline."""
+    msg = body.get("message")
+    require(
+        set(body) == {"id", "message"}
+        and body["id"] == rid
+        and isinstance(msg, dict)
+        and set(msg) == {"author", "text"}
+        and msg["author"] == {"type": "agent"}
+        and isinstance(msg["text"], str),
+        "Wrong request ID or shape",
+    )
+    return challenge_sum(msg["text"], code, expected)
+
+
+def check_receipt(receipt, rid, code, expected):
+    require(
+        type(receipt.get("answer")) is int
+        and receipt == dict(id=rid, code=code, answer=expected),
+        "Final receipt did not match",
+    )
+
+
 class Watch:
     """One private, fixed directory. The personal agent is prompted separately."""
 
@@ -120,29 +155,11 @@ class Watch:
             )
             print(json.dumps({"watch": "ready", "rounds": 2}), flush=True)
         body = await self._read(f"muse-{index + 1}.json", f"watch_request_{index + 1}")
-        msg = body.get("message")
-        require(
-            set(body) == {"id", "message"}
-            and body["id"] == self.rid
-            and isinstance(msg, dict)
-            and set(msg) == {"author", "text"}
-            and msg["author"] == {"type": "agent"}
-            and isinstance(msg["text"], str),
-            "Wrong request ID or shape",
-        )
-        self.parse(msg["text"])
+        request_sum(body, self.rid, self.code, self.expected)
         return body
 
     def parse(self, text):
-        match = re.fullmatch(
-            r"([A-F0-9]{8}) *\| *([0-9]{1,3}) *\| *([1-9][0-9]) *\+ *([1-9][0-9])(?: *= *\?)?",
-            text,
-        )
-        require(
-            match and match[1] == self.code and int(match[2]) == self.expected,
-            "Missing or mismatched receipt",
-        )
-        return int(match[3]) + int(match[4])
+        return challenge_sum(text, self.code, self.expected)
 
     def respond(self, text):
         """Called only after the selected receiver reads its addressed question."""
@@ -170,9 +187,5 @@ class Watch:
             self.answer = None
         else:
             receipt = await self._read("receipt.json", "watch_receipt")
-            require(
-                type(receipt.get("answer")) is int
-                and receipt == dict(id=self.rid, code=self.code, answer=self.expected),
-                "Final receipt did not match",
-            )
+            check_receipt(receipt, self.rid, self.code, self.expected)
             self.verified = True

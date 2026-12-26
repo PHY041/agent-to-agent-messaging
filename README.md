@@ -165,6 +165,8 @@ A one-time Muse scheduled task woke up and completed [two file-based exchanges](
 
 If `--watch` times out, [check `stage` and `published_replies`](docs/adapters.md#where-did-the-desktop-check-stop) before resending. Both reply files may already exist while the responder is waiting for the final receipt.
 
+**Lost the terminal output?** Run [`python poppy_local.py --inspect-watch "$folder"`](docs/adapters.md#how-can-i-check-the-files-after-the-listener-exits) to check both replies against their requests and the final receipt offline. This read-only check sends nothing. A matching receipt may have arrived after the deadline.
+
 ## Which agents can participate?
 
 | Access the agent already has | Route | What is implemented |

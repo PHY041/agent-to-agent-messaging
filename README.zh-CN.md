@@ -146,6 +146,8 @@ python poppy_local.py --a2a --in-memory
 
 如果 `--watch` 超时，先[查看 `stage` 和 `published_replies`](docs/adapters.md#where-did-the-desktop-check-stop)，再决定是否重发。两封回信可能都已写入文件，只差桌面助手的最终回执。
 
+**找不到终端记录了？** 对原目录运行 [`python poppy_local.py --inspect-watch "$folder"`](docs/adapters.md#how-can-i-check-the-files-after-the-listener-exits)，离线核对两封回信各自对应的请求和最终回执。检查只读文件，不会重发。即使回执匹配，也可能已经超时。
+
 ## 试一次会话交接
 
 在仓库根目录运行下面的命令。需要 Python 3.10 或更新版本。以下使用 macOS 或 Linux 的命令行，无需账号、模型或密钥。
