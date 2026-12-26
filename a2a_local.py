@@ -1,8 +1,9 @@
-"""Run two disposable local A2A 1.0 agents, then close both listeners."""
+"""Run two disposable A2A 1.0 agents over loopback or in memory."""
 
 import argparse
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
 import json
 from pathlib import Path
 import secrets
@@ -36,10 +37,8 @@ EXAMPLES = {
 }
 
 
-@asynccontextmanager
-async def listening(agent, pair, token, *, skill=None):
+def _agent_service(agent, pair, port, token, *, skill=None):
     """Serve a demo skill or an explicit (id, description, receive) for this pair."""
-    import uvicorn
     from a2a_service import service
 
     if skill is None:
@@ -53,10 +52,17 @@ async def listening(agent, pair, token, *, skill=None):
     async def respond(message):
         return await asyncio.to_thread(receive, pair, message)
 
+    return service(port, token, agent, skill_id, description, respond)
+
+
+@asynccontextmanager
+async def listening(agent, pair, token, *, skill=None):
+    import uvicorn
+
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-        async with service(port, token, agent, skill_id, description, respond) as app:
+        async with _agent_service(agent, pair, port, token, skill=skill) as app:
             config = uvicorn.Config(
                 app,
                 host="127.0.0.1",
@@ -81,10 +87,10 @@ async def listening(agent, pair, token, *, skill=None):
                 await asyncio.wait_for(serving, 5)
 
 
-async def exchange(pair, port, token):
+async def exchange(pair, port, token, *, transport=None):
     from a2a_peer import peer_client, send
 
-    async with peer_client(port, token) as (card, client):
+    async with peer_client(port, token, transport=transport) as (card, client):
         skill = card.skills[0].id
         require(
             card.name == pair.peer and skill in EXAMPLES, "Unexpected agent or skill"
@@ -187,39 +193,46 @@ async def confirm_imports(*workers):
         raise WorkerImportError(missing)
 
 
-async def worker():
+def _mail_pair(db, pairing):
     from a2a_mail import MailPair
 
-    pairing = await read_control()
     agent = pairing["name"]
     require(agent in SKILLS, "Unknown demo agent")
     (peer,) = set(SKILLS) - {agent}
+    mailbox(db, "create", "demo", agent, peer)
+    return MailPair(
+        db,
+        "demo",
+        agent,
+        peer,
+        pairing["scope"],
+        incoming_context=pairing["incoming_context"],
+    )
+
+
+def _stored(pair):
+    # Both directions have finished. Check the receiver's store for replays too.
+    rows = pair.local("thread", pair.room)["messages"]
+    require(
+        len(rows) == 4 and sum(m["reply_to"] is None for m in rows) == 2,
+        "Unexpected number of stored messages",
+    )
+    return len(rows)
+
+
+async def worker():
+    pairing = await read_control()
     token = secrets.token_urlsafe(32)
     with tempfile.TemporaryDirectory() as folder:
-        db = Path(folder) / "agent.db"
-        mailbox(db, "create", "demo", agent, peer)
-        pair = MailPair(
-            db,
-            "demo",
-            agent,
-            peer,
-            pairing["scope"],
-            incoming_context=pairing["incoming_context"],
-        )
-        async with listening(agent, pair, token) as port:
+        pair = _mail_pair(Path(folder) / "agent.db", pairing)
+        async with listening(pair.role, pair, token) as port:
             # Private parent-child pipe only. No token in argv, card, logs or report.
             print(json.dumps(dict(port=port, token=token)), flush=True)
             bootstrap = await read_control()
             report = await exchange(pair, **bootstrap)
             print(json.dumps(report), flush=True)
             require(await read_control() == {"finish": True}, "Expected shutdown")
-        # Both directions have finished. Check the receiver's store for replays too.
-        rows = pair.local("thread", pair.room)["messages"]
-        require(
-            len(rows) == 4 and sum(m["reply_to"] is None for m in rows) == 2,
-            "Unexpected number of stored messages",
-        )
-        print(json.dumps({"stored": len(rows)}), flush=True)
+        print(json.dumps({"stored": _stored(pair)}), flush=True)
 
 
 @asynccontextmanager
@@ -263,28 +276,31 @@ async def command(proc, request):
     return response
 
 
-async def run_pair(root):
+def _pairings():
     from a2a_wire import peer_context
 
     # Pair each private mailbox scope with its peer's public context before
     # starting either agent. Never trust the first message to choose a context.
     scopes = {name: uuid4() for name in SKILLS}
 
-    def pairing(name, peer):
-        return dict(
+    left, right = SKILLS
+    return [
+        dict(
             name=name,
             scope=str(scopes[name]),
             incoming_context=str(peer_context(scopes[peer], name)),
         )
+        for name, peer in ((left, right), (right, left))
+    ]
 
+
+async def run_pair(root):
+    first, second = _pairings()
     async with AsyncExitStack() as stack:
         a, b = [await stack.enter_async_context(child(root / name)) for name in SKILLS]
         require(a.pid != b.pid, "Expected separate agent processes")
         await confirm_imports(a, b)
-        left, right = await asyncio.gather(
-            command(a, pairing("Counter", "Sorter")),
-            command(b, pairing("Sorter", "Counter")),
-        )
+        left, right = await asyncio.gather(command(a, first), command(b, second))
         require(left["port"] != right["port"], "Expected distinct listeners")
         results = await asyncio.gather(command(a, right), command(b, left))
         counts = await asyncio.gather(
@@ -304,29 +320,77 @@ async def run_pair(root):
     )
 
 
-def check():
+async def run_in_memory(root):
+    """Route both Agent Card discovery and SendMessage to the paired ASGI app."""
+    import httpx
+
+    pairs = []
+    endpoints = {}
+    async with AsyncExitStack() as stack:
+        # These ports distinguish card URLs only. No socket is bound.
+        for port, pairing in enumerate(_pairings(), start=50123):
+            name = pairing["name"]
+            pair = _mail_pair(root / f"{name}.db", pairing)
+            pairs.append(pair)
+            token = secrets.token_urlsafe(32)
+            app = await stack.enter_async_context(
+                _agent_service(name, pair, port, token)
+            )
+            endpoints[name] = dict(
+                port=port, token=token, transport=httpx.ASGITransport(app=app)
+            )
+
+        # Let both exchanges finish before closing either service on error.
+        results = await asyncio.gather(
+            *(exchange(pair, **endpoints[pair.peer]) for pair in pairs),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+    return dict(
+        protocol="A2A 1.0",
+        transport="JSONRPC",
+        http_transport="asgi",
+        processes=1,
+        listeners_opened=False,
+        exchanges=results,
+        mailbox_rows=[_stored(pair) for pair in pairs],
+    )
+
+
+def check(*, in_memory=False):
+    run = run_in_memory if in_memory else run_pair
     with tempfile.TemporaryDirectory(prefix="a2a-check-") as tmp:
-        return asyncio.run(asyncio.wait_for(run_pair(Path(tmp).resolve()), 60))
+        return asyncio.run(asyncio.wait_for(run(Path(tmp).resolve()), 60))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--check-deps",
         action="store_true",
         help="Check adapter imports and exit without starting either agent.",
     )
+    mode.add_argument(
+        "--in-memory",
+        action="store_true",
+        help="Run both agents in one process without listeners, using temporary SQLite files.",
+    )
     args = parser.parse_args(argv)
-    A2A.check_imports(only=args.check_deps)
+    demo = replace(A2A, command=A2A.command + " --in-memory") if args.in_memory else A2A
+    demo.check_imports(only=args.check_deps)
     if args.check_deps:
         A2A.report_imports()
         return
     try:
-        print(json.dumps(check(), ensure_ascii=False))
+        print(json.dumps(check(in_memory=args.in_memory), ensure_ascii=False))
     except WorkerImportError as exc:
         sys.exit(exc.report())
     except Exception:
-        sys.exit(A2A.run_error())
+        sys.exit(demo.run_error(in_memory=args.in_memory))
 
 
 if __name__ == "__main__":

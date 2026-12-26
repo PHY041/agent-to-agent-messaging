@@ -90,18 +90,20 @@ python -m pip install -r requirements-a2a.txt
 python a2a_local.py
 ```
 
+**环境禁止监听端口，怎么测试双向收发？** 把第二行换成 `python a2a_local.py --in-memory`。两个助手在[同一进程内](docs/adapters.md#can-i-test-two-a2a-agents-without-opening-a-port)互相发现、收发和重试，各用一个临时 SQLite 文件。检查 `listeners_opened` 为 `false`、`mailbox_rows` 为 `[4, 4]`。
+
 **能先检查依赖，不开端口吗？** 运行 `python a2a_local.py --check-deps`。要检查 Poppy 转 A2A，运行 `python poppy_local.py --a2a --check-deps`。`imports_ok` 表示当前解释器能导入所需模块。缺包时，标准错误里的 `setup` 和 `retry` 会给出对应的安装与复测命令。[区分缺包、导入失败和运行失败](docs/adapters.md#how-can-i-check-adapter-imports-without-opening-a-port)。
 
 **为什么预检成功，A2A 仍然启动失败？** 两个工作进程都会忽略 `PYTHONPATH` 和用户级安装包。如果看到 `stage=worker_imports`，运行 `python -E -s a2a_local.py --check-deps` [按工作进程参数复测](docs/adapters.md#why-can-the-a2a-launcher-find-the-sdk-when-a-worker-cannot)。两个进程都通过检查后，才会创建信箱并监听端口。
 
-启动器创建两个独立进程，各有自己的临时 HOME、SQLite 信箱和回环端口。双方预先配对，各自访问对方的 `/.well-known/agent-card.json`，根据卡片公布的技能选择请求。测试使用固定的文本处理逻辑，无需模型或账号。
+默认情况下，启动器创建两个独立进程，各有自己的临时 HOME、SQLite 信箱和回环端口。双方预先配对，各自访问对方的 `/.well-known/agent-card.json`，根据卡片公布的技能选择请求。测试使用固定的文本处理逻辑，无需模型或账号。
 
 | 发起方 | 发现的技能 | 发出的文本 | 收到的回复 |
 | --- | --- | --- | --- |
 | Counter | Sorter 的排序功能 | `pear apple lime` | `apple lime pear` |
 | Sorter | Counter 的计数功能 | `one small blue planet` | `4` |
 
-双方都在写入第一份回信前重发原请求。查看输出中的 `exchanges`，每条记录的 `reply_to` 应等于本端 `local_id`，状态为 `answered`，重试结果为 `deduplicated`。每个库只保留两问两答。退出时关闭两个临时端口并移除测试库，不会接入个人信箱。
+双方都在写入第一份回信前重发原请求。查看输出中的 `exchanges`，每条记录的 `reply_to` 应等于本端 `local_id`，状态为 `answered`，重试结果为 `deduplicated`。每个库只保留两问两答。退出时移除测试库，回环模式还会关闭两个临时端口。两种模式都不会接入个人信箱。
 
 **重试到了另一个进程，会再算一遍吗？** 同一 `MailPair` 实例会合并相同编号和正文的请求。在 macOS 和 Linux 上，使用同一本机信箱路径的其他进程最多等 4 秒，拿到处理权后先核对已存回信。超时就停止本次重试，其他问题仍可同时处理。若首个进程在存信前退出，重试可以重新计算。[离线复测并发重试和异常退出恢复](docs/adapters.md#what-if-an-a2a-retry-arrives-while-the-skill-is-running)。
 

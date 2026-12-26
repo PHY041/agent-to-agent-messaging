@@ -469,7 +469,7 @@ The [import check](../adapter_check.py) loads the selected adapters in the curre
 | `adapter_import_failed` | A module failed to load or its installation could not be inspected. Check for incompatible packages, missing transitive dependencies or local files shadowing installed modules. Try the listed setup in a clean environment. |
 | `adapter_run_failed` | The launcher passed its import check. For a synthetic Poppy run, [look up the failed stage](#where-did-the-poppy-to-a2a-demo-stop). If no stage is available, follow the mode-specific hint. |
 
-Setup failures exit with status 1 and `check=not_run`. The commands are suggestions. Nothing is installed automatically. An import-only retry keeps `--check-deps`. For `--watch` or `--exchange`, the suggested retry runs the synthetic demo and leaves out private paths. Review the exchange state separately before resuming a file session.
+Setup failures exit with status 1 and `check=not_run`. The commands are suggestions. Nothing is installed automatically. The retry keeps `--check-deps` or `--in-memory` when selected. For `--watch` or `--exchange`, the suggested retry runs the synthetic demo and leaves out private paths. Review the exchange state separately before resuming a file session.
 
 ### Why can the A2A launcher find the SDK when a worker cannot?
 
@@ -566,6 +566,25 @@ Run `python a2a_local.py` with [the optional HTTP dependencies](../requirements-
 **Pair-specific conventions.** The two endpoints agree on client-supplied UUID contexts and a deterministic reply identifier derived from the request message ID. These are local choices. The A2A standard permits other identifier schemes. Preserve the private scope, expected incoming context, role mapping and mailbox together when reopening a pair. SQLite IDs are local to one database. Only the wire identifiers travel with the text.
 
 This example covers one printable text part and a direct reply. It does not provide open-ended peer search, interoperation with arbitrary A2A clients, streaming, push notifications, remote task persistence, TLS or long-lived credentials. Use only pure skills and keep the demo on loopback. See [the limits of concurrent retry handling](#what-if-an-a2a-retry-arrives-while-the-skill-is-running).
+
+## Can I test two A2A agents without opening a port?
+
+With the same [A2A dependencies](../requirements-a2a.txt), run this from the checkout.
+
+```sh
+python a2a_local.py --in-memory
+```
+
+Counter and Sorter share one process. The A2A SDK uses HTTPX's ASGI transport to fetch each Agent Card and send each authenticated JSON-RPC request twice. The demo opens no listeners and never falls back to network access. Each agent still stores its messages in a separate temporary SQLite file on disk. The mailbox CLI runs in short-lived subprocesses.
+
+| Inspect the JSON | Expected result |
+| --- | --- |
+| `protocol`, `transport`, `http_transport` | `"A2A 1.0"`, `"JSONRPC"`, `"asgi"` |
+| `processes`, `listeners_opened` | `1`, `false` |
+| `exchanges` | Two directions. Each `reply_to` equals its `local_id`, `status` is `"answered"` and `retry` is `"deduplicated"`. |
+| `mailbox_rows` | `[4, 4]` means two questions and two replies per mailbox. |
+
+Use `--check-deps` separately for imports alone. Omit both flags to test worker isolation and loopback networking.
 
 ## Paired Poppy text conversations
 

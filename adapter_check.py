@@ -140,6 +140,10 @@ class Demo:
             hint = "Check the in-memory adapter dependencies and temporary directory access."
         else:
             hint = "Check loopback access and the Python environment used by the demo."
+            if self is A2A:
+                hint += (
+                    " To test without listeners, run python a2a_local.py --in-memory."
+                )
         return json.dumps(dict(report, hint=hint))
 
 

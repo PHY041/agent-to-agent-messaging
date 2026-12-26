@@ -1,4 +1,4 @@
-# Optional loopback demo. No model or MCP dependency.
+# Optional loopback and in-process demos. No model or MCP dependency.
 a2a-sdk[http-server]==1.4.1
 httpx==0.29.0
 starlette==1.11.2
