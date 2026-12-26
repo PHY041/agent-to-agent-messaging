@@ -404,6 +404,14 @@ def cli():
                 "Omit --replies-to, --only and --ids.",
             )
             cmd.add_argument(
+                "--replies-from",
+                action=_SingleSelector,
+                hint="Choose one original recipient or omit --replies-from to read all replies.",
+                metavar="ROLE",
+                help="With --replies-to or --replies-to-key, read or wait for direct "
+                "replies from one recipient. Keep a separate cursor for each recipient.",
+            )
+            cmd.add_argument(
                 "--wait",
                 action=_SingleSelector,
                 hint="Choose one deadline for this read.",
@@ -743,7 +751,10 @@ def read_messages(db, args):
     ids = getattr(args, "ids", None) if inbox else None
     replies_to = getattr(args, "replies_to", None) if inbox else None
     key = getattr(args, "replies_to_key", None) if inbox else None
+    responder = getattr(args, "replies_from", None) if inbox else None
     limit = getattr(args, "limit", None) if inbox else None
+    if responder is not None:
+        require(replies_to is not None or key is not None, "Choose a parent message")
     _check_page(after, limit)
     if limit is not None:
         require(only is None and ids is None, "Omit --limit for an exact selection")
@@ -782,6 +793,16 @@ def read_messages(db, args):
     if replies_to is not None:
         require(only is None and ids is None, "Omit --only and --ids with --replies-to")
         parent_filter, parent_args = "AND m.reply_to=?", (replies_to,)
+        if responder is not None:
+            # Room membership alone does not mean this role got the question.
+            # Check the delivery in every snapshot, before reading any bodies.
+            addressed = db.execute(
+                "SELECT 1 FROM deliveries WHERE message=? AND role=?",
+                (replies_to, responder),
+            ).fetchone()
+            require(addressed, "The selected role did not receive this message")
+            parent_filter += " AND m.source=?"
+            parent_args += (responder,)
         after = max(after, replies_to)
         if limit is None:
             limit = 20
@@ -1188,14 +1209,18 @@ def _wait_for_replies(args):
 
 def run_mailbox_command(args):
     wait = getattr(args, "wait", None)
-    if wait is not None:
+    responder = getattr(args, "replies_from", None)
+    if responder is not None:
+        name(responder)
+    if wait is not None or responder is not None:
+        option = "--replies-from" if responder is not None else "--wait"
         require(
             args.action == "inbox"
             and (args.replies_to is None) != (args.replies_to_key is None)
             and args.only is None
             and args.ids is None
             and not args.unanswered,
-            "Use --wait with just one of --replies-to and --replies-to-key",
+            f"Use {option} with just one of --replies-to and --replies-to-key",
         )
         _check_page(args.after or 0, args.limit)
         if args.replies_to is not None:
@@ -1205,6 +1230,7 @@ def run_mailbox_command(args):
             return handle(db, args)
     if (
         wait is not None
+        or responder is not None
         or args.action in ("lookup", "lookup-many")
         or getattr(args, "replies_to_key", None) is not None
     ):

@@ -21,7 +21,7 @@ class ReplyWaitTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.db = Path(temp.name) / "review.db"
-        self.call("create review lead dev")
+        self.call("create review lead dev docs")
         self.call(self.question, "Ready?")
 
     def invoke(self, command):
@@ -83,6 +83,87 @@ class ReplyWaitTest(unittest.TestCase):
         self.assertEqual(
             [row["recipients"]["lead"] for row in statuses],
             ["pending", "acknowledged", "pending", "pending"],
+        )
+
+    def test_replies_from_scopes_the_wait_page_and_lookahead(self):
+        self.call("send review --from lead --to dev docs --key group", "Ready?")
+        query = f"{self.inbox} --replies-to-key group --replies-from docs --limit 1"
+        self.assertEqual(self.call(query)["messages"], [])
+
+        def publish(_):
+            if pause.call_count == 1:
+                self.call("reply review 2 --as dev --key start", "Started")
+                # A reader filtering in Python would fail to decode this other reply.
+                with closing(sqlite3.connect(self.db)) as db, db:
+                    db.execute(
+                        "UPDATE messages SET body=CAST(x'FF' AS TEXT) WHERE id=3"
+                    )
+                return
+            self.assertEqual(pause.call_count, 2)
+            self.call("reply review 2 --as docs --key ready", "Ready")
+            self.call("ack review 4 --as lead")
+            self.call("reply review 2 --as docs --key note", "Details")
+            self.call("reply review 2 --as dev --key done", "Done")
+
+        with patch("link.sleep", side_effect=publish) as pause:
+            first = self.call(query + " --wait 30")
+        self.assertEqual(pause.call_count, 2)
+        self.assertEqual(first, dict(self.call(f"{self.inbox} --only 4"), next_after=4))
+        tail = self.call(
+            f"{self.inbox} --replies-to 2 --replies-from docs --after 4 --limit 1"
+        )
+        self.assertEqual(tail, self.call(f"{self.inbox} --only 5"))
+        for mid, state in (
+            (3, "pending"),
+            (4, "acknowledged"),
+            (5, "pending"),
+            (6, "pending"),
+        ):
+            self.assertEqual(
+                self.call(f"status review {mid}")["recipients"]["lead"], state
+            )
+
+    def test_replies_from_requires_the_sender_and_an_addressed_recipient(self):
+        self.call("send review --from dev --to docs --key private-key", "Other mailbox")
+        statements = []
+        connect = sqlite3.connect
+
+        def trace(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(statements.append)
+            return db
+
+        with (
+            patch("link.sleep", side_effect=AssertionError),
+            patch("sqlite3.connect", side_effect=trace),
+        ):
+            for parent in (
+                "--replies-to 1",
+                "--replies-to-key original --wait 1",
+                "--replies-to 2",
+            ):
+                self.assert_failure(
+                    f"{parent} --replies-from docs", "lookup_unavailable"
+                )
+            self.assert_failure(
+                "--replies-to-key private-key --replies-from docs --wait 1",
+                "lookup_not_found",
+            )
+        self.assertFalse(any("body" in sql.lower() for sql in statements))
+
+    def test_replies_from_requires_one_parent_and_one_role(self):
+        parent = "--replies-to 1"
+        for options in (
+            "",
+            f"{parent} --replies-to-key original",
+            f"{parent} --only 1",
+            f"{parent} --ids 1",
+            f"{parent} --unanswered",
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.call(f"{self.inbox} {options} --replies-from dev")
+        self.assert_failure(
+            f"{parent} --replies-from dev --replies-from docs", "repeated_selector"
         )
 
     def test_timeout_leaves_late_reply_for_the_same_query(self):
@@ -157,7 +238,7 @@ class ReplyWaitTest(unittest.TestCase):
         def replace(_):
             self.db.rename(saved)
             if recreate:
-                self.call("create review lead dev")
+                self.call("create review lead dev docs")
                 self.call(self.question, "Different question")
                 self.call(f"{self.reply} found", "Other mailbox")
 
