@@ -129,6 +129,7 @@ def verify_runtime(python: str, access: str) -> None:
     expected = dict(
         inbox="verified",
         unanswered="verified",
+        pending_replies="verified",
         recipient_wait="verified",
         replies_to="advertised",
         replies_to_key="advertised",
@@ -305,9 +306,10 @@ async def _check_reader_tools(session, expected, progress):
     require(own.get("default") is False, "Recipient selection must be opt-in")
     progress.stage = "key_schema"
     _check_key_schema(schemas["status"])
-    progress.stage = "unanswered_schema"
-    unanswered = _optional_field(schemas["inbox"], "unanswered", "boolean")
-    require(unanswered.get("default") is False, "Inbox filtering must be opt-in")
+    for field in ("unanswered", "pending_replies"):
+        progress.stage = field + "_schema"
+        flag = _optional_field(schemas["inbox"], field, "boolean")
+        require(flag.get("default") is False, "Inbox filtering must be opt-in")
     progress.stage = "recipient_wait_schema"
     author = _optional_field(schemas["inbox"], "replies_from", "string")
     wait = _optional_field(schemas["inbox"], "wait", "integer")
@@ -466,16 +468,65 @@ async def _check_recipient_wait(session, access, local):
 
     text = "Docs ready"
     last = await answer("docs", text)
-    expected = _reader_page(
-        access, dict(id=last, source="docs", to=["reader"], text=text, reply_to=parent)
-    )
+    pending = dict(id=last, source="docs", to=["reader"], text=text, reply_to=parent)
+    expected = _reader_page(access, pending)
     for selector in (dict(replies_to=parent), dict(replies_to_key="review")):
         page = await call(session, "inbox", **selector, **selection, wait=2)
         require(_same_json(page, expected), "Unexpected recipient reply")
     for mid in (first, last):
         stored = await asyncio.to_thread(local, "status", "demo", str(mid))
-        pending = dict(id=mid, recipients={"reader": "pending"})
-        require(_same_json(stored, pending), "Recipient wait changed a receipt")
+        receipt = dict(id=mid, recipients={"reader": "pending"})
+        require(_same_json(stored, receipt), "Recipient wait changed a receipt")
+    return first, pending
+
+
+async def _check_pending_replies(session, access, local, first, pending):
+    """Simulate another session handling two replies from a saved list."""
+    # Only the temporary CLI writes, including when the MCP reader is read-only.
+    update = await asyncio.to_thread(
+        local,
+        "reply",
+        "demo",
+        str(pending["reply_to"]),
+        "--as",
+        "dev",
+        "--key",
+        "update",
+        body="Tests ready",
+    )
+    last = update["id"]
+    ids = [last, pending["id"], first]
+    await asyncio.to_thread(local, "ack", "demo", str(first), "--as", "reader")
+    followup = await asyncio.to_thread(
+        local,
+        "reply",
+        "demo",
+        str(last),
+        "--as",
+        "reader",
+        "--key",
+        "follow-up",
+        body="Which tests?",
+    )
+    page = await call(session, "inbox", only=ids, pending_replies=True)
+    expected = dict(_reader_page(access, pending), handled_ids=[last, first])
+    require(_same_json(page, expected), "Unexpected pending replies")
+
+    # A correct-looking response can still hide a write. Check the stored
+    # receipts and the exact follow-up independently of the MCP server.
+    stored = await asyncio.to_thread(
+        local, "statuses", "demo", *map(str, ids), "--as", "reader", "--own-replies"
+    )
+
+    def receipt(mid, state, replies):
+        return dict(id=mid, recipients={"reader": state}, reply_ids={"reader": replies})
+
+    receipts = [
+        receipt(last, "answered", [followup["id"]]),
+        receipt(pending["id"], "pending", []),
+        receipt(first, "acknowledged", []),
+    ]
+    require(_same_json(stored, dict(statuses=receipts)), "Reply receipts changed")
 
 
 async def round_trip(root, access, progress=None):
@@ -560,11 +611,14 @@ async def round_trip(root, access, progress=None):
             "Handoff receipts changed",
         )
         progress.stage = "recipient_wait"
-        await _check_recipient_wait(reader, access, local)
+        first_id, pending = await _check_recipient_wait(reader, access, local)
+        progress.stage = "pending_replies"
+        await _check_pending_replies(reader, access, local, first_id, pending)
         report = dict(
             tools=names,
             inbox="verified",
             unanswered="verified",
+            pending_replies="verified",
             recipient_wait="verified",
             replies_to="advertised",
             replies_to_key="advertised",
@@ -739,6 +793,8 @@ class CheckFailed(ValueError):
         "reply_schema": "Use matching mailbox_mcp.py and link.py files. Check that inbox lists optional replies_to (integer) and replies_to_key (string).",
         "unanswered_schema": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check that inbox lists unanswered as an optional boolean with default false.",
         "unanswered": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check that inbox(only=..., unanswered=true) skips answered questions, returns their IDs in answered_ids and leaves receipts unchanged.",
+        "pending_replies_schema": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check that inbox lists pending_replies as an optional boolean with default false.",
+        "pending_replies": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check that inbox --pending-replies returns only pending replies, lists acknowledged and answered IDs in handled_ids and leaves receipts unchanged.",
         "recipient_wait_schema": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check that inbox lists optional replies_from (1-64 characters) and wait (1-240 whole seconds).",
         "recipient_wait": "Use matching mailbox_mcp.py, mail_check.py and link.py files. With replies_from and wait, expect reply_timeout until that recipient answers. Check both question ID and retry key and leave receipts unchanged.",
         "key_schema": "Use matching mailbox_mcp.py and link.py files. Check that status lists optional keys for 1-100 distinct strings of 1-128 characters.",

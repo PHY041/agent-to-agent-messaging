@@ -43,7 +43,7 @@ python -m pip install -r requirements-mcp.txt
 python link.py check --reply-only
 ```
 
-**接手时能跳过同一角色在别处已回复的问题吗？** 运行 `python link.py check`。如果 `independent_mcp.unanswered` 为 `verified`，说明[按交接清单取信](docs/adapters.md#how-do-i-recheck-questions-after-a-handoff)时，待答原信返回正文，已答原信只返回编号，两封信的收件状态都没变。
+**接手时能跳过同一角色在别处已处理的消息吗？** 运行 `python link.py check`。查看 `independent_mcp` 下的 [`unanswered`（原信）](docs/adapters.md#how-do-i-recheck-questions-after-a-handoff)和 [`pending_replies`（回信）](docs/adapters.md#how-do-i-recheck-replies-after-a-handoff)。两项均为 `verified`，说明已答的原信、已确认或已跟进的回信只返回编号，读取前后回执不变。
 
 **MCP 和文件助手同时替同一个角色回信，会发两遍吗？** 在 MCP 的 `reply` 里加 [`"if_unanswered": true`](docs/adapters.md#what-if-two-clients-answer-for-the-same-role)，文件端用 `collect --wait 30`。双方都启用后，同一角色对同一封原信只写入第一封答复。同键同内容重试仍能找回原编号。运行 `python link.py check --reply-only`，看到 `independent_mcp.if_unanswered` 为 `verified` 就说明临时信箱通过了 MCP 检查。
 
@@ -53,7 +53,7 @@ python link.py check --reply-only
 
 **新会话能只取回指定问题的答复吗？** 运行 `python link.py check --write`。发件人以只读权限重新接入临时信箱，[按原信编号和重试键分别查收](docs/adapters.md#how-do-i-recover-a-reply-after-acknowledging-it)。查看 `independent_mcp` 下的 `reply_filter`、`reply_key_filter` 和 `status_keys`。最后一项为 `verified` 表示批量按键找回了两封答复，包括一封已确认的回信，且没有混入另一角色发的通知。
 
-**自检失败，先查哪一步？** 看标准错误里的 [`stage` 和 `hint`](docs/adapters.md#why-did-the-mcp-check-stop)。停在 `open_session` 时先查当前 Python 环境。遇到 `retry_reply`，核对同键重试是否返回原回信编号。`reply_filter` 提示检查是否漏信或混入别的答复，`verify_receipts` 提示核对读取前后的收件状态。`connect --verify` 验证失败时不会输出配置。
+**自检失败，先查哪一步？** 看标准错误里的 [`stage` 和 `hint`](docs/adapters.md#why-did-the-mcp-check-stop)。停在 `open_session` 时先查当前 Python 环境。`pending_replies_schema` 提示核对服务声明的筛选参数，`pending_replies` 提示核对实际返回的回信和回执。两种情况都先按上文配齐同一版本的三个文件，以原权限重试。遇到 `retry_reply`，核对同键重试是否返回原回信编号。`connect --verify` 验证失败时不会输出配置。
 
 **发完回信却丢了返回结果，重试会重复发吗？** 在同一个虚拟环境运行 `python link.py check --write --batch`。[双请求演示](docs/adapters.md#recover-two-out-of-order-replies)丢弃一次回信和一次批量确认的返回结果，再从新会话重试。`batch_mcp.status_keys` 为 `verified` 表示两封已确认的乱序回信都能按键找回并对上原信。`duplicate_replies` 应为 0，夹在中间的通知仍为 `pending`。
 
@@ -204,7 +204,7 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 ## 为已有角色生成配置
 
-在装有 MCP 的同一个虚拟环境里，沿用上面的 `$db`。默认只校验库和成员并打印配置。加上 `--verify`，会用配置指定的 Python 和权限，在另一个临时信箱中实测收发能力。三种权限都会检查能否只等指定收件人回复。检查通过后才输出配置，内容包含本机绝对路径，请留在本地。两种方式都不会读取原信箱的消息、改动客户端或启动助手。
+在装有 MCP 的同一个虚拟环境里，沿用上面的 `$db`。默认只校验库和成员并打印配置。加上 `--verify`，会用配置指定的 Python 和权限，在另一个临时信箱中实测收发能力。三种权限都会检查能否只等指定收件人回复、跳过已处理的回信。检查通过后才输出配置，内容包含本机绝对路径，请留在本地。两种方式都不会读取原信箱的消息、改动客户端或启动助手。
 
 ```sh
 python link.py --db "$db" connect 发布 --as 复核 --reply-only --format acp --verify
