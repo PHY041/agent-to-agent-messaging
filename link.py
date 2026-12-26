@@ -235,7 +235,8 @@ def cli():
     resume_cmd.epilog = (
         "With --explain, copy the inbox command beside a recipient to wait up to "
         "30 seconds for their answer. The command for incoming questions skips "
-        "those you have answered. Each reply has its own read command. "
+        "those you have answered. Recheck pending replies together or read "
+        "individual replies from history. "
         "Reuse the same link.py --db PATH prefix."
     )
     for command in (demo, resume_cmd):
@@ -382,6 +383,12 @@ def cli():
                 action="store_true",
                 help="With --ids or --only, read original questions still awaiting "
                 "this role's reply. Return skipped IDs in answered_ids.",
+            )
+            cmd.add_argument(
+                "--pending-replies",
+                action="store_true",
+                help="With --ids or --only, read selected replies still pending for "
+                "this role. Return acknowledged or answered IDs in handled_ids.",
             )
             cmd.add_argument(
                 "--replies-to",
@@ -646,7 +653,8 @@ def explain_resume(view, language, *, reply_commands=False):
             f"  {label} | inbox {room} --as {role} --unanswered --ids {' '.join(map(str, ids))}"
         )
 
-    for row in section("replies", "收到的回信" if zh else "Replies to review"):
+    replies = section("replies", "收到的回信" if zh else "Replies to review")
+    for row in replies:
         mid, source, parent = row["id"], name(row["source"]), row["reply_to"]
         require(
             type(mid) is int and type(parent) is int and 0 < parent < mid <= MAX_ID,
@@ -658,6 +666,14 @@ def explain_resume(view, language, *, reply_commands=False):
         if reply_commands:
             detail += f" | inbox {room} --as {role} --only {mid}"
         lines.append(f"  #{mid}  {detail}")
+
+    if reply_commands and replies:
+        ids = [row["id"] for row in replies]
+        _validate_ids(ids)
+        label = "读取仍待处理的回信" if zh else "Read replies still pending review"
+        lines.append(
+            f"  {label} | inbox {room} --as {role} --pending-replies --ids {' '.join(map(str, ids))}"
+        )
 
     if "next_cursor" in view:
         label = "下一页" if zh else "Next page"
@@ -724,11 +740,13 @@ def _check_page(after, limit):
         require(type(limit) is int and 1 <= limit <= 100, "Use a limit from 1 to 100")
 
 
-def _unanswered_ids(db, room, role, ids):
+def _outstanding_ids(db, room, role, ids, *, replies):
     """Recheck the exact handoff selection before fetching any message text."""
     marks = id_placeholders(ids)
-    states = _addressed_states(db, room, ids, marks, role, originals=True)
-    # The first reply per question is enough to check its receipt, even for
+    states = _addressed_states(
+        db, room, ids, marks, role, kind="replies" if replies else "originals"
+    )
+    # The first response per selected message is enough to check its receipt, even for
     # a long discussion. Another recipient's reply never settles this role.
     first = dict(
         db.execute(
@@ -738,7 +756,7 @@ def _unanswered_ids(db, room, role, ids):
             (room, role, *ids),
         )
     )
-    pending, answered = [], []
+    pending, skipped = [], []
     for mid in ids:
         require(
             states[mid] in ("pending", "acknowledged", "answered")
@@ -746,8 +764,11 @@ def _unanswered_ids(db, room, role, ids):
             and (mid not in first or first[mid] > mid),
             "Inconsistent reply receipt",
         )
-        (answered if mid in first else pending).append(mid)
-    return pending, answered
+        # Acknowledging a reply removes it from resume. An acknowledged
+        # original still needs an answer, even after another recipient replied.
+        handled = states[mid] != "pending" if replies else mid in first
+        (skipped if handled else pending).append(mid)
+    return pending, skipped
 
 
 def read_messages(db, args):
@@ -767,20 +788,31 @@ def read_messages(db, args):
     if limit is not None:
         require(only is None and ids is None, "Omit --limit for an exact selection")
 
-    answered_ids = None
-    if inbox and getattr(args, "unanswered", False):
+    unanswered = getattr(args, "unanswered", False)
+    pending_replies = getattr(args, "pending_replies", False)
+    skipped = {}
+    if inbox and (unanswered or pending_replies):
+        require(not (unanswered and pending_replies), "Choose questions or replies")
         require(
             (only is not None) != (ids is not None)
             and args.after is None
             and replies_to is None
-            and key is None,
-            "Use --unanswered with --ids or --only for original questions",
+            and key is None
+            and getattr(args, "wait", None) is None,
+            "Use --pending-replies with --ids or --only for replies"
+            if pending_replies
+            else "Use --unanswered with --ids or --only for original questions",
         )
-        ids, answered_ids = _unanswered_ids(
-            db, args.room, role, [only] if only is not None else ids
+        ids, omitted = _outstanding_ids(
+            db,
+            args.room,
+            role,
+            [only] if only is not None else ids,
+            replies=pending_replies,
         )
+        skipped["handled_ids" if pending_replies else "answered_ids"] = omitted
         if not ids:
-            return dict(room=args.room, messages=[], answered_ids=answered_ids)
+            return dict(room=args.room, messages=[], **skipped)
         only = None
 
     # Scope both the page and its lookahead to the same parent. Check ownership
@@ -821,8 +853,8 @@ def read_messages(db, args):
         selector, positions = "= ?", (only,)
     elif ids is not None:
         marks = id_placeholders(ids)
-        # --unanswered already checked every delivery in this snapshot.
-        if answered_ids is None:
+        # The handoff filters already checked every delivery in this snapshot.
+        if not (unanswered or pending_replies):
             count = db.execute(
                 f"""SELECT count(*) FROM messages AS m
                     JOIN deliveries AS d ON d.message=m.id
@@ -866,9 +898,7 @@ def read_messages(db, args):
         by_id = {message["id"]: message for message in messages}
         require(len(by_id) == len(ids), "Message not in this inbox")
         messages = [by_id[mid] for mid in ids]
-    result = {"room": args.room, "messages": messages}
-    if answered_ids is not None:
-        result["answered_ids"] = answered_ids
+    result = {"room": args.room, "messages": messages, **skipped}
     if limit is not None and len(messages) == limit:
         # Check for another delivery in the same transaction without decoding
         # any body beyond the requested batch or advancing past unseen mail.
@@ -883,9 +913,18 @@ def read_messages(db, args):
     return result
 
 
-def _addressed_states(db, room, ids, marks, role, *, originals=False):
+def _addressed_states(db, room, ids, marks, role, *, kind=None):
     """Check the whole selection before reading any reply IDs in this snapshot."""
-    condition = "AND m.reply_to IS NULL" if originals else ""
+    condition = ""
+    if kind == "originals":
+        condition = "AND m.reply_to IS NULL"
+    elif kind == "replies":
+        condition = """AND m.reply_to > 0 AND m.reply_to < m.id AND EXISTS (
+            SELECT 1 FROM messages AS parent
+            JOIN deliveries AS sent ON sent.message=parent.id AND sent.role=m.source
+            WHERE parent.id=m.reply_to AND parent.room=m.room AND parent.source=d.role
+                AND sent.status='answered' AND m.source<>d.role
+        )"""
     states = dict(
         db.execute(
             f"""SELECT m.id, d.status FROM messages AS m
@@ -1227,13 +1266,18 @@ def run_mailbox_command(args):
             and (args.replies_to is None) != (args.replies_to_key is None)
             and args.only is None
             and args.ids is None
-            and not args.unanswered,
+            and not args.unanswered
+            and not getattr(args, "pending_replies", False),
             f"Use {option} with just one of --replies-to and --replies-to-key",
         )
         _check_page(args.after or 0, args.limit)
         if args.replies_to is not None:
             require(1 <= args.replies_to <= MAX_ID, "Invalid parent ID")
-    if getattr(args, "own_replies", False) or getattr(args, "unanswered", False):
+    if (
+        getattr(args, "own_replies", False)
+        or getattr(args, "unanswered", False)
+        or getattr(args, "pending_replies", False)
+    ):
         with read_snapshot(args.db) as db:
             return handle(db, args)
     if (

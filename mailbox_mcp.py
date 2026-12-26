@@ -165,23 +165,24 @@ def valid_lookup_batch(data, count, members, role, details):
     return True
 
 
-def valid_unanswered(page, ids, room, role, members):
-    """Both lists must partition the requested originals in request order."""
-    if not isinstance(page, dict) or set(page) != {"room", "messages", "answered_ids"}:
+def valid_recheck(page, ids, room, role, members, *, pending_replies):
+    """Returned messages and skipped IDs must partition this selection in order."""
+    field = "handled_ids" if pending_replies else "answered_ids"
+    if not isinstance(page, dict) or set(page) != {"room", "messages", field}:
         return False
-    rows, answered = page["messages"], page["answered_ids"]
+    rows, skipped = page["messages"], page[field]
     if not (
         page["room"] == room
         and isinstance(rows, list)
-        and isinstance(answered, list)
-        and len(rows) + len(answered) == len(ids)
-        and all(type(mid) is int for mid in answered)
+        and isinstance(skipped, list)
+        and len(rows) + len(skipped) == len(ids)
+        and all(type(mid) is int for mid in skipped)
     ):
         return False
-    skipped = set(answered)
-    if answered != [mid for mid in ids if mid in skipped]:
+    omitted = set(skipped)
+    if skipped != [mid for mid in ids if mid in omitted]:
         return False
-    expected = [mid for mid in ids if mid not in skipped]
+    expected = [mid for mid in ids if mid not in omitted]
     roster = set(members)
     for row, mid in zip(rows, expected, strict=True):
         if not isinstance(row, dict) or set(row) != {
@@ -193,10 +194,21 @@ def valid_unanswered(page, ids, room, role, members):
         }:
             return False
         source, targets, text = row["source"], row["to"], row["text"]
+        parent = row["reply_to"]
+        if pending_replies:
+            # A parent sent by this role cannot also be in its own inbox.
+            if not (
+                type(parent) is int
+                and 0 < parent < mid
+                and parent not in ids
+                and targets == [role]
+            ):
+                return False
+        elif parent is not None:
+            return False
         if not (
             type(row["id"]) is int
             and row["id"] == mid
-            and row["reply_to"] is None
             and isinstance(source, str)
             and source in roster
             and isinstance(targets, list)
@@ -318,6 +330,7 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         The limit applies to each list. Pass next_cursor as cursor to continue.
         Omit cursor to refresh. Pass the id of an incoming message or reply
         to inbox(only=id). A reply's reply_to identifies its parent.
+        Use inbox(only=[...], pending_replies=true) to recheck saved reply IDs.
         """
         extra = [] if cursor is None else [f"--cursor={cursor}"]
         return mailbox(db, "resume", room, "--as", role, "--limit", str(limit), *extra)
@@ -331,6 +344,7 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         replies_to: MessageID = Field(default_factory=int),
         replies_to_key: Key = Field(default_factory=str),
         unanswered: StrictBool = False,
+        pending_replies: StrictBool = False,
         wait: Wait = Field(default_factory=int),
         replies_from: ReplyAuthor = Field(default_factory=str),
     ) -> Annotated[CallToolResult, dict[str, Any]]:
@@ -355,7 +369,14 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         appear in messages. IDs already answered by this role appear in
         answered_ids. Both lists keep input order. Use reply(if_unanswered=true)
         to guard against later answers.
+
+        For a saved list of replies, set pending_replies=true instead. Pass
+        their own IDs as only. Messages still pending appear in messages.
+        Replies already acknowledged or answered appear only in handled_ids.
+        Both lists keep input order. Omit the flag for historical reads.
         """
+        if unanswered and pending_replies:
+            raise ValueError("Choose unanswered or pending_replies, not both.")
         if sum((only is not None, bool(replies_to), bool(replies_to_key))) > 1:
             raise ValueError(
                 "Choose at most one of only, replies_to or replies_to_key."
@@ -381,15 +402,17 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
                 selector += ("--replies-from", name(replies_from))
         if limit is not None:
             selector += ("--limit", str(limit))
-        if unanswered:
+        if unanswered or pending_replies:
             if only is None:
                 raise ValueError(
-                    "Set only to the selected question IDs with unanswered=true."
+                    "Set only to the selected reply IDs with pending_replies=true."
+                    if pending_replies
+                    else "Set only to the selected question IDs with unanswered=true."
                 )
             ids = only if isinstance(only, list) else [only]
             if len(set(ids)) != len(ids):
                 raise ValueError("Use distinct message IDs.")
-            selector += ("--unanswered",)
+            selector += ("--pending-replies" if pending_replies else "--unanswered",)
         if wait:
             try:
                 result = await _wait_for_page(
@@ -408,15 +431,22 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         else:
             try:
                 result = mailbox(db, "inbox", room, "--as", role, *selector)
-            except (OSError, subprocess.SubprocessError, ValueError) as exc:
-                if unanswered:
+            except (
+                OSError,
+                subprocess.SubprocessError,
+                ValueError,
+                RecursionError,
+            ) as exc:
+                if unanswered or pending_replies:
                     return lookup_error()
                 if replies_to_key:
                     return lookup_error(exc)
                 if replies_from:
                     return lookup_error()
                 raise
-        if unanswered and not valid_unanswered(result, ids, room, role, members):
+        if (unanswered or pending_replies) and not valid_recheck(
+            result, ids, room, role, members, pending_replies=pending_replies
+        ):
             return lookup_error()
         if replies_to_key or replies_from or wait:
             if not valid_reply_page(

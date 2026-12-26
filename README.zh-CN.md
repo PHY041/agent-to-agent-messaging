@@ -174,7 +174,7 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **我还有哪些原信没回？** 运行 `python3 link.py --db "$db" resume 发布 --as 开发 --explain zh`。沿用同一信箱，按提示执行 `inbox 发布 --as 开发 --unanswered --ids 1`，[取信时再核对一次](docs/handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer)。开发已确认收件，仍能读到第 1 条原信。若另一个“开发”会话已经回复，`answered_ids` 会列出编号 1，跳过正文。
 
-**查收回信用哪个编号？** 每封待查看的回信右边都有[单独读取这封信的命令](docs/handoff.md#which-id-opens-the-reply)。保留同一个信箱路径，接上右侧的 `inbox` 部分。这个例子中运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --only 2` 即可读取回信。编号 1 是负责人发出的原信，用它查投递状态。
+**查收回信用哪个编号？** 用[回信编号 2](docs/handoff.md#which-id-opens-the-reply) 查收，原信编号 1 用来查投递状态。运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --only 2` 可读历史回信。如果另一个负责人会话可能已经签收或跟进，在 `--only 2` 前加 [`--pending-replies`](docs/handoff.md#which-replies-still-need-review)。已处理的回信只在 `handled_ids` 中列出编号。
 
 **只记得重试键，怎么确认回信已经保存？** 运行 `python3 link.py --db "$db" lookup 发布 --as 复核 --key 复核回信`，或以“复核”身份给 MCP 的 `status` 传入 `{"key":"复核回信"}`。这个例子会查到回信编号 2、原信编号 1 和负责人的收件状态。[按键找回编号](docs/protocol.md#how-can-i-recover-a-lost-message-id)无需重新生成或发送正文。
 

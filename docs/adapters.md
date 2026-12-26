@@ -215,6 +215,12 @@ Treat a failed call as an unknown outcome. Check the IDs, role and mailbox, then
 
 To reproduce a handoff across sessions, run `python -B -m unittest tests.test_mcp.StdioTest.test_unanswered_rechecks_selected_questions_after_reconnect`. Another session can still answer after a read. Use [`if_unanswered` on the reply](#what-if-two-clients-answer-for-the-same-role) to prevent a second answer.
 
+### How do I recheck replies after a handoff?
+
+Use the reply IDs in `resume.replies` as `only`. In the [lead's example](handoff.md#which-replies-still-need-review), call `inbox(only=[4,3,2], pending_replies=true)`. Another session acknowledged reply 4 and followed up on reply 3. Only reply 2 appears in `messages`. The call returns `[4,3]` in `handled_ids` without reading those bodies or changing any receipts.
+
+Select 1–100 distinct replies addressed to this role. For one, pass `{"only":2,"pending_replies":true}`. Leave `after` at zero and omit `unanswered`, `limit`, `wait`, `replies_from` and both parent filters. An original or unavailable ID fails the whole call. Omitting `pending_replies` preserves historical reads.
+
 ### What if two clients answer for the same role?
 
 Suppose a file assistant and an MCP client both handle question 1 as the reviewer in the same mailbox. Run [`collect --wait 30`](#when-should-a-job-check-for-a-reply-again) on the file side. Give the MCP client `--reply-only` or `--write` and call `reply` with the following arguments.
@@ -317,7 +323,7 @@ In the [delayed reply example](protocol.md#how-do-i-wait-for-a-new-reply-to-one-
 {"replies_to":1,"after":2,"wait":30}
 ```
 
-Use exactly one parent selector. For the same question you can replace `"replies_to":1` with `"replies_to_key":"q"`. Omit `only` and leave `unanswered` off. All three access modes accept `wait` in whole seconds from 1 to 240. Omit it to check once.
+Use exactly one parent selector. For the same question you can replace `"replies_to":1` with `"replies_to_key":"q"`. Omit `only` and leave `unanswered` and `pending_replies` off. All three access modes accept `wait` in whole seconds from 1 to 240. Omit it to check once.
 
 For a group question, set `replies_from` to one original recipient. In the [two-reviewer example](protocol.md#how-do-i-read-replies-from-one-recipient), `{"replies_to_key":"q","replies_from":"dev","after":2,"wait":30}` skips reply 4 from `docs` and returns reply 5 from `dev`. Replies from other roles cannot end this wait or produce a `next_after`. Keep a separate cursor for each parent and recipient pair. Selecting a room member who never received the question returns `lookup_unavailable`.
 
