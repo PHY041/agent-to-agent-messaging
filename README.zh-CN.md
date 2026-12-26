@@ -164,7 +164,7 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **谁还欠一封回信？** 运行 `python3 link.py --db "$db" resume 发布 --as 负责人 --explain zh`，可以看到开发已确认收件、尚未回复，复核的第 2 条回信对应第 1 条原信。这个命令不读取正文，也不会自动确认收件。
 
-**我还有哪些原信没回？** 运行 `python3 link.py --db "$db" resume 发布 --as 开发 --explain zh`。开发已确认第 1 条原信，仍需回复。在同一个 `python3 link.py --db "$db"` 后接上提示中的 `inbox 发布 --as 开发 --ids 1`，即可[一次读取本页待回复原信](docs/handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer)，收件状态保持不变。
+**我还有哪些原信没回？** 运行 `python3 link.py --db "$db" resume 发布 --as 开发 --explain zh`。沿用同一信箱，按提示执行 `inbox 发布 --as 开发 --unanswered --ids 1`，[取信时再核对一次](docs/handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer)。开发已确认收件，仍能读到第 1 条原信。若另一个“开发”会话已经回复，`answered_ids` 会列出编号 1，跳过正文。
 
 **查收回信用哪个编号？** 每封待查看的回信右边都有[单独读取这封信的命令](docs/handoff.md#which-id-opens-the-reply)。保留同一个信箱路径，接上右侧的 `inbox` 部分。这个例子中运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --only 2` 即可读取回信。编号 1 是负责人发出的原信，用它查投递状态。
 

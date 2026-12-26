@@ -164,7 +164,8 @@ class ResumeTest(unittest.TestCase):
         )
         self.assertIn("#2  dev replied to #1.", first)
         self.assertIn(
-            "Read questions on this page | inbox work --as lead --ids 3\n", first
+            "Read questions still awaiting your reply | inbox work --as lead --unanswered --ids 3\n",
+            first,
         )
         self.assertEqual(first.count("--only"), 1)
         self.assertIn("inbox work --as lead --only 2\n", first)
@@ -209,17 +210,25 @@ class ResumeTest(unittest.TestCase):
             lines = [line for line in page.splitlines() if "--ids" in line]
             self.assertEqual(len(lines), 1)
             label, command = lines[0].strip().split(" | ")
-            self.assertEqual(label, "读取本页待回复原信")
+            self.assertEqual(label, "读取仍待我回复的原信")
             self.assertEqual(
-                command, "inbox 审阅 --as 乙 --ids " + " ".join(map(str, expected))
+                command,
+                "inbox 审阅 --as 乙 --unanswered --ids " + " ".join(map(str, expected)),
             )
-            rows = self.call(command)["messages"]
+            if not suffix:
+                copied = command
+            result = self.call(command)
+            self.assertEqual(result["answered_ids"], [])
+            rows = result["messages"]
             self.assertEqual([m["id"] for m in rows], expected)
             self.assertTrue(all(m["reply_to"] is None for m in rows))
         self.assertEqual(self.db.read_bytes(), before)
         self.call("reply 审阅 1 --as 乙 --key finished", "Done")
+        updated = self.call(copied)
+        self.assertEqual(updated["answered_ids"], [1])
+        self.assertEqual([m["id"] for m in updated["messages"]], [6])
         refreshed = self.explain("审阅 --as 乙 --explain")
-        self.assertIn("inbox 审阅 --as 乙 --ids 6 7 8\n", refreshed)
+        self.assertIn("inbox 审阅 --as 乙 --unanswered --ids 6 7 8\n", refreshed)
         self.assertIn("inbox 审阅 --as 乙 --only 5\n", refreshed)
 
     def test_explain_uses_only_valid_batch_ids_in_read_commands(self):
@@ -234,7 +243,7 @@ class ResumeTest(unittest.TestCase):
 
         self.assertNotIn("--ids", render([]))
         ids = [*range(1, 100), MAX_ID]
-        expected = "inbox work --as dev --ids " + " ".join(map(str, ids))
+        expected = "inbox work --as dev --unanswered --ids " + " ".join(map(str, ids))
         self.assertIn(expected + "\n", render(ids))
         for bad in ([True], ["1 --after 3"], [0], [MAX_ID + 1], [1, 1], ids + [100]):
             with self.subTest(ids=bad), self.assertRaises(ValueError):
