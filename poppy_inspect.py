@@ -4,24 +4,11 @@ Matching files cannot attest to the sender, the deadline or a successful close.
 """
 
 from datetime import datetime
-import os
 import re
-import stat
 
-from file_drop import read_object
 from link import require
+from poppy_files import private_directory, read_at
 from poppy_watch import check_receipt, request_sum
-
-
-def _read(directory, name):
-    # Resolve only the six fixed names relative to the same private directory.
-    # Do not follow links or block on a pipe in place of a JSON file.
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with open(
-        name, "rb", opener=lambda path, _: os.open(path, flags, dir_fd=directory)
-    ) as stream:
-        require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "Expected a file")
-        return read_object(stream)
 
 
 def _question(body):
@@ -100,32 +87,23 @@ def inspect_watch(folder):
     matched = 0
     scope = "watch_files"
     try:
-        require(os.name == "posix", "Use a private POSIX folder")
-        directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            info = os.fstat(directory)
-            require(
-                info.st_uid == os.getuid() and not info.st_mode & 0o077,
-                "Private folder required",
-            )
+        with private_directory(folder) as directory:
             stage = "watch_question"
-            rid, code, expected = _question(_read(directory, "question.json"))
+            rid, code, expected = _question(read_at(directory, "question.json"))
             conversation = None
             seen = set()
             for turn in (1, 2):
                 if turn == 2:
                     rid += "-2"
                 stage = f"watch_request_{turn}"
-                request = _read(directory, f"muse-{turn}.json")
+                request = read_at(directory, f"muse-{turn}.json")
                 expected = request_sum(request, rid, code, expected)
                 stage = f"watch_publish_{turn}"
-                result = _read(directory, f"events-{turn}.json")
+                result = read_at(directory, f"events-{turn}.json")
                 conversation, code = _reply(result, rid, expected, conversation, seen)
                 matched += 1
             stage = "watch_receipt"
-            check_receipt(_read(directory, "receipt.json"), rid, code, expected)
-        finally:
-            os.close(directory)
+            check_receipt(read_at(directory, "receipt.json"), rid, code, expected)
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
         missing = isinstance(exc, FileNotFoundError) and stage != "watch_setup"
         return dict(

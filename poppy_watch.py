@@ -10,20 +10,18 @@ import os
 from pathlib import Path
 import re
 from secrets import randbelow, token_hex
-from tempfile import NamedTemporaryFile
 from time import monotonic
 
 from adapter_check import PoppyProgress
 from file_drop import read_file
 from link import require
+from poppy_files import private_directory, publish_at
 
 
 def publish(folder, filename, data):
     """Publish a complete file once. Do not follow or replace an existing target."""
-    with NamedTemporaryFile("w", encoding="utf8", dir=folder) as temp:
-        json.dump(data, temp, ensure_ascii=False)
-        temp.flush()
-        os.link(temp.name, folder / filename)
+    with private_directory(folder) as directory:
+        publish_at(directory, filename, data)
 
 
 async def wait_file(path, deadline):

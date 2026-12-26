@@ -23,6 +23,7 @@ question.json
 reply.json
 muse.json
 events.json
+.poppy-*.tmp
 muse-[12].json
 events-[12].json
 receipt.json

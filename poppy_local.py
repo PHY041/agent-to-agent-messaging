@@ -6,6 +6,7 @@ private directory for two arithmetic challenges. Never launches a desktop client
 
 import argparse
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 import json
@@ -18,25 +19,16 @@ from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
 from adapter_check import POPPY, RELAY, PoppyProgress
-from file_drop import CollectionError, read_file, read_one
+from file_drop import CollectionError, read_one
 from link import require
 from poppy_discovery import discover
+from poppy_files import check_directory, private_directory, publish_at, read_at
 from poppy_mail import PoppyMailbox, mailbox_identity, saved_answer
 
 
-def file_request(folder):
-    from poppy_service import unique
-
-    require(
-        not folder.is_symlink()
-        and folder.is_dir()
-        and not folder.stat().st_mode & 0o077,
-        "Use a private directory",
-    )
-    target = folder / "events.json"
-    require(not target.exists() and not target.is_symlink(), "Use a fresh exchange")
-    question = read_file(folder / "question.json", object_pairs_hook=unique)
-    body = read_file(folder / "muse.json", object_pairs_hook=unique)
+def _inputs(directory):
+    question = read_at(directory, "question.json")
+    body = read_at(directory, "muse.json")
     msg = body.get("message")
     require(
         set(body) == {"id", "message"}
@@ -48,7 +40,20 @@ def file_request(folder):
         and isinstance(msg["text"], str),
         "Expected a matching file ticket and one agent message",
     )
-    return body
+    return question, body
+
+
+def _start_review(directory):
+    try:
+        os.stat("events.json", dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return _inputs(directory)
+    raise ValueError("Use a fresh exchange")
+
+
+def file_request(folder):
+    with private_directory(folder) as directory:
+        return _start_review(directory)[1]
 
 
 def reviewed_answer(rid, text):
@@ -252,17 +257,44 @@ async def _review(
 async def exchange(
     root, folder=None, use_a2a=False, *, watch=None, in_memory=False, progress=None
 ):
+    require(not (watch and folder), "Select a single input source")
+    require(not in_memory or (folder is None and watch is None), "Synthetic input only")
+    if progress is None:
+        progress = PoppyProgress()
+    if folder:
+        progress.stage = "exchange_input"
+    with private_directory(folder) if folder else nullcontext() as directory:
+        request = None
+        if folder:
+            question, request = _start_review(directory)
+        report, result = await _conversation(
+            root, request, use_a2a, watch, in_memory, progress
+        )
+        if folder:
+            # Check both before writing and at the publication boundary. An
+            # identical request ID alone cannot bind a changed question.
+            def check_inputs():
+                progress.stage = "exchange_changed"
+                check_directory(folder, directory)
+                require(_inputs(directory) == (question, request), "Changed exchange")
+                progress.stage = "exchange_publish"
+
+            check_inputs()
+            publish_at(directory, "events.json", result, before_link=check_inputs)
+            progress.stage = "cleanup"
+    return report
+
+
+async def _conversation(root, request, use_a2a, watch, in_memory, progress):
     from poppy_https import in_process, loopback
     from poppy_service import DISCOVERY, OAUTH, service
     from poppy_session import pair
 
-    require(not (watch and folder), "Select a single input source")
-    require(not in_memory or (folder is None and watch is None), "Synthetic input only")
     db = root / "mail.db"
     if watch:
         personal, company = "desktop", "calculator"
     else:
-        personal, company = ("muse", "codex") if folder else ("personal", "company")
+        personal, company = ("muse", "codex") if request else ("personal", "company")
     box = PoppyMailbox(db, personal, company)
     agent = None
 
@@ -271,8 +303,8 @@ async def exchange(
         agent, verifier = pair(origin)
         return service(origin, verifier, box)
 
-    if folder:
-        bodies = [file_request(folder)]
+    if request:
+        bodies = [request]
     elif watch:
         bodies = [None, None]
     else:
@@ -284,8 +316,6 @@ async def exchange(
         ]
     scope = uuid4()
     turns = []
-    if progress is None:
-        progress = PoppyProgress()
     transport = in_process if in_memory else loopback
     progress.stage = "poppy_start"
     async with transport(build) as (origin, client):
@@ -343,7 +373,7 @@ async def exchange(
                 cid,
                 rid,
                 body["message"]["text"],
-                bool(folder),
+                bool(request),
                 scope if use_a2a else None,
                 watch,
                 in_memory=in_memory,
@@ -389,11 +419,7 @@ async def exchange(
         )
         progress.stage = "cleanup"
 
-    if folder:
-        # Only the reply event is exported. Never expose keys or the private mailbox.
-        with (folder / "events.json").open("x", encoding="utf8") as f:
-            json.dump(result, f, ensure_ascii=False)
-    return dict(
+    report = dict(
         poppy="1.0",
         transport="asgi" if in_memory else "loopback",
         https_loopback=not in_memory,
@@ -402,13 +428,14 @@ async def exchange(
         source="watched_files"
         if watch
         else "supervised_file"
-        if folder
+        if request
         else "synthetic",
         final_receipt_verified=watch.verified if watch else None,
         turns=turns,
         retry_deduplicated=True,
         closed=True,
     )
+    return report, result
 
 
 def main(argv=None):

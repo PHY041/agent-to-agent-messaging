@@ -138,6 +138,8 @@ python poppy_local.py --a2a --in-memory
 
 在一次[有人操作的桌面测试](docs/adapters.md#supervised-desktop-exchange)中，Muse Desktop 通过文件写入请求，临时客户端负责签名，Codex 在 A2A 收件端作答。提示 Muse 查收后，它核对了原请求编号并回答了追问。此方式需要主动提示，未验证 Muse 原生 Poppy 身份、Muse Network 直连或后台唤醒。没有在 Muse 中安装插件。
 
+**审核后 `--exchange` 报错了？** 先[核对导出阶段](docs/adapters.md#did-the-supervised-reply-reach-the-folder)，再决定是否重发。此时会话可能已经关闭。程序将回信完整写入临时文件后才会生成 `events.json`，不会覆盖已有文件。
+
 ### Muse 可以定时查收并回复吗？
 
 在 Mac 上用 Muse Desktop 测过一次定时唤醒。Muse 按计划读取随机题目，在首次写文件时要求本次任务授权。放行后，两轮消息和最终回执自动完成。测试期间 Mac 和 Muse 保持运行。桌面端使用文件，临时客户端签署 Poppy 请求，A2A 接收端只计算两位数加法。原生 Muse 签名和无人值守写入仍未验证。
