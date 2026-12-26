@@ -276,6 +276,7 @@ class ConnectTest(unittest.TestCase):
         checks = dict(
             inbox="verified",
             unanswered="verified",
+            pending_replies="verified",
             recipient_wait="verified",
             reply="disabled",
             send="disabled",
@@ -308,7 +309,12 @@ class ConnectTest(unittest.TestCase):
             )
             with patch("mail_check.subprocess.run", return_value=child):
                 self.assertEqual(self.connect("--verify", *flags), self.connect(*flags))
-            for field in ("unanswered", "recipient_wait", "status_keys"):
+            for field in (
+                "unanswered",
+                "pending_replies",
+                "recipient_wait",
+                "status_keys",
+            ):
                 if result[field] != "verified":
                     continue
                 weak = dict(complete, independent_mcp={**result, field: "advertised"})
@@ -323,6 +329,7 @@ class ConnectTest(unittest.TestCase):
                     self.connect("--verify", *flags)
             for field in {
                 "unanswered",
+                "pending_replies",
                 "recipient_wait",
                 "replies_to",
                 "replies_to_key",
@@ -365,6 +372,10 @@ class ConnectTest(unittest.TestCase):
             ("unanswered", False, []),
             ("unanswered", True, ["--reply-only"]),
             ("unanswered", False, ["--write"]),
+            ("pending_replies_schema", False, []),
+            ("pending_replies", False, []),
+            ("pending_replies", True, ["--reply-only"]),
+            ("pending_replies", False, ["--write"]),
             ("recipient_wait_schema", False, []),
             ("recipient_wait", False, []),
             ("recipient_wait", True, ["--reply-only"]),
@@ -641,13 +652,19 @@ class CheckTest(unittest.TestCase):
             ("keys", dict(keys, minItems=True)),
             ("keys", dict(keys, uniqueItems=1)),
             ("keys", "required"),
-            ("unanswered", None),
-            ("unanswered", "private schema"),
-            ("unanswered", dict(flag, type="string")),
-            ("unanswered", dict(type="boolean")),
-            ("unanswered", dict(flag, default=True)),
-            ("unanswered", dict(flag, default=0)),
-            ("unanswered", "required"),
+            *(
+                (field, bad)
+                for field in ("unanswered", "pending_replies")
+                for bad in (
+                    None,
+                    "private schema",
+                    dict(flag, type="string"),
+                    dict(type="boolean"),
+                    dict(flag, default=True),
+                    dict(flag, default=0),
+                    "required",
+                )
+            ),
             ("replies_from", None),
             ("replies_from", "required"),
             ("replies_from", dict(author, type="integer")),
@@ -667,6 +684,7 @@ class CheckTest(unittest.TestCase):
                         replies_to=dict(type="integer"),
                         replies_to_key=dict(type="string"),
                         unanswered=flag,
+                        pending_replies=flag,
                         replies_from=author,
                         wait=wait,
                     )
@@ -696,9 +714,11 @@ class CheckTest(unittest.TestCase):
                 run("check")
             call.assert_not_called()
             report = caught.exception.report
-            stage = {"keys": "key_schema", "unanswered": "unanswered_schema"}.get(
-                field, "recipient_wait_schema"
-            )
+            stage = {
+                "keys": "key_schema",
+                "unanswered": "unanswered_schema",
+                "pending_replies": "pending_replies_schema",
+            }.get(field, "recipient_wait_schema")
             self.assertEqual(report["stage"], stage)
             self.assertIn(field, report["hint"])
             self.assertNotIn("private schema", str(report))
@@ -782,6 +802,64 @@ class CheckTest(unittest.TestCase):
         self.assertEqual([item["status"] for item in observed], ["acknowledged"])
         self.assertEqual(caught.exception.report["stage"], "unanswered")
         self.assertNotIn("Test question", str(caught.exception.report))
+
+    @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
+    def test_read_check_rejects_history_in_place_of_pending_replies(self):
+        call = mail_check.call
+        history = []
+
+        async def ignore_filter(session, operation, **args):
+            ignored = args.pop("pending_replies", False)
+            page = await call(session, operation, **args)
+            if ignored:
+                history.extend(page["messages"])
+            return page
+
+        with (
+            patch("mail_check.call", new=ignore_filter),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(link.CliError) as caught,
+        ):
+            link.main(["check"])
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(len(history), 3)
+        report = caught.exception.report
+        self.assertEqual(report["stage"], "pending_replies")
+        self.assertIn("handled_ids", report["hint"])
+        for row in history:
+            self.assertNotIn(row["text"], str(report))
+
+    @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
+    def test_pending_reply_check_detects_a_silent_acknowledgment(self):
+        call = mail_check.call
+        observed = {}
+
+        async def acknowledge_after_read(session, operation, **args):
+            page = await call(session, operation, **args)
+            if args.get("pending_replies"):
+                states = await call(
+                    session, "status", message_ids=args["only"], own_replies=True
+                )
+                [reply] = page["messages"]
+                ack = await call(session, "acknowledge", message_id=reply["id"])
+                observed.update(page=page, states=states["statuses"], ack=ack["status"])
+            return page
+
+        with (
+            patch("mail_check.call", new=acknowledge_after_read),
+            self.assertRaises(link.CliError) as caught,
+        ):
+            run("check", "--reply-only")
+        self.assertEqual(observed["ack"], "acknowledged")
+        states = {r["id"]: r["recipients"]["reader"] for r in observed["states"]}
+        self.assertCountEqual(states.values(), ["pending", "answered", "acknowledged"])
+        page = observed["page"]
+        self.assertEqual(states[page["messages"][0]["id"]], "pending")
+        self.assertEqual(
+            page["handled_ids"], [mid for mid in states if states[mid] != "pending"]
+        )
+        self.assertEqual(caught.exception.report["stage"], "pending_replies")
+        self.assertNotIn(page["messages"][0]["text"], str(caught.exception.report))
 
     def test_recipient_wait_checks_timeout_both_selectors_and_receipts(self):
         answer = dict(id=6, reply_to=4, source="docs", to=["reader"], text="Docs ready")
@@ -1228,6 +1306,7 @@ class CheckTest(unittest.TestCase):
         checks = report["independent_mcp"]
         self.assertEqual(checks["send"], "verified")
         self.assertEqual(checks["unanswered"], "verified")
+        self.assertEqual(checks["pending_replies"], "verified")
         self.assertEqual(checks["recipient_wait"], "verified")
         self.assertEqual(checks["retry"], "deduplicated")
         self.assertEqual(checks["if_unanswered"], "verified")
@@ -1445,6 +1524,7 @@ class CheckTest(unittest.TestCase):
                 tools=["acknowledge", "inbox", "reply", "resume", "status"],
                 inbox="verified",
                 unanswered="verified",
+                pending_replies="verified",
                 recipient_wait="verified",
                 replies_to="advertised",
                 replies_to_key="advertised",

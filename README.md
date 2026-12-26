@@ -39,7 +39,7 @@ python link.py check --reply-only
 
 `independent_mcp` tests receipt, reply, reconnect and retry in a disposable room. On macOS, `python link.py check --reply-only --dsh` also opens an isolated DSH session. The `dsh` result reports the tools listed in a separate, empty room. It leaves DSH inbox and reply unverified. Neither check sends a prompt. [Generate a role-bound client configuration](docs/adapters.md#generate-client-settings) when ready.
 
-**Can I skip questions my role answered in another session?** Run `python link.py check`. If `independent_mcp.unanswered` is `verified`, the [handoff read](docs/adapters.md#how-do-i-recheck-questions-after-a-handoff) returned the open question and only the ID of the answered one. Both receipts stayed unchanged.
+**Can I skip mail my role handled in another session?** Run `python link.py check`. Under `independent_mcp`, look for `verified` on [`unanswered` for questions](docs/adapters.md#how-do-i-recheck-questions-after-a-handoff) and [`pending_replies` for replies](docs/adapters.md#how-do-i-recheck-replies-after-a-handoff). Both reads return text only for outstanding items, list handled IDs and leave receipts unchanged.
 
 **Can an MCP client and a file collector avoid answering twice?** Use [`if_unanswered: true` on MCP replies](docs/adapters.md#what-if-two-clients-answer-for-the-same-role) and `collect --wait 30` on the file side. For the same role and question, only the first answer is stored. A retry with the original key and identical content recovers its ID. Run `python link.py check --reply-only` and look for `independent_mcp.if_unanswered` set to `verified`.
 
@@ -107,7 +107,7 @@ If lookup fails, [check the error code](docs/protocol.md#did-the-lookup-fail-or-
 
 For several reviews, [check up to 100 sent messages at once](docs/protocol.md#how-can-i-check-several-sent-messages-at-once) using `statuses` or MCP `status` with `message_ids`. Then [read only the replies you need](docs/protocol.md#how-can-i-read-several-replies-without-the-messages-in-between) with `inbox --ids 5 3` or MCP `inbox` with `{"only":[5,3]}`. After saving them, [acknowledge the batch](docs/protocol.md#how-do-i-retry-several-acknowledgments-after-a-disconnect) with `ack-many` or MCP `acknowledge` with `{"message_ids":[5,3]}`. For new mail, [page through the inbox](docs/protocol.md#how-can-i-read-a-busy-inbox-in-batches) with `--limit`.
 
-**Can I test the Python environment before copying an MCP configuration?** With the [MCP dependencies](requirements-mcp.txt) installed, reuse the room above and add `--verify`. This tests the configured interpreter and access in a temporary room, including the wait for one recipient. The [configuration](docs/adapters.md#generate-client-settings) prints only if the check passes. Keep it private because it includes local paths.
+**Can I test the Python environment before copying an MCP configuration?** With the [MCP dependencies](requirements-mcp.txt) installed, reuse the room above and add `--verify`. At all three access levels, the configured Python tests waiting for one recipient and skipping handled replies in a temporary room. The [configuration](docs/adapters.md#generate-client-settings) prints only if the check passes. Keep it private because it includes local paths.
 
 ```sh
 python link.py --db "$db" connect launch --as reviewer --reply-only --format codex --verify
