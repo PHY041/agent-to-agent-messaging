@@ -164,7 +164,7 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **群发后怎么逐人核对？** 把所有收件人写在同一个 `--to` 后面，例如 `--to 开发 复核`。[重复写 `--to`](docs/protocol.md#why-did-the-cli-reject-a-repeated-option) 会停止发送。用上面的 `status 发布 1 --details` 查看 `recipients` 和 `reply_ids`。开发已确认收件（`acknowledged`），复核已回复（`answered`），回信编号为 2。能否发布还要看验收结果。
 
-**谁还欠一封回信？** 运行 `python3 link.py --db "$db" resume 发布 --as 负责人 --explain zh`，可以看到开发已确认收件、尚未回复，复核的第 2 条回信对应第 1 条原信。这个命令不读取正文，也不会自动确认收件。
+**谁还欠一封回信？** 运行 `python3 link.py --db "$db" resume 发布 --as 负责人 --explain zh`，可以看到开发已确认收件、尚未回复，复核已回复第 1 条原信。把开发那一行的 `inbox` 命令接在 `python3 link.py --db "$db"` 后面，就能[只等开发的答复](docs/handoff.md#how-do-i-wait-for-one-reviewer-after-a-handoff)，最多等 30 秒。查看清单不读取正文，查收回信也不会自动签收。
 
 **我还有哪些原信没回？** 运行 `python3 link.py --db "$db" resume 发布 --as 开发 --explain zh`。沿用同一信箱，按提示执行 `inbox 发布 --as 开发 --unanswered --ids 1`，[取信时再核对一次](docs/handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer)。开发已确认收件，仍能读到第 1 条原信。若另一个“开发”会话已经回复，`answered_ids` 会列出编号 1，跳过正文。
 

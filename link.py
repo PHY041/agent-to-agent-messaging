@@ -233,8 +233,9 @@ def cli():
         "--cursor", help="Continue a prior resume using its next_cursor"
     )
     resume_cmd.epilog = (
-        "With --explain, the suggested inbox command rechecks this page's "
-        "questions and skips those you have answered. Each reply has its own command. "
+        "With --explain, copy the inbox command beside a recipient to wait up to "
+        "30 seconds for their answer. The command for incoming questions skips "
+        "those you have answered. Each reply has its own read command. "
         "Reuse the same link.py --db PATH prefix."
     )
     for command in (demo, resume_cmd):
@@ -604,6 +605,8 @@ def explain_resume(view, language, *, reply_commands=False):
         return rows
 
     for row in section("waiting_on", "等对方回复" if zh else "Waiting on others"):
+        mid, recipient = row["id"], name(row["recipient"])
+        require(type(mid) is int and 0 < mid <= MAX_ID, "Invalid question ID")
         if row["status"] == "acknowledged":
             state = (
                 "已确认收件，尚未回复。"
@@ -612,7 +615,12 @@ def explain_resume(view, language, *, reply_commands=False):
             )
         else:
             state = "尚未确认收件或回复。" if zh else "has not acknowledged or replied."
-        lines.append(f"  #{row['id']}  {name(row['recipient'])} {state}")
+        if reply_commands:
+            state += (
+                f" | inbox {room} --as {role} --replies-to {mid}"
+                f" --replies-from {recipient} --wait 30"
+            )
+        lines.append(f"  #{mid}  {recipient} {state}")
 
     incoming = section("incoming", "待我回复" if zh else "Awaiting your reply")
     for row in incoming:

@@ -153,6 +153,7 @@ class DemoTest(unittest.TestCase):
         self.assertNotIn("Please verify the totals.", text)
         self.assertNotIn("--only", text)  # The disposable mailbox is already gone.
         self.assertNotIn("--ids", text)
+        self.assertNotIn("--wait", text)
         self.assertNotIn("JSON size", text)
 
     def test_resume_measures_actual_outputs(self):
