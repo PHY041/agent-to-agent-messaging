@@ -26,19 +26,24 @@ class AddressOption(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+def mailbox_command(db, *args):
+    """Use the same isolated CLI for immediate calls and asynchronous waits."""
+    return [
+        sys.executable,
+        "-I",
+        "-X",
+        "utf8",
+        "-B",
+        str(Path(__file__).resolve().with_name("link.py")),
+        "--db",
+        str(db),
+        *args,
+    ]
+
+
 def mailbox(db, *args, body="", env=None, cwd=None):
     result = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-X",
-            "utf8",
-            "-B",
-            str(Path(__file__).resolve().with_name("link.py")),
-            "--db",
-            str(db),
-            *args,
-        ],
+        mailbox_command(db, *args),
         text=True,
         env=env,
         cwd=cwd,

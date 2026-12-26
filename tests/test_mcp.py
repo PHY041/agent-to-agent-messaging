@@ -1,5 +1,6 @@
 """Exercise real stdio framing in separate processes. No agents, accounts or sockets."""
 
+import asyncio
 from contextlib import asynccontextmanager, closing
 from importlib.util import find_spec
 import json
@@ -10,7 +11,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 if find_spec("mcp") is None:
     raise unittest.SkipTest("Install mcp to run the optional stdio integration")
@@ -1111,6 +1112,199 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             for result in (empty, miss, failed):
                 for value in ("Private question", "foreign", self.db.name):
                     self.assertNotIn(value, str(result.content))
+        self.assertEqual(self.db.read_bytes(), before)
+
+    async def test_wait_allows_status_before_a_follow_up_on_the_same_session(self):
+        def send(db, role, target, key, parent=None):
+            note = SimpleNamespace(room="desk", role=role, key=key, text=key)
+            return post(db, note, [target], parent)["id"]
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            question = send(db, "editor", "reviewer", "-review")
+            prior = send(db, "reviewer", "editor", "Started", question)
+            note = send(db, "observer", "editor", "Unrelated")
+
+        async with self.client("editor") as sender:
+            query = dict(replies_to_key="-review", after=prior, limit=1)
+            empty = await sender.call_tool("inbox", query)
+            self.assertEqual(empty.structuredContent["messages"], [])
+
+            # Only publish after the server answers a second request. A blocking
+            # inbox would have to time out before the writer could proceed.
+            async def finish_review():
+                state = await sender.call_tool(
+                    "status", dict(message_id=question, details=True)
+                )
+                self.assertEqual(
+                    state.structuredContent["reply_ids"], {"reviewer": [prior]}
+                )
+                with closing(sqlite3.connect(self.db)) as db, db:
+                    done = send(db, "reviewer", "editor", "Done", question)
+                    detail = send(db, "reviewer", "editor", "Detail", question)
+                return done, detail
+
+            first, (done, detail) = await asyncio.gather(
+                sender.call_tool("inbox", dict(query, wait=10)), finish_review()
+            )
+            self.assertFalse(first.isError)
+            page = first.structuredContent
+            self.assertEqual(page["next_after"], done)
+            self.assertEqual([r["id"] for r in page["messages"]], [done])
+            self.assertNotIn("Unrelated", str(first))
+            tail = await sender.call_tool(
+                "inbox", dict(replies_to=question, after=done, limit=1, wait=240)
+            )
+            self.assertFalse(tail.isError)
+            self.assertNotIn("next_after", tail.structuredContent)
+            [answer] = tail.structuredContent["messages"]
+            self.assertEqual((answer["id"], answer["reply_to"]), (detail, question))
+        for mid in (note, done, detail):
+            receipt = mailbox(self.db, "status", "desk", str(mid))
+            self.assertEqual(receipt["recipients"], {"editor": "pending"})
+
+    async def test_wait_distinguishes_timeout_missing_key_and_unavailable_mailbox(self):
+        from link import LOOKUP_UNAVAILABLE, REPLY_TIMEOUT
+
+        for author, key in (("editor", "review"), ("observer", "foreign")):
+            mailbox(
+                self.db,
+                "send",
+                "desk",
+                "--from",
+                author,
+                "--to",
+                "reviewer",
+                "--key",
+                key,
+                body="Private question",
+            )
+        before = self.db.read_bytes()
+        async with self.client("editor", "--reply-only") as reader:
+
+            async def check(expected, **args):
+                result = await reader.call_tool("inbox", dict(wait=1, **args))
+                self.assertTrue(result.isError)
+                self.assertEqual(result.structuredContent, expected)
+                for private in ("Private question", "foreign", str(self.db)):
+                    self.assertNotIn(private, str(result.content))
+
+            await check(REPLY_TIMEOUT, replies_to_key="review")
+            await check(LOOKUP_NOT_FOUND, replies_to_key="foreign")
+            await check(LOOKUP_UNAVAILABLE, replies_to=2)
+            parked = self.db.rename(self.db.with_suffix(".offline"))
+            try:
+                await check(LOOKUP_UNAVAILABLE, replies_to_key="review")
+                self.assertFalse(self.db.exists())
+            finally:
+                parked.replace(self.db)
+        self.assertEqual(self.db.read_bytes(), before)
+
+    async def test_wait_requires_one_parent_and_strict_bounded_seconds(self):
+        async with self.client("editor", "--write") as reader:
+            schema = next(
+                t.inputSchema
+                for t in (await reader.list_tools()).tools
+                if t.name == "inbox"
+            )
+            self.assertNotIn("wait", schema.get("required", []))
+            spec = schema["properties"]["wait"]
+            self.assertEqual(spec["type"], "integer")
+            self.assertEqual((spec["minimum"], spec["maximum"]), (1, 240))
+            for args in (
+                *(
+                    dict(replies_to=1, wait=v)
+                    for v in (None, True, 1.0, "1", 0, -1, 241)
+                ),
+                dict(wait=1),
+                dict(wait=1, only=1),
+                dict(wait=1, only=[1], unanswered=True),
+                dict(wait=1, replies_to=1, unanswered=True),
+                dict(wait=1, replies_to=1, replies_to_key="review"),
+                dict(wait=1, replies_to_key="review", only=1),
+            ):
+                with self.subTest(args=args):
+                    result = await reader.call_tool("inbox", args)
+                    self.assertTrue(result.isError)
+                    self.assertIsNone(result.structuredContent)
+
+    async def test_wait_rejects_partial_diagnostics_and_unrelated_pages(self):
+        from link import LOOKUP_UNAVAILABLE, REPLY_TIMEOUT
+
+        app = build(self.db, "desk", "editor", False)
+        args = dict(replies_to=1, wait=30)
+        timeout = json.dumps(REPLY_TIMEOUT).encode()
+        missing = json.dumps(LOOKUP_NOT_FOUND).encode()
+        other = dict(id=3, reply_to=2, source="reviewer", to=["editor"], text="Private")
+        for code, out, err, expected in (
+            (1, b"", timeout + b"\r\n", REPLY_TIMEOUT),
+            (1, b"Private", timeout + b"\n", LOOKUP_UNAVAILABLE),
+            (1, b"", timeout + b"\nPrivate", LOOKUP_UNAVAILABLE),
+            (2, b"", timeout + b"\n", LOOKUP_UNAVAILABLE),
+            (1, b"", missing + b"\n", LOOKUP_UNAVAILABLE),
+            (0, b"Private", b"", LOOKUP_UNAVAILABLE),
+            (0, b'{"room":"desk","messages":[]}', b"", LOOKUP_UNAVAILABLE),
+            (
+                0,
+                json.dumps(dict(room="desk", messages=[other])).encode(),
+                b"",
+                LOOKUP_UNAVAILABLE,
+            ),
+        ):
+            child = SimpleNamespace(
+                returncode=code, communicate=AsyncMock(return_value=(out, err))
+            )
+            with (
+                self.subTest(code=code, stdout=out, stderr=err),
+                patch("asyncio.create_subprocess_exec", return_value=child),
+            ):
+                result = await app.call_tool("inbox", args)
+                self.assertTrue(result.isError)
+                self.assertEqual(result.structuredContent, expected)
+                self.assertNotIn("Private", str(result.content))
+
+    async def test_cancelling_a_wait_reaps_its_reader(self):
+        mailbox(
+            self.db,
+            "send",
+            "desk",
+            "--from",
+            "editor",
+            "--to",
+            "reviewer",
+            "--key",
+            "review",
+            body="Ready?",
+        )
+        app = build(self.db, "desk", "editor", False)
+        launch = asyncio.create_subprocess_exec
+        started = asyncio.get_running_loop().create_future()
+
+        async def capture(*args, **kwargs):
+            process = await launch(*args, **kwargs)
+            started.set_result(process)
+            return process
+
+        before = self.db.read_bytes()
+        with patch("asyncio.create_subprocess_exec", new=capture):
+            task = asyncio.create_task(
+                app.call_tool("inbox", dict(replies_to=1, wait=30))
+            )
+            try:
+                child = await asyncio.wait_for(started, timeout=5)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=5)
+                self.assertIsNotNone(child.returncode)
+            finally:
+                if not task.done():
+                    task.cancel()
+                if (
+                    started.done()
+                    and not started.cancelled()
+                    and started.result().returncode is None
+                ):
+                    started.result().kill()
+                    await started.result().wait()
         self.assertEqual(self.db.read_bytes(), before)
 
     async def test_inbox_direct_replies_survive_ack_and_reconnect(self):

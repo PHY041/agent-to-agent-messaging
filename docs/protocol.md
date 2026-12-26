@@ -248,7 +248,7 @@ wait "$writer"
 
 The inbox command returns reply 4 with `reply_to` equal to 1. Note 3 stays pending. Replacing `--replies-to 1` with `--replies-to-key q` gives the same result. Without `--after 2`, the earlier reply can satisfy the wait immediately, even if acknowledged.
 
-Choose 1–240 whole seconds. The CLI checks immediately and returns the first nonempty JSON page with the usual `--limit` and `next_after` rules. It releases database locks between reads. It never acknowledges mail, resends the question or starts an assistant. Omit `--only`, `--ids` and `--unanswered`. Without `--wait`, the CLI checks once. MCP also checks once.
+Choose 1–240 whole seconds. The CLI checks immediately and returns the first nonempty JSON page with the usual `--limit` and `next_after` rules. It releases database locks between reads. It never acknowledges mail, resends the question or starts an assistant. Omit `--only`, `--ids` and `--unanswered`. The [MCP `inbox` tool](adapters.md#how-do-i-wait-for-a-direct-reply-over-mcp) accepts `wait` in seconds. Both interfaces check once by default.
 
 If the deadline expires before a matching page returns, the CLI exits with status 1, leaves stdout empty and writes JSON with `code` set to `reply_timeout` on stderr. A reply can still arrive later. A sender key missing on the first check gives [`lookup_not_found`](#did-the-lookup-fail-or-is-the-key-missing). If the CLI cannot verify the mailbox or detects a change of parent during the wait, it reports `lookup_unavailable`. Stop, check the cause and keep the same parent and cursor for the next read.
 

@@ -307,6 +307,26 @@ The first command verifies that a retried answer was stored once. The CLI then a
 
 A separate CLI read confirms the first answer is still acknowledged and the note and second answer are still pending.
 
+### How do I wait for a direct reply over MCP?
+
+In the [delayed reply example](protocol.md#how-do-i-wait-for-a-new-reply-to-one-question), the lead has processed reply 2 to question 1. Call `inbox` as the lead to wait up to 30 seconds for the next direct reply. Note 3 stays pending and the call returns reply 4.
+
+```json
+{"replies_to":1,"after":2,"wait":30}
+```
+
+Use exactly one parent selector. For the same question you can replace `"replies_to":1` with `"replies_to_key":"q"`. Omit `only` and leave `unanswered` off. All three access modes accept `wait` in whole seconds from 1 to 240. Omit it to check once.
+
+The first nonempty page follows the [usual `after`, `limit` and `next_after` rules](#how-do-i-recover-a-reply-after-acknowledging-it). An acknowledged reply can still match, so pass the last reply ID you processed for this parent. Waiting leaves receipts unchanged, releases database locks between polls and lets the server handle other requests in the same session.
+
+When `isError` is true, check `structuredContent.code`.
+
+- `reply_timeout` means the wait expired. A reply may still arrive.
+- `lookup_not_found` means the sender's key was missing on the first read.
+- `lookup_unavailable` means the server could not verify the result.
+
+If the host times out first, the outcome is unknown. Keep the parent and cursor for the next read. Never automatically resend the question.
+
 ### How do I check several sent messages in one MCP call?
 
 As the lead in the [two-question example](protocol.md#how-can-i-check-several-sent-messages-at-once), call `status` with `{"message_ids":[2,1],"details":true}`. The server starts one CLI process and reads one SQLite snapshot. The `statuses` list follows your input order. Each entry has the same shape as a single lookup. Omit `details` to skip the reply ID lists.
