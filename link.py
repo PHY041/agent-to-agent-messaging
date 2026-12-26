@@ -13,6 +13,7 @@ import re
 import sqlite3
 import sys
 from contextlib import closing, contextmanager
+from time import monotonic, sleep
 
 
 SCHEMA = (
@@ -48,6 +49,11 @@ LOOKUP_UNAVAILABLE = {
     "code": "lookup_unavailable",
     "error": "Could not verify the message in the mailbox",
     "hint": "Restore access and repeat the lookup before considering a resend.",
+}
+REPLY_TIMEOUT = {
+    "code": "reply_timeout",
+    "error": "No matching reply was returned before the wait ended.",
+    "hint": "Check again with the same parent and cursor. A reply may still arrive.",
 }
 
 
@@ -121,6 +127,12 @@ def _selector_id(value):
         return int(value)
     except ValueError:
         raise argparse.ArgumentTypeError("expected a numeric message ID") from None
+
+
+def _wait_seconds(value):
+    if not re.fullmatch(r"[0-9]{1,3}", value) or not 1 <= int(value) <= 240:
+        raise argparse.ArgumentTypeError("expected 1 to 240 whole seconds")
+    return int(value)
 
 
 def _add_role(parser, *, required=True, **kwargs):
@@ -390,6 +402,16 @@ def cli():
                 help="Read direct replies using your original send or reply key "
                 "instead of a parent ID. Keep the same key with --after. "
                 "Omit --replies-to, --only and --ids.",
+            )
+            cmd.add_argument(
+                "--wait",
+                action=_SingleSelector,
+                hint="Choose one deadline for this read.",
+                type=_wait_seconds,
+                metavar="SECONDS",
+                help="With --replies-to or --replies-to-key, wait 1-240 seconds "
+                "for the first nonempty page. Use --after to skip replies already "
+                "processed. By default, check once.",
             )
             cmd.add_argument(
                 "--limit",
@@ -1110,27 +1132,85 @@ def main(argv=None):
 
 
 @contextmanager
-def read_snapshot(path: Path):
+def read_snapshot(path: Path, *, timeout=5.0):
     """Run related mailbox reads against one committed view of an existing file."""
     path = path.absolute()
     require(not path.is_symlink() and path.is_file(), "Use an existing mailbox file")
     # If the file disappears after is_file(), never recreate it during a read.
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db, db:
+    uri = path.as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as db, db:
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("BEGIN")
         check_schema(db)
         yield db
 
 
+def _wait_for_replies(args):
+    """Keep the same parent and cursor across independent, read-only snapshots."""
+    path = args.db.absolute()
+    original = path.lstat()
+    deadline = monotonic() + args.wait
+    binding = None
+    by_key = args.replies_to_key is not None
+    selector = "token" if by_key else "id"
+    value = args.replies_to_key if by_key else args.replies_to
+
+    def remaining():
+        seconds = deadline - monotonic()
+        if seconds <= 0:
+            raise CliError(REPLY_TIMEOUT)
+        return seconds
+
+    def check_file():
+        require(os.path.samestat(original, path.lstat()), "Mailbox changed")
+
+    while True:
+        check_file()
+        with read_snapshot(path, timeout=min(5, remaining())) as db:
+            # Detect a reassigned ID or key before reading the next page.
+            # handle() checks ownership and distinguishes a missing sender key.
+            parent = db.execute(
+                f"""SELECT id, token, reply_to FROM messages
+                    WHERE room=? AND source=? AND {selector}=?""",
+                (args.room, args.role, value),
+            ).fetchone()
+            if binding is not None:
+                require(parent == binding, "Reply target changed")
+            page = handle(db, args)
+            binding = parent
+        check_file()
+        budget = remaining()
+        if page["messages"]:
+            return page
+        # A separate writer must be able to commit even in rollback journal mode.
+        sleep(min(0.1, budget))
+
+
 def run_mailbox_command(args):
+    wait = getattr(args, "wait", None)
+    if wait is not None:
+        require(
+            args.action == "inbox"
+            and (args.replies_to is None) != (args.replies_to_key is None)
+            and args.only is None
+            and args.ids is None
+            and not args.unanswered,
+            "Use --wait with just one of --replies-to and --replies-to-key",
+        )
+        _check_page(args.after or 0, args.limit)
+        if args.replies_to is not None:
+            require(1 <= args.replies_to <= MAX_ID, "Invalid parent ID")
     if getattr(args, "own_replies", False) or getattr(args, "unanswered", False):
         with read_snapshot(args.db) as db:
             return handle(db, args)
     if (
-        args.action in ("lookup", "lookup-many")
+        wait is not None
+        or args.action in ("lookup", "lookup-many")
         or getattr(args, "replies_to_key", None) is not None
     ):
         try:
+            if wait is not None:
+                return _wait_for_replies(args)
             with read_snapshot(args.db) as db:
                 return handle(db, args)
         except CliError:

@@ -182,6 +182,8 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 按原信查收默认每页 20 封。翻页时保持原信编号不变，把返回的 `next_after` 数字传给 `--after` 或 MCP 的 `after`。每条原信和普通收件箱分别保存进度。[两人复核、重试和翻页示例](docs/protocol.md#how-do-i-read-direct-replies-to-one-question)
 
+**怎么只等第 1 条原信的新答复？** 处理完第 2 条回信后，运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --replies-to 1 --after 2 --wait 30`。命令行会[最多等 30 秒](docs/protocol.md#how-do-i-wait-for-a-new-reply-to-one-question)，其他通知仍留在收件箱。遇到 `reply_timeout`，保留原来的游标再查，不要直接重发。
+
 **手上有多条审查请求，能一次查完吗？** 用 CLI 的 `statuses` 或 MCP 的 `status` 批量查收。在[另一间测试房的示例](docs/protocol.md#how-can-i-check-several-sent-messages-at-once)中，负责人先后发出两条原信。传入 `{"message_ids":[2,1],"details":true}`，先返回第 2 条的签收状态，再返回第 1 条的回信编号。每批接受同一角色发出的 1–100 个不同编号，混入其他发件人的消息会整批拒绝。
 
 **两封回信之间夹着别的消息，怎么只读回信？** 在[示例的下一步](docs/protocol.md#how-can-i-read-several-replies-without-the-messages-in-between)，两条原信都有了回复。按 `reply_ids` 提供的编号，用 CLI 的 `inbox review --as lead --ids 5 3` 或给 MCP 的 `inbox` 传入 `{"only":[5,3]}`。结果按指定顺序返回，跳过第 4 封。若有一个编号不属于该收件箱，整批都不返回正文。按编号取信时保留原轮询游标，避免漏掉跳过的信。
