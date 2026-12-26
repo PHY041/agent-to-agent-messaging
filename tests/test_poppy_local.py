@@ -20,6 +20,7 @@ if any(
 
 import httpx
 from file_drop import CollectionError
+from mail_check import isolated_env
 from poppy_https import in_process
 from poppy_local import deliver, exchange, file_request, main, reviewed_answer
 from poppy_mail import PoppyMailbox
@@ -263,6 +264,87 @@ class InMemoryTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     asyncio.run(exchange(root, in_memory=True, **kwargs))
             self.assertEqual(list(root.iterdir()), [])
+
+
+@unittest.skipUnless(os.name == "posix", "Private POSIX exchange folder")
+class WatchDiagnosticTests(unittest.TestCase):
+    def check_failure(self, stage, published, *flags):
+        rid = "abcdef0123456789"
+        codes = ["ABCD1234", "FACE5678", "DEAD4321"]
+
+        def request(key, text):
+            return dict(id=key, message=dict(author=dict(type="agent"), text=text))
+
+        # Only the desktop inputs are scripted. The adapter publishes real events.
+        inputs = [
+            request(rid, f"{codes[0]} | 20 | 23+45=?"),
+            request(rid + "-2", f"{codes[1]} | 68 | 31+12=?"),
+            dict(id=rid + "-2", code=codes[2], answer=42),  # Expected 43.
+        ]
+        if stage.endswith("_timeout"):
+            inputs[published] = TimeoutError("private-timeout")
+        elif stage == "watch_request_1":
+            inputs[0]["id"] = "private-wrong-id"
+        elif stage == "watch_request_2":
+            inputs[1] = request(rid + "-2", f"{codes[0]} | 68 | 31+12=?")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            folder = root / "private-exchange"
+            folder.mkdir(mode=0o700)
+            if stage == "watch_setup":
+                (folder / "existing").touch()
+            with (
+                patch.dict(os.environ, isolated_env(root), clear=True),
+                patch("poppy_https.loopback", in_process),
+                patch("socket.socket.bind", side_effect=AssertionError) as bind,
+                patch("socket.socket.connect", side_effect=AssertionError) as connect,
+                patch("poppy_watch.token_hex", side_effect=[rid, *codes]),
+                patch("poppy_watch.randbelow", return_value=0),
+                patch("poppy_watch.wait_file", side_effect=inputs),
+                redirect_stdout(StringIO()) as output,
+                self.assertRaises(SystemExit) as failure,
+            ):
+                main(["--watch", str(folder), *flags])
+            bind.assert_not_called()
+            connect.assert_not_called()
+            self.assertEqual(len(list(folder.glob("events-*.json"))), published)
+            report = json.loads(failure.exception.code)
+            self.assertEqual(report["code"], "adapter_run_failed")
+            self.assertEqual(report["check"], "failed")
+            self.assertEqual(report.get("stage"), stage)
+            self.assertIs(type(report["published_replies"]), int)
+            self.assertEqual(report["published_replies"], published)
+            for secret in (
+                str(root),
+                "private-wrong-id",
+                "private-timeout",
+                rid,
+                *codes,
+                "23+45",
+                "31+12",
+            ):
+                self.assertNotIn(secret, failure.exception.code + output.getvalue())
+
+    def test_watch_distinguishes_missing_input_from_rejected_input(self):
+        with self.subTest(stage="watch_setup"):
+            self.check_failure("watch_setup", 0)
+        for count, step in enumerate(
+            ("watch_request_1", "watch_request_2", "watch_receipt")
+        ):
+            for stage in (step, step + "_timeout"):
+                with self.subTest(stage=stage):
+                    self.check_failure(stage, count)
+
+    @unittest.skipUnless(find_spec("a2a") and find_spec("sse_starlette"), "Install A2A")
+    def test_watch_receipt_timeout_after_two_relayed_replies(self):
+        from poppy_a2a import _endpoint
+
+        def local(company, remote, token, skill, in_memory):
+            return _endpoint(company, remote, token, skill, in_memory=True)
+
+        with patch("poppy_a2a._endpoint", local):
+            self.check_failure("watch_receipt_timeout", 2, "--a2a")
 
 
 class LocalTests(unittest.IsolatedAsyncioTestCase):

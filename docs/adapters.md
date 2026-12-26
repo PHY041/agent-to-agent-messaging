@@ -596,7 +596,7 @@ Run `python poppy_local.py --a2a --in-memory` or the loopback demo. On a runtime
 | `poppy_reply` | Check the company reply against the request and read the next cursor to rule out duplicates. |
 | `poppy_close`, `cleanup` | Check the final state event or the shutdown of temporary resources, respectively. |
 
-A stage identifies the check that stopped. Delivery may already have happened. For an integration with persistent storage, inspect the original message status before retrying. The synthetic demo removes its temporary mailboxes on exit. File and watch runs retain their private-folder guidance without stage details.
+A stage identifies the check that stopped. Delivery may already have happened. For an integration with persistent storage, inspect the original message status before retrying. The synthetic demo removes its temporary mailboxes on exit. Supervised `--exchange` runs give general folder guidance. For `--watch`, see [desktop diagnostics](#where-did-the-desktop-check-stop).
 
 To reproduce discovery, first send and retry failures with synthetic HTTP 503 responses and no listener, install both optional adapters and run
 
@@ -751,6 +751,22 @@ When `watch` is `ready`, give a trusted file-capable assistant the following ins
 The [file bridge](../poppy_watch.py) accepts only two requests in this arithmetic format. It supplies plain text to a local calculator and never evaluates expressions. Each turn is bound to a new code. A stale code, mismatched request ID, malformed reply or missing final receipt fails the check. A successful report has two `answered` turns, `final_receipt_verified: true` and `closed: true`. The listener exits. The private folder retains six synthetic JSON files.
 
 In a Mac test, an active Muse task and a separate [scheduled task](https://www.meta.com/help/superintelligence/1484325780075655/) each completed the exchange with one task-scoped file approval. The second task needed a fresh approval. The scheduler belongs to Muse. The Poppy client is the local process, which polls the conversation for a reply. [Poppy push notifications](https://personalagentprotocol.org/docs/introduction#push-notifications) remain a separate roadmap item. A successful file test does not demonstrate that Muse used its [published Poppy identity](https://muse.ai/poppy/agent.json).
+
+### Where did the desktop check stop?
+
+If `--watch` fails after imports, read the JSON on stderr. It includes `code=adapter_run_failed` and `check=failed`. Look for a [protocol stage](#where-did-the-poppy-to-a2a-demo-stop) or a file stage below. The diagnostic omits paths, request IDs, confirmation codes and message text.
+
+| Stage | What to check |
+| --- | --- |
+| `watch_setup` | Use a new, empty, private directory on a POSIX host. |
+| `watch_question` | Check write access and whether `question.json` already exists. |
+| `watch_request_1`, `watch_request_2` | Check access to that turn's input file, its JSON shape, request ID, code and arithmetic. |
+| `watch_publish_1`, `watch_publish_2` | Check the reply against the request and look for an existing event file before writing anything. |
+| `watch_receipt` | Check the second request ID, last code and integer answer in `receipt.json`. |
+
+On a request or receipt stage, the suffix `_timeout` means the reader ran out of time. The input must be stable and readable before the shared deadline. A partial JSON file can time out too.
+
+`published_replies` counts successful event file writes (0–2). For example, `watch_receipt_timeout` with a count of 2 means both files were published and the final receipt is still unconfirmed. The count alone cannot establish delivery. Inspect any `events-1.json` and `events-2.json` before retrying. Avoid automatic resends. Start each new run in a fresh folder.
 
 ## Mapping to A2A v1
 

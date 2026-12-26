@@ -163,6 +163,8 @@ The [supervised exchange](docs/adapters.md#supervised-desktop-exchange) also wor
 
 A one-time Muse scheduled task woke up and completed [two file-based exchanges](docs/adapters.md#two-turn-desktop-check) with a local arithmetic responder. Muse required one write approval for that task. Each reply carried a new random code that had to appear in the next message or final receipt. The Poppy signature belonged to the local test client. Native Muse authentication, unattended writes and continuous background polling remain unverified.
 
+If `--watch` times out, [check `stage` and `published_replies`](docs/adapters.md#where-did-the-desktop-check-stop) before resending. Both reply files may already exist while the responder is waiting for the final receipt.
+
 ## Which agents can participate?
 
 | Access the agent already has | Route | What is implemented |

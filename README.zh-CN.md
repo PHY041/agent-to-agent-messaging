@@ -144,6 +144,8 @@ python poppy_local.py --a2a --in-memory
 
 在已安装两组可选依赖的 macOS 或 Linux 环境中，用 `python poppy_local.py --a2a --watch "$folder"` 监听一个刚创建的私密空目录。见[测试步骤与桌面助手提示词](docs/adapters.md#two-turn-desktop-check)。本程序不会创建定时任务或改动系统权限。
 
+如果 `--watch` 超时，先[查看 `stage` 和 `published_replies`](docs/adapters.md#where-did-the-desktop-check-stop)，再决定是否重发。两封回信可能都已写入文件，只差桌面助手的最终回执。
+
 ## 试一次会话交接
 
 在仓库根目录运行下面的命令。需要 Python 3.10 或更新版本。以下使用 macOS 或 Linux 的命令行，无需账号、模型或密钥。
