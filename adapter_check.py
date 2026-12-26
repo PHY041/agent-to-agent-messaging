@@ -12,6 +12,7 @@ class PoppyProgress:
     """One CLI run owns this marker, including work in the paired review task."""
 
     stage: str | None = None
+    published_replies: int = 0
 
 
 _POPPY_HINTS = {
@@ -28,6 +29,20 @@ _POPPY_HINTS = {
     "poppy_reply": "Check for one matching company reply and no extra event at the next cursor.",
     "poppy_close": "Check the final cursor and the conversation's closed state.",
     "cleanup": "Check that the temporary clients, services and mailbox files can close.",
+}
+
+_WATCH_HINTS = {
+    **_POPPY_HINTS,
+    "watch_setup": "Use a new empty private directory owned by this user on a POSIX host.",
+    "watch_question": "Check directory access and whether question.json already exists.",
+    "watch_request_1": "Check the first request's format, ID, code and sum against question.json.",
+    "watch_request_1_timeout": "Timed out waiting for a complete muse-1.json. Check the writer and its folder access.",
+    "watch_request_2": "Check the second request's format, ID suffix, code and answer against the first exchange.",
+    "watch_request_2_timeout": "Timed out waiting for a complete muse-2.json. Check whether the writer read the first event.",
+    "watch_publish_1": "Check the first reply and whether events-1.json could be published without overwriting a file.",
+    "watch_publish_2": "Check the second reply and whether events-2.json could be published without overwriting a file.",
+    "watch_receipt": "Check the final receipt's ID, code and integer answer against the second exchange.",
+    "watch_receipt_timeout": "Timed out waiting for a complete receipt.json. Check whether the writer read the second event.",
 }
 
 
@@ -85,13 +100,22 @@ class Demo:
     def report_imports(self):
         print(json.dumps(dict(check="imports_ok", demo="not_run")))
 
-    def run_error(self, *, files=False, in_memory=False, stage=None):
+    def run_error(
+        self, *, files=False, in_memory=False, stage=None, published_replies=None
+    ):
         report = dict(
             code="adapter_run_failed",
             check="failed",
             error="The local demo failed after the import check.",
         )
-        if files:
+        if files and type(published_replies) is int and 0 <= published_replies <= 2:
+            report["published_replies"] = published_replies
+            hint = "Check private folder permissions and exchange state."
+            if type(stage) is str and stage in _WATCH_HINTS:
+                report["stage"] = stage
+                hint = _WATCH_HINTS[stage]
+            hint += " Check existing event files before retrying. Do not resend automatically."
+        elif files:
             hint = (
                 "Check private folder permissions and exchange state. "
                 "Watch mode requires a fresh empty directory on a POSIX host."

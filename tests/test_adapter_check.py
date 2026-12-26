@@ -271,6 +271,7 @@ class AdapterCheckTests(unittest.TestCase):
     def test_private_runs_and_unknown_stages_keep_generic_diagnostics(self):
         for options in (
             {"stage": "a2a_rpc", "files": True},
+            {"stage": "watch_receipt", "files": True},
             {"stage": "private-detail", "in_memory": True},
         ):
             with self.subTest(options=options):
@@ -280,6 +281,27 @@ class AdapterCheckTests(unittest.TestCase):
                 self.assertNotIn("retry", report)
                 if options.get("files"):
                     self.assertIn("private folder", report["hint"])
+
+    def test_watch_diagnostics_only_show_known_stages_and_counts(self):
+        def report(stage, count):
+            return json.loads(
+                adapter_check.RELAY.run_error(
+                    files=True, stage=stage, published_replies=count
+                )
+            )
+
+        known = report("a2a_rpc", 1)
+        self.assertEqual(known["stage"], "a2a_rpc")
+        self.assertEqual(known["published_replies"], 1)
+        self.assertIn("event files", known["hint"])
+        for stage in ("private-detail", ["private-detail"], None):
+            unknown = report(stage, 2)
+            self.assertNotIn("stage", unknown)
+            self.assertNotIn("private-detail", str(unknown))
+        for count in (True, -1, 3, 1.0, "private-detail"):
+            invalid = report("watch_receipt", count)
+            self.assertNotIn("published_replies", invalid)
+            self.assertNotIn("private-detail", str(invalid))
 
     def test_replay_benchmark_does_not_require_http_components(self):
         with (

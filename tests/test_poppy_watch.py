@@ -31,6 +31,36 @@ class WatchTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             Watch(self.dir)
 
+    async def test_question_collision_does_not_look_like_a_request_timeout(self):
+        publish(self.dir, "question.json", {"existing": True})
+        with self.assertRaises(FileExistsError):
+            await self.watch.request(0)
+        self.assertEqual(self.watch.progress.stage, "watch_question")
+        self.assertEqual(self.watch.progress.published_replies, 0)
+
+    async def test_only_successful_event_publications_count(self):
+        async def respond(watch):
+            watch.answer = "Synthetic reply"
+            reply = {"as_of_request": watch.rid, "text": watch.answer}
+            await watch.received({"events": [{"message": reply}]})
+
+        for turn in (1, 2):
+            folder = self.dir / str(turn)
+            folder.mkdir(mode=0o700)
+            watch = Watch(folder)
+            name = f"events-{turn}.json"
+            publish(folder, name, {"existing": True})
+            if turn == 2:
+                await respond(watch)
+            with self.assertRaises(FileExistsError):
+                await respond(watch)
+            self.assertEqual(watch.progress.stage, f"watch_publish_{turn}")
+            self.assertEqual(watch.progress.published_replies, turn - 1)
+            self.assertEqual(watch.turn, turn - 1)
+            self.assertEqual(
+                json.loads((folder / name).read_text()), {"existing": True}
+            )
+
     async def test_reject_stale_proof_command_or_repeated_call(self):
         w = self.watch
         prefix = f"{w.code} | {w.expected} | "
@@ -58,6 +88,27 @@ class WatchTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await w.received({"events": [{"message": reply}]})
         self.assertFalse(w.verified)
+
+    async def test_receipt_must_be_stable_before_the_deadline(self):
+        w = self.watch
+        w.turn = 1
+        w.answer = f"{w.expected} | {w.code}"
+        publish(
+            self.dir, "receipt.json", dict(id=w.rid, code=w.code, answer=w.expected)
+        )
+        reply = {"as_of_request": w.rid, "text": w.answer}
+
+        async def expire(_):
+            clock.return_value = w.deadline
+
+        with (
+            patch("poppy_watch.monotonic", return_value=w.deadline - 0.1) as clock,
+            patch("poppy_watch.asyncio.sleep", expire),
+            self.assertRaises(TimeoutError),
+        ):
+            await w.received({"events": [{"message": reply}]})
+        self.assertFalse(w.verified)
+        self.assertEqual(w.progress.stage, "watch_receipt_timeout")
 
     async def test_timeout_link_and_permissions(self):
         path = self.dir / "reply.json"

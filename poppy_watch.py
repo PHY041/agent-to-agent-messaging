@@ -13,6 +13,7 @@ from secrets import randbelow, token_hex
 from tempfile import NamedTemporaryFile
 from time import monotonic
 
+from adapter_check import PoppyProgress
 from file_drop import read_file
 from link import require
 
@@ -27,7 +28,15 @@ def publish(folder, filename, data):
 
 async def wait_file(path, deadline):
     """Wait for a new, stable JSON object from a desktop file writer."""
-    while monotonic() < deadline:
+
+    def remaining():
+        budget = deadline - monotonic()
+        if budget <= 0:
+            raise TimeoutError(f"No complete {path.name} before deadline")
+        return budget
+
+    while True:
+        remaining()
         if path.is_symlink():
             raise ValueError("Symlink in exchange")
         if path.exists():
@@ -36,7 +45,8 @@ async def wait_file(path, deadline):
             )
             try:
                 before = path.stat()
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(min(0.2, remaining()))
+                remaining()
                 current = path.stat()
                 if (before.st_ino, before.st_size, before.st_mtime_ns) != (
                     current.st_ino,
@@ -44,17 +54,18 @@ async def wait_file(path, deadline):
                     current.st_mtime_ns,
                 ):
                     continue
-                return read_file(path)
+                data = read_file(path)
+                remaining()
+                return data
             except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
                 pass
-        await asyncio.sleep(0.25)
-    raise TimeoutError(f"No complete {path.name} before deadline")
+        await asyncio.sleep(min(0.25, remaining()))
 
 
 class Watch:
     """One private, fixed directory. The personal agent is prompted separately."""
 
-    def __init__(self, folder: Path, timeout=210):
+    def __init__(self, folder: Path, timeout=210, *, progress=None):
         require(
             os.name == "posix"
             and not folder.is_symlink()
@@ -65,6 +76,7 @@ class Watch:
             "Use a new empty private directory on a POSIX host",
         )
         require(0 < timeout <= 240, "Expected at most four minutes")
+        self.progress = progress if progress is not None else PoppyProgress()
         self.folder = folder.resolve()
         self.inode = (self.folder.stat().st_dev, self.folder.stat().st_ino)
         self.deadline = monotonic() + timeout
@@ -86,7 +98,18 @@ class Watch:
             "Exchange folder changed",
         )
 
+    async def _read(self, filename, stage):
+        self.progress.stage = stage
+        try:
+            data = await wait_file(self.folder / filename, self.deadline)
+        except TimeoutError:
+            self.progress.stage = stage + "_timeout"
+            raise
+        self.check()
+        return data
+
     async def request(self, index):
+        self.progress.stage = "watch_question" if index == 0 else "watch_request_2"
         self.check()
         require(index == self.turn and index in (0, 1), "Unexpected turn")
         if index == 0:
@@ -96,9 +119,7 @@ class Watch:
                 dict(id=self.rid, code=self.code, question=self.question),
             )
             print(json.dumps({"watch": "ready", "rounds": 2}), flush=True)
-        path = self.folder / f"muse-{index + 1}.json"
-        body = await wait_file(path, self.deadline)
-        self.check()
+        body = await self._read(f"muse-{index + 1}.json", f"watch_request_{index + 1}")
         msg = body.get("message")
         require(
             set(body) == {"id", "message"}
@@ -132,21 +153,23 @@ class Watch:
         return self.answer
 
     async def received(self, result):
+        self.progress.stage = f"watch_publish_{self.turn + 1}"
         self.check()
         reply = result["events"][0]["message"]
         require(
             reply["as_of_request"] == self.rid and reply["text"] == self.answer,
             "Unexpected response",
         )
+        publish(self.folder, f"events-{self.turn + 1}.json", result)
+        # A reply can be written even if the progress line or receipt fails.
+        self.progress.published_replies += 1
         self.turn += 1
-        publish(self.folder, f"events-{self.turn}.json", result)
         print(json.dumps({"watch": "reply_published", "turn": self.turn}), flush=True)
         if self.turn == 1:
             self.rid += "-2"
             self.answer = None
         else:
-            receipt = await wait_file(self.folder / "receipt.json", self.deadline)
-            self.check()
+            receipt = await self._read("receipt.json", "watch_receipt")
             require(
                 type(receipt.get("answer")) is int
                 and receipt == dict(id=self.rid, code=self.code, answer=self.expected),

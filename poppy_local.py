@@ -456,6 +456,7 @@ def main(argv=None):
                 files=bool(args.exchange or args.watch),
                 in_memory=args.in_memory,
                 stage=progress.stage,
+                published_replies=progress.published_replies if args.watch else None,
             )
         )
 
@@ -465,9 +466,11 @@ def run(args, progress=None):
         progress = PoppyProgress()
     watch = None
     if args.watch:
+        progress.stage = "watch_setup"
         from poppy_watch import Watch
 
-        watch = Watch(args.watch)
+        watch = Watch(args.watch, progress=progress)
+        progress.stage = "poppy_start"
     with TemporaryDirectory() as tmp:
         result = asyncio.run(
             exchange(
