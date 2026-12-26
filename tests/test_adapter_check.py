@@ -167,6 +167,63 @@ class AdapterCheckTests(unittest.TestCase):
                 self.assertEqual(data["code"], "adapter_run_failed")
                 self.assertNotIn("setup", data)
 
+    def worker_exchange_error(self, frame):
+        def worker(pid, result):
+            lines = [
+                b'{"imports":"ok"}\n',
+                json.dumps({"port": 5000 + pid, "token": "private-detail"}).encode()
+                + b"\n",
+                result,
+            ]
+            return SimpleNamespace(
+                pid=pid,
+                returncode=None,
+                wait=AsyncMock(return_value=0),
+                stdin=Mock(drain=AsyncMock()),
+                stdout=SimpleNamespace(readline=AsyncMock(side_effect=lines)),
+            )
+
+        workers = [worker(1, b'{"sender":"Counter"}\n'), worker(2, frame)]
+        with (
+            patch.object(adapter_check.Demo, "check_imports"),
+            patch.dict(sys.modules, {"a2a_wire": SimpleNamespace(peer_context=Mock())}),
+            patch("asyncio.create_subprocess_exec", side_effect=workers),
+            redirect_stdout(StringIO()) as output,
+            self.assertRaises(SystemExit) as error,
+        ):
+            a2a_local.main([])
+        self.assertEqual(output.getvalue(), "")
+        self.assertNotIn("private-detail", error.exception.code)
+        for proc in workers:
+            proc.stdin.close.assert_called_once()
+            proc.wait.assert_awaited_once()
+        report = json.loads(error.exception.code)
+        self.assertEqual(report["code"], "adapter_run_failed")
+        return report
+
+    def test_launcher_associates_the_exchange_step_with_its_own_worker(self):
+        frame = b'{"error":"exchange_failed","stage":"a2a_retry"}\n'
+        report = self.worker_exchange_error(frame)
+        self.assertEqual(report["sender"], "Sorter")
+        self.assertEqual(report["stage"], "a2a_retry")
+        self.assertIn("replay", report["hint"])
+        self.assertNotIn("in-memory", report["hint"])
+
+    def test_invalid_or_unrelated_exchange_frames_keep_the_generic_failure(self):
+        for line in (
+            b'{"error":"exchange_failed","stage":"private-detail"}\n',
+            b'{"error":"exchange_failed","stage":"poppy_reply"}\n',
+            b'{"error":"exchange_failed","stage":"a2a_retry","sender":"Counter"}\n',
+            b'{"error":"exchange_failed","stage":"private-detail","stage":"a2a_rpc"}\n',
+            b'{"error":"exchange_failed","stage":"a2a_card"}',
+            b'{"error":"private-detail","stage":"a2a_rpc"}\n',
+            b'{"stage":"a2a_accept"}\n',
+        ):
+            with self.subTest(line=line):
+                report = self.worker_exchange_error(line)
+                self.assertNotIn("stage", report)
+                self.assertNotIn("sender", report)
+
     def test_missing_relay_stops_before_touching_private_inputs(self):
         for flag in ("--exchange", "--watch"):
             with (

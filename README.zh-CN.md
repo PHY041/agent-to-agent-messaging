@@ -105,6 +105,8 @@ python a2a_local.py
 
 双方都在写入第一份回信前重发原请求。查看输出中的 `exchanges`，每条记录的 `reply_to` 应等于本端 `local_id`，状态为 `answered`，重试结果为 `deduplicated`。每个库只保留两问两答。退出时移除测试库，回环模式还会关闭两个临时端口。两种模式都不会接入个人信箱。
 
+**哪一方的请求在哪一步失败了？** 两种模式都可查看[标准错误里的 `sender`、`stage` 和 `hint`](docs/adapters.md#where-did-the-standalone-a2a-demo-stop)。例如，`sender=Counter` 且 `stage=a2a_retry` 表示 Counter 已收到 Sorter 的首次答复，在重试同一条排序请求时遇到了问题。
+
 **重试到了另一个进程，会再算一遍吗？** 同一 `MailPair` 实例会合并相同编号和正文的请求。在 macOS 和 Linux 上，使用同一本机信箱路径的其他进程最多等 4 秒，拿到处理权后先核对已存回信。超时就停止本次重试，其他问题仍可同时处理。若首个进程在存信前退出，重试可以重新计算。[离线复测并发重试和异常退出恢复](docs/adapters.md#what-if-an-a2a-retry-arrives-while-the-skill-is-running)。
 
 运行 `python -B bench_a2a_replay.py`，让[同一进程中的 24 个接收实例同时处理同一个请求](docs/adapters.md#how-can-i-measure-a-burst-of-a2a-retries)。接收端在同一个 SQLite 只读快照里核对原信、两条回执和已有回信。检查 `completed` 为 24、`timeouts` 为 0、`skill_calls` 和 `stored_replies` 均为 1。

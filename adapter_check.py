@@ -15,6 +15,18 @@ class PoppyProgress:
     published_replies: int = 0
 
 
+_RELAY_STEPS = {
+    "a2a_card": "Check the A2A Agent Card, JSON-RPC endpoint and advertised text skill.",
+    "a2a_rpc": "Check SendMessage authorization and the JSON-RPC reply context.",
+    "a2a_retry": "Check that the same A2A request returns the original reply on replay.",
+    "a2a_accept": "Check the returned reply against the original local question and its status.",
+}
+
+A2A_EXCHANGE_HINTS = {
+    **_RELAY_STEPS,
+    "a2a_prepare": "Check that the sender can save the local question and build its A2A request.",
+}
+
 _POPPY_HINTS = {
     "poppy_start": "Check Poppy startup and temporary directory access.",
     "poppy_discovery": "Check the Poppy discovery document, origin and signed-out endpoint.",
@@ -22,10 +34,7 @@ _POPPY_HINTS = {
     "poppy_receipt": "Check for one accepted user message at the request cursor.",
     "mailbox_reply": "Run python link.py demo to check local delivery and reply IDs.",
     "a2a_start": "Check the paired A2A service startup and adapter environment.",
-    "a2a_card": "Check the A2A Agent Card, JSON-RPC endpoint and advertised text skill.",
-    "a2a_rpc": "Check SendMessage authorization and the JSON-RPC reply context.",
-    "a2a_retry": "Check that the same A2A request returns the original reply on replay.",
-    "a2a_accept": "Check the returned reply against the original local question and its status.",
+    **_RELAY_STEPS,
     "poppy_reply": "Check for one matching company reply and no extra event at the next cursor.",
     "poppy_close": "Check the final cursor and the conversation's closed state.",
     "cleanup": "Check that the temporary clients, services and mailbox files can close.",
@@ -107,7 +116,13 @@ class Demo:
         print(json.dumps(dict(check="imports_ok", demo="not_run")))
 
     def run_error(
-        self, *, files=False, in_memory=False, stage=None, published_replies=None
+        self,
+        *,
+        files=False,
+        in_memory=False,
+        stage=None,
+        published_replies=None,
+        sender=None,
     ):
         report = dict(
             code="adapter_run_failed",
@@ -129,6 +144,15 @@ class Demo:
                 "Check private folder permissions and exchange state. "
                 "Watch mode requires a fresh empty directory on a POSIX host."
             )
+        elif (
+            sender in ("Counter", "Sorter")
+            and type(stage) is str
+            and stage in A2A_EXCHANGE_HINTS
+        ):
+            report.update(stage=stage, sender=sender)
+            hint = A2A_EXCHANGE_HINTS[stage]
+            if in_memory:
+                hint += " This in-memory run uses no listener."
         elif type(stage) is str and stage in _POPPY_HINTS:
             report["stage"] = stage
             hint = _POPPY_HINTS[stage]

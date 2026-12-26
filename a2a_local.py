@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -12,7 +12,7 @@ import sys
 import tempfile
 from uuid import uuid4
 
-from adapter_check import A2A
+from adapter_check import A2A, A2A_EXCHANGE_HINTS
 from file_drop import mailbox, read_one
 from link import require
 from mail_check import isolated_env
@@ -87,45 +87,82 @@ async def listening(agent, pair, token, *, skill=None):
                 await asyncio.wait_for(serving, 5)
 
 
+class ExchangeError(Exception):
+    """Only fixed demo roles and exchange steps may reach the launcher."""
+
+    def __init__(self, sender, stage):
+        require(type(sender) is str and sender in SKILLS, "Unknown demo agent")
+        require(
+            type(stage) is str and stage in A2A_EXCHANGE_HINTS, "Unknown exchange step"
+        )
+        self.sender = sender
+        self.stage = stage
+
+
+@contextmanager
+def _step(pair, stage):
+    # Each direction owns its own context, even when both share an event loop.
+    try:
+        yield
+    except Exception:
+        raise ExchangeError(pair.role, stage) from None
+
+
 async def exchange(pair, port, token, *, transport=None):
     from a2a_peer import peer_client, send
 
-    async with peer_client(port, token, transport=transport) as (card, client):
-        skill = card.skills[0].id
-        require(
-            card.name == pair.peer and skill in EXAMPLES, "Unexpected agent or skill"
-        )
-        question, expected = EXAMPLES[skill]
-        mid, request = await asyncio.to_thread(pair.prepare, "example", question)
-        first = await send(client, request)
-        # Simulate losing the response before recording it. Rebuild from disk.
-        retry = await asyncio.to_thread(pair.request, mid)
-        second = await send(client, retry)
-        require(request == retry and first == second, "A2A replay changed the answer")
-        posted = await asyncio.to_thread(pair.accept, mid, second)
-        repeated = await asyncio.to_thread(pair.accept, mid, first)
-        rid = posted["id"]
-        require(
-            not posted["duplicate"] and repeated == {"id": rid, "duplicate": True},
-            "Reply replay was not deduplicated",
-        )
+    async with AsyncExitStack() as stack:
+        with _step(pair, "a2a_card"):
+            card, client = await stack.enter_async_context(
+                peer_client(port, token, transport=transport)
+            )
+            skill = card.skills[0].id
+            require(
+                card.name == pair.peer and skill in EXAMPLES,
+                "Unexpected agent or skill",
+            )
+            question, expected = EXAMPLES[skill]
+        with _step(pair, "a2a_prepare"):
+            mid, request = await asyncio.to_thread(pair.prepare, "example", question)
+        with _step(pair, "a2a_rpc"):
+            first = await send(client, request)
+        with _step(pair, "a2a_retry"):
+            # Simulate losing the response before recording it. Rebuild from disk.
+            retry = await asyncio.to_thread(pair.request, mid)
+            second = await send(client, retry)
+            require(
+                request == retry and first == second, "A2A replay changed the answer"
+            )
+        with _step(pair, "a2a_accept"):
+            posted = await asyncio.to_thread(pair.accept, mid, second)
+            repeated = await asyncio.to_thread(pair.accept, mid, first)
+            rid = posted["id"]
+            require(
+                not posted["duplicate"] and repeated == {"id": rid, "duplicate": True},
+                "Reply replay was not deduplicated",
+            )
 
-    answer = await asyncio.to_thread(read_one, pair.local, pair.room, pair.role, rid)
-    require(
-        answer
-        == dict(id=rid, source=pair.peer, to=[pair.role], text=expected, reply_to=mid),
-        "Unexpected local reply",
-    )
-    state = await asyncio.to_thread(
-        pair.local, "status", pair.room, str(mid), "--details"
-    )
-    require(
-        state
-        == dict(
-            id=mid, recipients={pair.peer: "answered"}, reply_ids={pair.peer: [rid]}
-        ),
-        "Inconsistent local delivery",
-    )
+    with _step(pair, "a2a_accept"):
+        answer = await asyncio.to_thread(
+            read_one, pair.local, pair.room, pair.role, rid
+        )
+        require(
+            answer
+            == dict(
+                id=rid, source=pair.peer, to=[pair.role], text=expected, reply_to=mid
+            ),
+            "Unexpected local reply",
+        )
+        state = await asyncio.to_thread(
+            pair.local, "status", pair.room, str(mid), "--details"
+        )
+        require(
+            state
+            == dict(
+                id=mid, recipients={pair.peer: "answered"}, reply_ids={pair.peer: [rid]}
+            ),
+            "Inconsistent local delivery",
+        )
     return dict(
         sender=pair.role,
         discovered=card.name,
@@ -229,7 +266,15 @@ async def worker():
             # Private parent-child pipe only. No token in argv, card, logs or report.
             print(json.dumps(dict(port=port, token=token)), flush=True)
             bootstrap = await read_control()
-            report = await exchange(pair, **bootstrap)
+            try:
+                report = await exchange(pair, **bootstrap)
+            except ExchangeError as exc:
+                # Signal before closing the listener can disrupt the other direction.
+                print(
+                    json.dumps({"error": "exchange_failed", "stage": exc.stage}),
+                    flush=True,
+                )
+                return 1
             print(json.dumps(report), flush=True)
             require(await read_control() == {"finish": True}, "Expected shutdown")
         print(json.dumps({"stored": _stored(pair)}), flush=True)
@@ -265,14 +310,28 @@ async def child(root):
                 await proc.wait()
 
 
-async def command(proc, request):
+def _unique_fields(items):
+    fields = dict(items)
+    require(len(fields) == len(items), "Duplicate worker field")
+    return fields
+
+
+async def command(proc, request, *, sender=None):
     proc.stdin.write((json.dumps(request) + "\n").encode())
     await proc.stdin.drain()
     line = await proc.stdout.readline()
-    require(line, "Local agent stopped unexpectedly")
-    response = json.loads(line)
-    if "error" in response:
-        raise ValueError(response["error"])
+    require(line.endswith(b"\n"), "Local agent stopped unexpectedly")
+    response = json.loads(line, object_pairs_hook=_unique_fields)
+    require(isinstance(response, dict), "Invalid worker response")
+    if "error" in response or "stage" in response:
+        if (
+            sender is not None
+            and response.keys() == {"error", "stage"}
+            and response["error"] == "exchange_failed"
+        ):
+            # The launcher knows which worker asked. Never copy a claimed sender.
+            raise ExchangeError(sender, response["stage"])
+        raise ValueError("Local agent failed")
     return response
 
 
@@ -302,7 +361,10 @@ async def run_pair(root):
         await confirm_imports(a, b)
         left, right = await asyncio.gather(command(a, first), command(b, second))
         require(left["port"] != right["port"], "Expected distinct listeners")
-        results = await asyncio.gather(command(a, right), command(b, left))
+        results = await asyncio.gather(
+            command(a, right, sender=first["name"]),
+            command(b, left, sender=second["name"]),
+        )
         counts = await asyncio.gather(
             command(a, {"finish": True}), command(b, {"finish": True})
         )
@@ -387,6 +449,10 @@ def main(argv=None):
         return
     try:
         print(json.dumps(check(in_memory=args.in_memory), ensure_ascii=False))
+    except ExchangeError as exc:
+        sys.exit(
+            demo.run_error(in_memory=args.in_memory, stage=exc.stage, sender=exc.sender)
+        )
     except WorkerImportError as exc:
         sys.exit(exc.report())
     except Exception:
@@ -401,7 +467,7 @@ if __name__ == "__main__":
             sys.exit(1)
         print(json.dumps({"imports": "ok"}), flush=True)
         try:
-            asyncio.run(worker())
+            sys.exit(asyncio.run(worker()))
         except Exception as exc:
             # Avoid exposing SDK request data, access tokens or local paths.
             print(json.dumps({"error": type(exc).__name__}), flush=True)

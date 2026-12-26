@@ -136,6 +136,8 @@ By default, Counter and Sorter run in separate processes with separate temporary
 
 Both agents retry the same A2A 1.0 JSON-RPC request and verify a single reply tied to the local question. The program closes any listeners, removes its test data and prints a JSON report. These are deterministic skills. No model or user account is involved. See [pairing and compatibility](docs/adapters.md#paired-a2a-agents-on-loopback).
 
+**Which direction failed?** In either mode, look for [`sender`, `stage` and `hint` on stderr](docs/adapters.md#where-did-the-standalone-a2a-demo-stop). For example, `sender=Counter` with `stage=a2a_retry` means Counter stopped while replaying its sorting request to Sorter. The first request already returned a reply.
+
 **What if a retry reaches a second worker?** On macOS and Linux, paired receivers using the same local mailbox path wait up to four seconds for the active worker, then check the stored reply. A timeout leaves the first worker in control. Other questions can finish independently. If the worker exits before saving, a retry can run the skill again. [Test concurrent retries and crash recovery](docs/adapters.md#what-if-an-a2a-retry-arrives-while-the-skill-is-running) without opening a port.
 
 Run `python -B bench_a2a_replay.py` to [try 24 simultaneous deliveries of one request](docs/adapters.md#how-can-i-measure-a-burst-of-a2a-retries). Each receiver checks the question, both receipts and any stored answer in one SQLite snapshot. Look for 24 completions, one skill call and one stored reply.

@@ -109,16 +109,59 @@ class InMemoryDemoTests(unittest.TestCase):
             self.assertEqual(exchange["status"], "answered")
             self.assertEqual(exchange["retry"], "deduplicated")
 
-    def test_failed_discovery_stays_offline_and_redacts_the_error(self):
+    def failed_direction(self, sender, failure):
+        exchange = a2a_local.exchange
+        completed = []
+
+        async def fail_one_way(pair, port, token, *, transport):
+            if pair.role != sender:
+                report = await exchange(pair, port, token, transport=transport)
+                completed.append(report["sender"])
+                return report
+
+            handle = transport.handle_async_request
+            steps = iter(("card", "send", "replay"))
+
+            async def unavailable(request):
+                if next(steps) == failure:
+                    raise OSError("private-detail")
+                return await handle(request)
+
+            if failure in ("prepare", "accept"):
+                fault = patch.object(
+                    pair, failure, side_effect=OSError("private-detail")
+                )
+            else:
+                fault = patch.object(transport, "handle_async_request", unavailable)
+            with fault:
+                return await exchange(pair, port, token, transport=transport)
+
         with (
-            patch(
-                "httpx.ASGITransport.handle_async_request",
-                side_effect=OSError("private-detail"),
-            ),
+            patch.object(a2a_local, "exchange", fail_one_way),
+            redirect_stderr(StringIO()) as errors,
             self.assertRaises(SystemExit) as error,
         ):
             self.run_demo()
-        self.assertNotIn("private-detail", error.exception.code)
+        self.assertCountEqual([*completed, sender], ["Counter", "Sorter"])
+        self.assertNotIn("private-detail", errors.getvalue() + error.exception.code)
         report = json.loads(error.exception.code)
+        self.assertEqual(
+            set(report), {"code", "check", "error", "hint", "sender", "stage"}
+        )
         self.assertEqual(report["code"], "adapter_run_failed")
+        self.assertEqual(report["sender"], sender)
         self.assertIn("in-memory", report["hint"])
+        return report
+
+    def test_failed_direction_keeps_its_own_stage_when_peer_succeeds(self):
+        for sender, failure, stage, hint in (
+            ("Sorter", "card", "a2a_card", "Agent Card"),
+            ("Counter", "prepare", "a2a_prepare", "question"),
+            ("Sorter", "send", "a2a_rpc", "SendMessage"),
+            ("Counter", "replay", "a2a_retry", "replay"),
+            ("Sorter", "accept", "a2a_accept", "status"),
+        ):
+            with self.subTest(stage=stage):
+                report = self.failed_direction(sender, failure)
+                self.assertEqual(report["stage"], stage)
+                self.assertIn(hint, report["hint"])

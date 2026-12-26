@@ -467,7 +467,7 @@ The [import check](../adapter_check.py) loads the selected adapters in the curre
 | --- | --- |
 | `missing_adapter_dependencies` | Check `missing_modules`. Use the suggested `setup` commands for a fresh environment, then run `retry`. The combined demo needs both [Poppy](../requirements-poppy.txt) and [A2A](../requirements-a2a.txt). |
 | `adapter_import_failed` | A module failed to load or its installation could not be inspected. Check for incompatible packages, missing transitive dependencies or local files shadowing installed modules. Try the listed setup in a clean environment. |
-| `adapter_run_failed` | The launcher passed its import check. For a synthetic Poppy run, [look up the failed stage](#where-did-the-poppy-to-a2a-demo-stop). If no stage is available, follow the mode-specific hint. |
+| `adapter_run_failed` | The launcher passed its import check. Look up the failed stage for [standalone A2A](#where-did-the-standalone-a2a-demo-stop) or [Poppy](#where-did-the-poppy-to-a2a-demo-stop). If no stage is available, follow the mode-specific hint. |
 
 Setup failures exit with status 1 and `check=not_run`. The commands are suggestions. Nothing is installed automatically. The retry keeps `--check-deps` or `--in-memory` when selected. For `--watch` or `--exchange`, the suggested retry runs the synthetic demo and leaves out private paths. Review the exchange state separately before resuming a file session.
 
@@ -585,6 +585,20 @@ Counter and Sorter share one process. The A2A SDK uses HTTPX's ASGI transport to
 | `mailbox_rows` | `[4, 4]` means two questions and two replies per mailbox. |
 
 Use `--check-deps` separately for imports alone. Omit both flags to test worker isolation and loopback networking.
+
+## Where did the standalone A2A demo stop?
+
+If an exchange fails, `python a2a_local.py` with or without `--in-memory` exits with status 1, leaves stdout empty and writes JSON with `code=adapter_run_failed` to stderr. For a known step, read `sender`, `stage` and `hint`. The report identifies one failed direction. The `sender` is the agent that asked the question (`Counter` or `Sorter`). Either side could have caused the failure.
+
+| Stage | What to check |
+| --- | --- |
+| `a2a_card` | Check the peer's Agent Card, JSON-RPC endpoint and advertised text skill. |
+| `a2a_prepare` | Check that the sender can save the question in its temporary mailbox and build the request from it. |
+| `a2a_rpc` | Check authorization for the first `SendMessage` and the reply context. The peer may already have received the request. |
+| `a2a_retry` | Check that the sender rebuilds the same request from disk and gets the same reply on replay. |
+| `a2a_accept` | Check that both responses map to one stored reply to the original question and the status is `answered`. |
+
+Startup or cleanup failures may have only a general `hint`. For `stage=worker_imports`, [check the worker environment](#why-can-the-a2a-launcher-find-the-sdk-when-a-worker-cannot).
 
 ## Paired Poppy text conversations
 
