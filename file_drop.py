@@ -129,16 +129,22 @@ def read_one(local, room, role, mid):
 
 
 def read_file(path, *, object_pairs_hook=None):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Expected a regular file")
+    with path.open("rb") as f:
+        return read_object(f, object_pairs_hook=object_pairs_hook)
+
+
+def read_object(stream, *, object_pairs_hook=None):
+    """Apply the same size and duplicate-field checks to an already open file."""
+
     def checked_object(pairs):
         obj = dict(pairs)
         if len(obj) != len(pairs):
             raise ValueError("Duplicate JSON field")
         return obj if object_pairs_hook is None else object_pairs_hook(pairs)
 
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("Expected a regular file")
-    with path.open("rb") as f:
-        data = f.read(16385)
+    data = stream.read(16385)
     if len(data) > 16384:
         raise ValueError("File too large")
     obj = json.loads(data.decode("utf8"), object_pairs_hook=checked_object)

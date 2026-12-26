@@ -22,6 +22,7 @@ import httpx
 from file_drop import CollectionError
 from mail_check import isolated_env
 from poppy_https import in_process
+from poppy_inspect import inspect_watch
 from poppy_local import deliver, exchange, file_request, main, reviewed_answer
 from poppy_mail import PoppyMailbox
 from poppy_watch import Watch, publish, wait_file
@@ -288,6 +289,13 @@ class WatchDiagnosticTests(unittest.TestCase):
         elif stage == "watch_request_2":
             inputs[1] = request(rid + "-2", f"{codes[0]} | 68 | 31+12=?")
 
+        async def desktop_input(path, deadline):
+            body = inputs.pop(0)
+            if isinstance(body, TimeoutError):
+                raise body
+            publish(path.parent, path.name, body)
+            return await wait_file(path, deadline)
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             folder = root / "private-exchange"
@@ -301,7 +309,7 @@ class WatchDiagnosticTests(unittest.TestCase):
                 patch("socket.socket.connect", side_effect=AssertionError) as connect,
                 patch("poppy_watch.token_hex", side_effect=[rid, *codes]),
                 patch("poppy_watch.randbelow", return_value=0),
-                patch("poppy_watch.wait_file", side_effect=inputs),
+                patch("poppy_watch.wait_file", desktop_input),
                 redirect_stdout(StringIO()) as output,
                 self.assertRaises(SystemExit) as failure,
             ):
@@ -315,6 +323,27 @@ class WatchDiagnosticTests(unittest.TestCase):
             self.assertEqual(report.get("stage"), stage)
             self.assertIs(type(report["published_replies"]), int)
             self.assertEqual(report["published_replies"], published)
+            if stage == "watch_receipt_timeout":
+                # Check files produced by both real adapter paths. A late receipt
+                # can complete the set, but cannot prove that the run closed.
+                self.assertEqual(
+                    inspect_watch(folder),
+                    dict(
+                        scope="watch_files",
+                        check="incomplete",
+                        stage="watch_receipt",
+                        matched_replies=2,
+                    ),
+                )
+                publish(
+                    folder,
+                    "receipt.json",
+                    dict(id=rid + "-2", code=codes[2], answer=43),
+                )
+                self.assertEqual(
+                    inspect_watch(folder),
+                    dict(scope="watch_files", check="consistent", matched_replies=2),
+                )
             for secret in (
                 str(root),
                 "private-wrong-id",
