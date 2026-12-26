@@ -173,6 +173,10 @@ class ResumeTest(unittest.TestCase):
         )
         self.assertEqual(first.count("--only"), 1)
         self.assertIn("inbox work --as lead --only 2\n", first)
+        self.assertIn(
+            "Read replies still pending review | inbox work --as lead --pending-replies --ids 2\n",
+            first,
+        )
         self.assertIn(f"Next page  --cursor {cursor}\n", first)
         after = args + f" --cursor {cursor} --explain en"
         last = self.explain(after)
@@ -269,7 +273,7 @@ class ResumeTest(unittest.TestCase):
             page = self.explain(args + suffix + " --explain zh")
             for hidden in ("private", "Hidden", "Answered", "Later", str(self.db)):
                 self.assertNotIn(hidden, page)
-            lines = [line for line in page.splitlines() if "--ids" in line]
+            lines = [line for line in page.splitlines() if "--unanswered" in line]
             self.assertEqual(len(lines), 1)
             label, command = lines[0].strip().split(" | ")
             self.assertEqual(label, "读取仍待我回复的原信")
@@ -327,6 +331,23 @@ class ResumeTest(unittest.TestCase):
             self.explain(args + " --cursor " + first["next_cursor"] + " --explain zh"),
         ]
         for page, expected in zip(pages, ([5, 4], [2])):
+            [batch] = [
+                line.strip()
+                for line in page.splitlines()
+                if "--pending-replies" in line
+            ]
+            label, command = batch.split(" | ")
+            self.assertEqual(label, "读取仍待处理的回信")
+            self.assertEqual(
+                command,
+                "inbox 评审 --as 主持人 --pending-replies --ids "
+                + " ".join(map(str, expected)),
+            )
+            if expected == [5, 4]:
+                saved = command
+            result = self.call(command)
+            self.assertEqual([m["id"] for m in result["messages"]], expected)
+            self.assertEqual(result["handled_ids"], [])
             commands = [
                 line.split(" | ")[-1] for line in page.splitlines() if "--only" in line
             ]
@@ -343,6 +364,28 @@ class ResumeTest(unittest.TestCase):
         refreshed = self.explain(args + " --explain zh")
         self.assertNotIn("--only 5", refreshed)
         self.assertIn("--only 2", refreshed)
+        self.call("reply 评审 1 --as 编辑 --key later", "Later")
+        before = self.db.read_bytes()
+        result = self.call(saved)
+        self.assertEqual([m["id"] for m in result["messages"]], [4])
+        self.assertEqual(result["handled_ids"], [5])
+        self.assertEqual(self.db.read_bytes(), before)
+        refreshed = self.explain(args + " --explain zh")
+        self.assertIn("--pending-replies --ids 6 4\n", refreshed)
+
+    def test_pending_reply_command_uses_only_distinct_ids_on_the_page(self):
+        view = self.call("resume work --as lead")
+
+        def render(ids):
+            view["replies"] = [dict(id=mid, source="dev", reply_to=1) for mid in ids]
+            view["totals"]["replies"] = len(ids)
+            return explain_resume(view, "en", reply_commands=True)
+
+        ids = [MAX_ID, *range(100, 1, -1)]
+        self.assertIn("--pending-replies --ids " + " ".join(map(str, ids)), render(ids))
+        for invalid in ([2, 2], ids + [101]):
+            with self.assertRaises(ValueError):
+                render(invalid)
 
     def test_followups_are_pending_replies_until_acknowledged_or_answered(self):
         q = self.call("send work --from lead --to dev --key ask", "Ready?")["id"]

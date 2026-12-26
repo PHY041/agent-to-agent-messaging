@@ -31,6 +31,7 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 | `inbox ROOM --as ROLE --only ID` | Returns exactly one addressed message in the same envelope. Absent and unaddressed IDs both fail. Cannot be combined with `--after` or `--limit`. |
 | `inbox ROOM --as ROLE --ids ID [ID ...]` | Reads 1–100 distinct addressed messages in the requested order. If any ID is missing or outside this inbox, the entire request fails before fetching bodies. Omit `--only`, `--after` and `--limit`. |
 | `inbox ROOM --as ROLE --unanswered --ids ID [ID ...]` | [Rechecks selected originals](handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer) in one read-only snapshot. Use `--only ID` in place of `--ids` for one original. |
+| `inbox ROOM --as ROLE --pending-replies --ids ID [ID ...]` | [Rechecks selected replies](handoff.md#which-replies-still-need-review) in one read-only snapshot. Use `--only ID` for one reply. |
 | `thread ROOM [--after N]` | Returns all room messages, including replies between other roles. An inbox is a filter, not a privacy boundary. |
 | `ack ROOM ID --as ROLE` | Marks that recipient acknowledged. Repeated acknowledgments preserve the current state. |
 | `ack-many ROOM ID [ID ...] --as ROLE` | Acknowledges 1–100 distinct addressed IDs in one transaction. Returns `receipts` in request order, each with the same fields as `ack`. If any ID is invalid, missing, outside the room or addressed only to others, no delivery changes. |
@@ -43,6 +44,8 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 | `statuses ROOM ID [ID ...] --as RECIPIENT --own-replies` | [Check 1–100 questions addressed to one role](#which-questions-did-my-role-answer). Returns only that role's receipts and direct reply IDs in request order. Omit `--details`. |
 
 With `--unanswered`, select 1–100 distinct original messages addressed to this role. Omit `--after`, `--limit`, `--wait` and all reply filters. A reply ID or an unavailable ID rejects the entire request. `messages` contains pending and acknowledged originals. `answered_ids` lists the originals this role already answered, without their bodies. Each list preserves request order. If this role has answered every question, `messages` is empty. Another recipient's reply leaves this role's question open.
+
+With `--pending-replies`, select 1–100 distinct reply IDs addressed to this role, including replies to replies. An original or unavailable ID rejects the entire selection before any body is fetched. Omit `--unanswered`, `--after`, `--limit`, `--wait` and parent or recipient filters. The result contains `room`, pending replies in `messages` and acknowledged or answered reply IDs in `handled_ids`. Both lists preserve request order. When all selected replies have been handled, `messages` is empty. Receipts stay unchanged.
 
 Use `--after` with the last processed ID. Advance a cursor only after storing the result locally. The cursor is exclusive. Use a different cursor per database, room, role and read mode.
 
@@ -261,7 +264,7 @@ wait "$writer"
 
 The inbox command returns reply 4 with `reply_to` equal to 1. Note 3 stays pending. Replacing `--replies-to 1` with `--replies-to-key q` gives the same result. Without `--after 2`, the earlier reply can satisfy the wait immediately, even if acknowledged.
 
-Choose 1–240 whole seconds. The CLI checks immediately and returns the first nonempty JSON page with the usual `--limit` and `next_after` rules. It releases database locks between reads. It never acknowledges mail, resends the question or starts an assistant. Omit `--only`, `--ids` and `--unanswered`. The [MCP `inbox` tool](adapters.md#how-do-i-wait-for-a-direct-reply-over-mcp) accepts `wait` in seconds. Both interfaces check once by default.
+Choose 1–240 whole seconds. The CLI checks immediately and returns the first nonempty JSON page with the usual `--limit` and `next_after` rules. It releases database locks between reads. It never acknowledges mail, resends the question or starts an assistant. Omit `--only`, `--ids`, `--unanswered` and `--pending-replies`. The [MCP `inbox` tool](adapters.md#how-do-i-wait-for-a-direct-reply-over-mcp) accepts `wait` in seconds. Both interfaces check once by default.
 
 If the deadline expires before a matching page returns, the CLI exits with status 1, leaves stdout empty and writes JSON with `code` set to `reply_timeout` on stderr. A reply can still arrive later. A sender key missing on the first check gives [`lookup_not_found`](#did-the-lookup-fail-or-is-the-key-missing). If the CLI cannot verify the mailbox or detects a change of parent during the wait, it reports `lookup_unavailable`. Stop, check the cause and keep the same parent and cursor for the next read.
 

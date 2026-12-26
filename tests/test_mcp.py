@@ -1050,6 +1050,120 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertNotIn("Private", str(failure))
 
+    async def test_pending_replies_rechecks_saved_reply_ids_after_reconnect(self):
+        def send(role, target, key, parent=None):
+            note = SimpleNamespace(room="desk", role=role, key=key, text=key)
+            return post(db, note, [target], parent)["id"]
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            question = send("editor", "reviewer", "review")
+            first = send("reviewer", "editor", "first", question)
+            seen = send("reviewer", "editor", "private-seen", question)
+            done = send("reviewer", "editor", "private-done", question)
+            earlier = send("reviewer", "editor", "another", question)
+            followup = send("editor", "reviewer", "followup", earlier)
+            nested = send("reviewer", "editor", "nested", followup)
+        async with self.client("editor") as reader:
+            snapshot = await reader.call_tool("resume", {})
+            ids = [r["id"] for r in snapshot.structuredContent["replies"]]
+            self.assertEqual(ids, [nested, done, seen, first])
+
+        mailbox(self.db, "ack", "desk", str(seen), "--as", "editor")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            send("editor", "reviewer", "answer", done)
+            send("reviewer", "editor", "later", question)
+            original = send("observer", "editor", "original")
+        before = self.db.read_bytes()
+        async with self.client("editor") as returning:
+            tools = {
+                t.name: t.inputSchema for t in (await returning.list_tools()).tools
+            }
+            flag = tools["inbox"]["properties"]["pending_replies"]
+            self.assertEqual(flag["type"], "boolean")
+            self.assertIs(flag["default"], False)
+            read = returning.call_tool
+            args = dict(only=ids, pending_replies=True)
+            selected = await read("inbox", args)
+            self.assertFalse(selected.isError)
+            history = (await read("inbox", dict(only=ids))).structuredContent
+            one, _, _, last = history["messages"]
+            self.assertNotIn("handled_ids", history)
+            self.assertEqual(
+                selected.structuredContent,
+                dict(history, messages=[one, last], handled_ids=[done, seen]),
+            )
+            self.assertNotIn("private-", str(selected))
+            single = await read("inbox", dict(args, only=seen))
+            self.assertEqual(
+                single.structuredContent, dict(history, messages=[], handled_ids=[seen])
+            )
+            for invalid in (
+                dict(only=None),
+                dict(only=[first, first]),
+                dict(only=[first, original]),
+                dict(only=[first, followup]),
+                dict(unanswered=True),
+                dict(after=1),
+                dict(limit=1),
+                dict(replies_to=question),
+                dict(replies_to_key="review"),
+                dict(replies_from="reviewer"),
+                dict(wait=1),
+                *(dict(pending_replies=v) for v in ("true", 1, None)),
+            ):
+                with self.subTest(invalid=invalid):
+                    bad = await read("inbox", dict(args, **invalid))
+                    self.assertTrue(bad.isError)
+                    self.assertNotIn("messages", bad.structuredContent or {})
+                    self.assertNotIn("private-", str(bad))
+        self.assertEqual(self.db.read_bytes(), before)
+
+    async def test_pending_replies_rejects_stale_or_wider_cli_results(self):
+        app = build(self.db, "desk", "editor", False)
+        args = dict(only=[7, 4, 3, 2], pending_replies=True)
+        row = dict(id=7, source="reviewer", to=["editor"], text="Private", reply_to=5)
+        other = dict(row, id=3, reply_to=1)
+        page = dict(room="desk", messages=[row, other], handled_ids=[4, 2])
+        with patch("mailbox_mcp.mailbox", return_value=page.copy()) as command:
+            result = await app.call_tool("inbox", args)
+            command.assert_called_once_with(
+                self.db,
+                "inbox",
+                "desk",
+                "--as",
+                "editor",
+                "--ids",
+                "7",
+                "4",
+                "3",
+                "2",
+                "--pending-replies",
+            )
+            self.assertFalse(result.isError)
+        for bad in (
+            ValueError("Private"),
+            dict(room="desk", messages=[row, other]),
+            dict(page, answered_ids=[]),
+            dict(page, messages=[other, row]),
+            *(
+                dict(page, handled_ids=v)
+                for v in ([4], [2, 4], [4, 4], [4, 3], [4, 2.0])
+            ),
+            *(
+                dict(page, messages=[dict(row, reply_to=v), other])
+                for v in (None, True, 0, 2, 7)
+            ),
+            dict(page, messages=[dict(row, to=["editor", "observer"]), other]),
+        ):
+            with self.subTest(data=bad), patch("mailbox_mcp.mailbox") as command:
+                command.side_effect = [bad]
+                failure = await app.call_tool("inbox", args)
+                self.assertTrue(failure.isError)
+                self.assertEqual(
+                    failure.structuredContent["code"], "lookup_unavailable"
+                )
+                self.assertNotIn("Private", str(failure))
+
     async def test_replies_by_key_reject_invalid_pages_without_echoing_content(self):
         app = build(self.db, "desk", "editor", False)
         note = dict(id=3, source="reviewer", to=["editor"], text="Private", reply_to=1)
