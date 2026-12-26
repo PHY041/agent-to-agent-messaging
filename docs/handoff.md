@@ -39,10 +39,12 @@ For the room in the walkthrough, run `python3 link.py --db "$db" resume launch -
 Under **Waiting on others**, `resume --explain` gives each recipient on this page a separate command, even when several people received the same question. In the walkthrough, the planner is still waiting for the editor.
 
 ```text
-  #1  editor acknowledged receipt and still owes a reply. | inbox launch --as planner --replies-to 1 --replies-from editor --wait 30
+  #1  editor acknowledged receipt and still owes a reply. | inbox launch --as planner --replies-to 1 --replies-from editor --pending-replies --wait 30
 ```
 
-Copy the part starting with `inbox` after `python3 link.py --db "$db"`. If the editor has since answered question 1, the command returns [the editor's replies](protocol.md#how-do-i-read-replies-from-one-recipient) immediately. Otherwise it waits up to 30 seconds. Another update from the reviewer won't end the wait. Reading leaves receipts unchanged. On `reply_timeout`, run the same command again.
+Copy the part starting with `inbox` after `python3 link.py --db "$db"`. The command returns [the editor's pending replies](protocol.md#which-direct-replies-still-need-review) to question 1 immediately or waits up to 30 seconds for one. Updates from the reviewer and replies the planner already acknowledged or answered won't end the wait. Reading leaves receipts unchanged. Add `--pending-replies` to older saved commands that lack it.
+
+On `reply_timeout`, another planner session may already have handled the editor's answer. Before resending, remove `--pending-replies --wait 30` to [check the same editor's reply history](protocol.md#how-do-i-read-replies-from-one-recipient) immediately.
 
 ## How do I read only the questions I still need to answer?
 

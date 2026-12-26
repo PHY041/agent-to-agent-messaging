@@ -59,6 +59,14 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         return result.stdout
 
+    @staticmethod
+    def wait_commands(page):
+        return [
+            line.split(" | ")[-1]
+            for line in page.splitlines()
+            if " | inbox " in line and "--wait" in line
+        ]
+
     def assert_resume(
         self, role, *, room="work", incoming=(), waiting_on=(), replies=(), limit=None
     ):
@@ -159,9 +167,10 @@ class ResumeTest(unittest.TestCase):
         self.assertIn("Waiting on others (1 shown, 2 total)", first)
         self.assertIn(
             "#1  docs acknowledged receipt and still owes a reply. | "
-            "inbox work --as lead --replies-to 1 --replies-from docs --wait 30\n",
+            "inbox work --as lead --replies-to 1 --replies-from docs --pending-replies --wait 30\n",
             first,
         )
+        self.assertIn("Waits skip handled replies.", first)
         self.assertNotIn("#1  ops", first)
         self.assertIn(
             "#3  From ops. You acknowledged it. Your reply is pending.", first
@@ -181,6 +190,7 @@ class ResumeTest(unittest.TestCase):
         after = args + f" --cursor {cursor} --explain en"
         last = self.explain(after)
         self.assertIn("#1  ops has not acknowledged or replied.", last)
+        self.assertEqual(last.count("reply_timeout"), 1)
         self.assertIn("Replies to review (0 shown, 1 total)", last)
         self.assertNotIn("--ids", last)
         self.assertNotIn("--only", last)
@@ -195,6 +205,7 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(empty.count("(0 shown, 1 total)"), 3)
         self.assertNotIn("#", empty)
         self.assertNotIn("--cursor", empty)
+        self.assertNotIn("reply_timeout", empty)
 
     def test_explain_wait_commands_follow_each_visible_recipient(self):
         self.call("create 评审 主持人 编辑 开发 运维")
@@ -209,9 +220,11 @@ class ResumeTest(unittest.TestCase):
             page = self.explain(args + suffix + " --explain zh")
             for secret in ("Hidden", "private", str(self.db)):
                 self.assertNotIn(secret, page)
-            return [
-                line.split(" | ")[-1] for line in page.splitlines() if "--wait" in line
-            ]
+            waits = self.wait_commands(page)
+            self.assertEqual(page.count("reply_timeout"), 1 if waits else 0)
+            if waits:
+                self.assertIn("只等未处理的回信", page)
+            return waits
 
         before = self.db.read_bytes()
         cursor = self.call("resume " + args + " --limit 1")["next_cursor"]
@@ -219,7 +232,7 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(
             copied,
             [
-                f"inbox 评审 --as 主持人 --replies-to 1 --replies-from {peer} --wait 30"
+                f"inbox 评审 --as 主持人 --replies-to 1 --replies-from {peer} --pending-replies --wait 30"
                 for peer in ("编辑", "运维")
             ],
         )
@@ -239,14 +252,33 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(commands(), [])
         self.assertEqual(self.db.read_bytes(), before)
 
+    def test_saved_wait_skips_replies_handled_by_another_session(self):
+        self.call("send work --from lead --to docs dev --key review", "Ready?")
+        self.call("reply work 1 --as dev --key build", "Unrelated")
+        page = self.explain("work --as lead --explain")
+        [saved] = self.wait_commands(page)
+        self.call("reply work 1 --as docs --key draft", "First draft")
+        self.call("ack work 3 --as lead")
+        self.call("reply work 1 --as docs --key update", "Updated")
+        self.call("reply work 4 --as lead --key follow", "Any changes?")
+        self.call("reply work 1 --as docs --key final", "Final draft")
+
+        before = self.db.read_bytes()
+        self.assertEqual(self.call(saved), self.call("inbox work --as lead --only 6"))
+        history = saved.removesuffix(" --pending-replies --wait 30")
+        self.assertEqual([m["id"] for m in self.call(history)["messages"]], [3, 4, 6])
+        self.assertEqual(self.db.read_bytes(), before)
+
     def test_explain_wait_commands_require_valid_parent_ids(self):
         self.call("send work --from lead --to docs --key ask", "Ready?")
         view = self.call("resume work --as lead")
-        self.assertNotIn("--wait", explain_resume(view, "en", reply_commands=False))
+        demo = explain_resume(view, "en", reply_commands=False)
+        self.assertNotIn("--wait", demo)
+        self.assertNotIn("reply_timeout", demo)
         row = view["waiting_on"][0]
         row["id"] = MAX_ID
         self.assertIn(
-            f"--replies-to {MAX_ID} --replies-from docs --wait 30",
+            f"--replies-to {MAX_ID} --replies-from docs --pending-replies --wait 30",
             explain_resume(view, "en", reply_commands=True),
         )
         for bad in (True, "1 --after 3", 0, MAX_ID + 1):
@@ -334,7 +366,7 @@ class ResumeTest(unittest.TestCase):
             [batch] = [
                 line.strip()
                 for line in page.splitlines()
-                if "--pending-replies" in line
+                if "--pending-replies --ids" in line
             ]
             label, command = batch.split(" | ")
             self.assertEqual(label, "读取仍待处理的回信")

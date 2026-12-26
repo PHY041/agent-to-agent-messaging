@@ -77,7 +77,9 @@ python3 link.py --db "$db" inbox launch --as planner --only 2
 
 The fresh database gives the first question ID 1. In an existing room, use the ID returned by `send`. Keep the database path if you want to return later.
 
-Run `python3 link.py --db "$db" resume launch --as planner --explain` to see who still owes a reply without reading message text. Append the `inbox` command on the editor's line to the same `python3 link.py --db "$db"` prefix to [wait up to 30 seconds for the editor](docs/handoff.md#how-do-i-wait-for-one-reviewer-after-a-handoff). The reviewer's line [opens reply 2](docs/handoff.md#which-id-opens-the-reply). If another planner session may have handled it, use [`inbox launch --as planner --pending-replies --only 2`](docs/handoff.md#which-replies-still-need-review) to skip the body once acknowledged or answered.
+Run `python3 link.py --db "$db" resume launch --as planner --explain` to see who still owes a reply without reading message text. Append the editor's `inbox` command to `python3 link.py --db "$db"` to [wait up to 30 seconds for a pending reply](docs/handoff.md#how-do-i-wait-for-one-reviewer-after-a-handoff). It skips replies another planner session has acknowledged or answered. On `reply_timeout`, remove `--pending-replies --wait 30` to check the editor's history for question 1 before resending.
+
+The reviewer's line [opens reply 2](docs/handoff.md#which-id-opens-the-reply). If another planner session may have handled it, use [`inbox launch --as planner --pending-replies --only 2`](docs/handoff.md#which-replies-still-need-review) to skip the body once acknowledged or answered.
 
 **Which questions still need my reply?** Run `python3 link.py --db "$db" resume launch --as editor --explain`. The editor acknowledged question 1 and still owes an answer. Run `python3 link.py --db "$db" inbox launch --as editor --unanswered --ids 1` to [recheck it before reading](docs/handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer). If another editor session has since answered, the command lists 1 in `answered_ids` and skips the body.
 

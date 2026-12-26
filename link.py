@@ -234,7 +234,8 @@ def cli():
     )
     resume_cmd.epilog = (
         "With --explain, copy the inbox command beside a recipient to wait up to "
-        "30 seconds for their answer. The command for incoming questions skips "
+        "30 seconds for a pending reply. To check that recipient's history right "
+        "away, omit --pending-replies and --wait 30. The command for incoming questions skips "
         "those you have answered. Recheck pending replies together or read "
         "individual replies from history. "
         "Reuse the same link.py --db PATH prefix."
@@ -612,7 +613,8 @@ def explain_resume(view, language, *, reply_commands=False):
         )
         return rows
 
-    for row in section("waiting_on", "等对方回复" if zh else "Waiting on others"):
+    waiting = section("waiting_on", "等对方回复" if zh else "Waiting on others")
+    for row in waiting:
         mid, recipient = row["id"], name(row["recipient"])
         require(type(mid) is int and 0 < mid <= MAX_ID, "Invalid question ID")
         if row["status"] == "acknowledged":
@@ -626,9 +628,17 @@ def explain_resume(view, language, *, reply_commands=False):
         if reply_commands:
             state += (
                 f" | inbox {room} --as {role} --replies-to {mid}"
-                f" --replies-from {recipient} --wait 30"
+                f" --replies-from {recipient} --pending-replies --wait 30"
             )
         lines.append(f"  #{mid}  {recipient} {state}")
+
+    if reply_commands and waiting:
+        lines.append(
+            "  只等未处理的回信。若遇到 reply_timeout，复制命令到收件人名称为止，先查历史再决定是否重发。"
+            if zh
+            else "  Waits skip handled replies. On reply_timeout, copy the command "
+            "through the recipient name to check history before resending."
+        )
 
     incoming = section("incoming", "待我回复" if zh else "Awaiting your reply")
     for row in incoming:
