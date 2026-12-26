@@ -353,12 +353,14 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         For direct replies to a message you sent, use replies_to for its ID or
         replies_to_key for its exact retry key. A known key can have no replies.
         A missing key returns lookup_not_found. A failed read returns lookup_unavailable.
-        Results include acknowledged replies in ascending ID order (default 20 per page).
+        By default, pages include handled replies in ascending ID order (20 per page).
+        With either parent, set pending_replies=true to skip acknowledged or
+        answered replies before paging or waiting. Parent pages omit handled_ids.
         Keep the same parent and pass next_after as after to continue (limit 1-100).
         With one parent selector, wait 1-240 whole seconds for a nonempty page.
         Omit wait to read once. On reply_timeout, keep the parent and cursor.
         To read or wait for one recipient's replies, set replies_from to that role.
-        Keep a separate cursor for each parent and recipient pair.
+        Keep separate cursors for each parent, recipient and pending_replies setting.
         For only, give one ID or 1-100 distinct IDs in the desired order. Omit
         both parent selectors and limit, and leave after at zero. Use each reply's own id
         from resume. Every selected ID must belong to this inbox. Reading never
@@ -402,16 +404,20 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
                 selector += ("--replies-from", name(replies_from))
         if limit is not None:
             selector += ("--limit", str(limit))
+        ids = None
         if unanswered or pending_replies:
-            if only is None:
+            if only is not None:
+                ids = only if isinstance(only, list) else [only]
+                if len(set(ids)) != len(ids):
+                    raise ValueError("Use distinct message IDs.")
+            elif unanswered:
                 raise ValueError(
-                    "Set only to the selected reply IDs with pending_replies=true."
-                    if pending_replies
-                    else "Set only to the selected question IDs with unanswered=true."
+                    "Set only to the selected question IDs with unanswered=true."
                 )
-            ids = only if isinstance(only, list) else [only]
-            if len(set(ids)) != len(ids):
-                raise ValueError("Use distinct message IDs.")
+            elif not (replies_to or replies_to_key):
+                raise ValueError(
+                    "Set only, replies_to or replies_to_key with pending_replies=true."
+                )
             selector += ("--pending-replies" if pending_replies else "--unanswered",)
         if wait:
             try:
@@ -437,18 +443,16 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
                 ValueError,
                 RecursionError,
             ) as exc:
-                if unanswered or pending_replies:
-                    return lookup_error()
                 if replies_to_key:
                     return lookup_error(exc)
-                if replies_from:
+                if replies_from or unanswered or pending_replies:
                     return lookup_error()
                 raise
-        if (unanswered or pending_replies) and not valid_recheck(
+        if ids is not None and not valid_recheck(
             result, ids, room, role, members, pending_replies=pending_replies
         ):
             return lookup_error()
-        if replies_to_key or replies_from or wait:
+        if replies_to_key or replies_from or wait or (replies_to and pending_replies):
             if not valid_reply_page(
                 result,
                 room,

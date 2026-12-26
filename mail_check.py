@@ -509,8 +509,19 @@ async def _check_pending_replies(session, access, local, first, pending):
         body="Which tests?",
     )
     page = await call(session, "inbox", only=ids, pending_replies=True)
-    expected = dict(_reader_page(access, pending), handled_ids=[last, first])
-    require(_same_json(page, expected), "Unexpected pending replies")
+    expected = _reader_page(access, pending)
+    require(
+        _same_json(page, dict(expected, handled_ids=[last, first])),
+        "Unexpected pending replies",
+    )
+    # The only pending reply sits between two handled ones. A one-item page
+    # must skip the first and have no continuation for the last.
+    for selector in (
+        dict(replies_to=pending["reply_to"]),
+        dict(replies_to_key="review"),
+    ):
+        page = await call(session, "inbox", **selector, limit=1, pending_replies=True)
+        require(_same_json(page, expected), "Unexpected pending reply page")
 
     # A correct-looking response can still hide a write. Check the stored
     # receipts and the exact follow-up independently of the MCP server.
@@ -794,7 +805,7 @@ class CheckFailed(ValueError):
         "unanswered_schema": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check that inbox lists unanswered as an optional boolean with default false.",
         "unanswered": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check that inbox(only=..., unanswered=true) skips answered questions, returns their IDs in answered_ids and leaves receipts unchanged.",
         "pending_replies_schema": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check that inbox lists pending_replies as an optional boolean with default false.",
-        "pending_replies": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check that inbox --pending-replies returns only pending replies, lists acknowledged and answered IDs in handled_ids and leaves receipts unchanged.",
+        "pending_replies": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check inbox --pending-replies by parent ID and key before paging. Only exact reply lists include handled_ids. All reads must leave receipts unchanged.",
         "recipient_wait_schema": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check that inbox lists optional replies_from (1-64 characters) and wait (1-240 whole seconds).",
         "recipient_wait": "Use matching mailbox_mcp.py, mail_check.py and link.py files. With replies_from and wait, expect reply_timeout until that recipient answers. Check both question ID and retry key and leave receipts unchanged.",
         "key_schema": "Use matching mailbox_mcp.py and link.py files. Check that status lists optional keys for 1-100 distinct strings of 1-128 characters.",

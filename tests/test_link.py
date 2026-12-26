@@ -640,6 +640,62 @@ class RoomTest(unittest.TestCase):
             self.assertEqual(decoded.count("Selected"), 1)
             self.assertTrue(set(decoded).isdisjoint({"Other role", "Next page"}))
 
+    def test_pending_parent_filters_before_paging_and_decoding(self):
+        self.call("send work --from lead --to dev docs --key ask", "Ready?")
+        for mid, role in enumerate(("dev", "docs", "dev", "docs", "dev"), 2):
+            self.call(f"reply work 1 --as {role} --key r{mid}", f"Answer {mid}")
+        self.call("ack-many work 2 6 --as lead")
+        self.call("reply work 3 --as lead --key follow", "Details?")
+        self.call("reply work 7 --as docs --key detail", "Answer 8")
+        before = self.path.read_bytes()
+        inbox = "inbox work --as lead"
+        history = self.call(f"{inbox} --replies-to 1")
+        self.assertEqual([m["id"] for m in history["messages"]], [2, 3, 4, 5, 6])
+        first, last = (self.call(f"{inbox} --only {i}") for i in (4, 5))
+        query = f"{inbox} --pending-replies --limit 1"
+        for parent in ("--replies-to 1", "--replies-to-key ask"):
+            cmd = f"{query} {parent}"
+            self.assertEqual(self.call(cmd), dict(first, next_after=4))
+            self.assertEqual(self.call(f"{cmd} --after 4"), last)
+            self.assertEqual(self.call(f"{cmd} --replies-from dev"), first)
+            self.assertEqual(
+                self.call(f"{cmd} --after 5"), dict(room="work", messages=[])
+            )
+        with link.read_snapshot(self.path) as db:
+            decoded = []
+
+            def observe(raw):
+                decoded.append(raw.decode())
+                return decoded[-1]
+
+            db.text_factory = observe
+            args = link.cli().parse_args(f"{query} --replies-to 1".split())
+            self.assertEqual(link.handle(db, args), dict(first, next_after=4))
+            self.assertEqual(
+                [s for s in decoded if s.startswith("Answer ")], ["Answer 4"]
+            )
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_pending_parent_uses_one_snapshot_then_refreshes_receipts(self):
+        self.call("send work --from lead --to dev --key ask", "Ready?")
+        self.call("reply work 1 --as dev --key a", "First")
+        self.call("reply work 1 --as dev --key b", "Second")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+        resolve = link._sent_by_key
+
+        def handle_after_lookup(*args):
+            parent = resolve(*args)
+            self.call("ack-many work 2 3 --as lead")
+            return parent
+
+        cmd = "inbox work --as lead --pending-replies --replies-to-key ask --limit 1"
+        first = self.call("inbox work --as lead --only 2")
+        with patch("link._sent_by_key", new=handle_after_lookup):
+            self.assertEqual(self.call(cmd), dict(first, next_after=2))
+        self.assertEqual(self.call(cmd), dict(room="work", messages=[]))
+        self.assertEqual(self.call(f"{cmd} --after 2"), dict(room="work", messages=[]))
+
     def test_reply_filter_checks_sender_before_selecting_text(self):
         self.call("send work --from dev --to lead --key other", "Another sender")
         self.call("create side lead dev")
