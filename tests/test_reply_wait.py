@@ -208,6 +208,34 @@ class ReplyWaitTest(unittest.TestCase):
             f"{parent} --replies-from dev --replies-from docs", "repeated_selector"
         )
 
+    def test_saved_wait_times_out_after_an_ack_and_history_still_works(self):
+        with redirect_stdout(io.StringIO()) as out:
+            self.invoke("resume review --as lead --explain")
+        [saved] = [
+            line.split(" | ")[-1]
+            for line in out.getvalue().splitlines()
+            if " | inbox " in line and "--wait" in line
+        ]
+        self.call(f"{self.reply} draft", "Draft")
+        self.call("ack review 2 --as lead")
+        before = self.db.read_bytes()
+
+        def advance(_):
+            clock.return_value += 30
+
+        with (
+            patch("link.monotonic", return_value=0) as clock,
+            patch("link.sleep", side_effect=advance),
+        ):
+            self.assert_failure(saved.removeprefix(self.inbox), "reply_timeout")
+
+        history = saved.removesuffix(" --pending-replies --wait 30")
+        with patch("link.sleep", side_effect=AssertionError):
+            self.assertEqual(self.call(history), self.call(f"{self.inbox} --only 2"))
+        self.assertEqual(self.db.read_bytes(), before)
+        self.call(f"{self.reply} final", "Final")
+        self.assertEqual(self.call(saved), self.call(f"{self.inbox} --only 3"))
+
     def test_timeout_leaves_late_reply_for_the_same_query(self):
         now = 0
 
