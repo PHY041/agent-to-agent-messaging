@@ -184,7 +184,7 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **怎么只等第 1 条原信的新答复？** 处理完第 2 条回信后，给 [MCP 的 `inbox`](docs/adapters.md#how-do-i-wait-for-a-direct-reply-over-mcp) 传入 `{"replies_to":1,"after":2,"wait":30}`，或运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --replies-to 1 --after 2 --wait 30`。两种方式都[最多等 30 秒](docs/protocol.md#how-do-i-wait-for-a-new-reply-to-one-question)，其他通知仍留在收件箱。遇到 `reply_timeout`，用相同的原信编号和游标再查，不要直接重发。
 
-**群发后只想等开发的答复，怎么办？** 给上面的命令加上 [`--replies-from 开发`](docs/protocol.md#how-do-i-read-replies-from-one-recipient)，或在 MCP 参数中加入 `"replies_from":"开发"`。即使复核又发来进度更新，命令也会继续等开发回复。
+**群发后只想等开发的答复，怎么办？** 给上面的命令加上 [`--replies-from 开发`](docs/protocol.md#how-do-i-read-replies-from-one-recipient)，或在 MCP 参数中加入 `"replies_from":"开发"`。即使复核又发来进度更新，命令也会继续等开发回复。运行 `python link.py check` 就能用只读权限[验证这个场景](docs/adapters.md#how-do-i-wait-for-a-direct-reply-over-mcp)。通过时，`independent_mcp.recipient_wait` 为 `verified`。
 
 **手上有多条审查请求，能一次查完吗？** 用 CLI 的 `statuses` 或 MCP 的 `status` 批量查收。在[另一间测试房的示例](docs/protocol.md#how-can-i-check-several-sent-messages-at-once)中，负责人先后发出两条原信。传入 `{"message_ids":[2,1],"details":true}`，先返回第 2 条的签收状态，再返回第 1 条的回信编号。每批接受同一角色发出的 1–100 个不同编号，混入其他发件人的消息会整批拒绝。
 
@@ -198,7 +198,7 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 ## 为已有角色生成配置
 
-在装有 MCP 的同一个虚拟环境里，沿用上面的 `$db`。默认只校验库和成员并打印配置。加上 `--verify`，会用配置指定的 Python 和权限，在另一个临时信箱中实测收发能力。检查通过后才输出配置，内容包含本机绝对路径，请留在本地。两种方式都不会读取原信箱的消息、改动客户端或启动助手。
+在装有 MCP 的同一个虚拟环境里，沿用上面的 `$db`。默认只校验库和成员并打印配置。加上 `--verify`，会用配置指定的 Python 和权限，在另一个临时信箱中实测收发能力。三种权限都会检查能否只等指定收件人回复。检查通过后才输出配置，内容包含本机绝对路径，请留在本地。两种方式都不会读取原信箱的消息、改动客户端或启动助手。
 
 ```sh
 python link.py --db "$db" connect 发布 --as 复核 --reply-only --format acp --verify

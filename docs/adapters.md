@@ -41,7 +41,7 @@ Use the same interpreter for the following commands and for `connect`. Substitut
 
 The first three commands [recheck a handoff](#how-do-i-recheck-questions-after-a-handoff) with one pending question and one already answered by the same role. Look for `independent_mcp.unanswered` set to `verified`. The reader must get the pending question in `messages` and only the other ID in `answered_ids`. Both receipts must stay unchanged during the read.
 
-These three commands report `advertised` for the optional `inbox` arguments `replies_to` (integer) and `replies_to_key` (string). All four commands check that `status` lists an optional `keys` array of 1–100 distinct strings of 1–128 characters.
+These three commands report `advertised` for the optional `inbox` arguments `replies_to` (integer) and `replies_to_key` (string). Look for `independent_mcp.recipient_wait` set to `verified` to confirm [both can select one recipient's replies](#how-do-i-wait-for-a-direct-reply-over-mcp). All four commands check that `status` lists an optional `keys` array of 1–100 distinct strings of 1–128 characters.
 
 Checks without `--batch` also ask the reader to look up another sender's key and an unused key. Both must return indexed misses. This catches a server that lists `keys` but invokes an older CLI. Read-only and reply-only checks report `independent_mcp.status_keys` as `advertised` because two misses cannot establish that an answer can be recovered. Both write checks [recover answers by key](#how-can-i-recover-several-replies-with-only-retry-keys) before reporting `status_keys` as `verified`.
 
@@ -70,6 +70,8 @@ When the independent check fails, the CLI exits with status 1, leaves stdout emp
 | `create_mailbox`, `cleanup` | Check temporary directory access and open files. Run `python link.py demo` to exercise the local mailbox. |
 | `open_session`, `receive` | Use the same interpreter for `python link.py check`. Check the SDK installation first, then the reader's tools, role and inbox. |
 | `reply_schema` | An older server can list the same tools while omitting `replies_to` or `replies_to_key`. Use `mailbox_mcp.py` and `link.py` from one release. Retry with the same permissions. |
+| `recipient_wait_schema` | Check that `inbox` lists two optional arguments, `replies_from` (string, 1–64 characters) and `wait` (integer, 1–240 seconds). |
+| `recipient_wait` | The server listed both arguments. Check that the CLI can [wait for one recipient](#how-do-i-wait-for-a-direct-reply-over-mcp) by ID and by key without acknowledging either reply. |
 | `unanswered_schema` | Check that `inbox` lists `unanswered` as an optional boolean with default `false`. |
 | `unanswered` | The [handoff read](#how-do-i-recheck-questions-after-a-handoff) failed, returned the wrong result or changed a receipt. Check that the CLI supports `inbox --unanswered` even if the server lists the argument. |
 | `key_schema` | Inspect `status` in `tools/list`. Check that `keys` is optional and accepts 1–100 distinct strings of 1–128 characters each. Use matching server and CLI files. |
@@ -176,7 +178,7 @@ python link.py --db "$db" connect launch --as reviewer --reply-only --format acp
 
 ### Can I verify the server before exporting settings?
 
-With `--verify`, the configured Python runs the [independent MCP check](#test-without-a-model) with the server's startup flags and your selected access. Only synthetic messages in a temporary room reach the check. The real address stays in the parent process. All access levels require the two `inbox` parent selectors, the `status.keys` schema and a successful [handoff read](#how-do-i-recheck-questions-after-a-handoff). Read access tests receipt, `--reply-only` adds a reply and a retry after reconnect, and `--write` also verifies recovery by multiple keys. Run the separate `--write --batch` check to test acknowledgment retries. Client setup remains a separate step.
+With `--verify`, the configured Python runs the [independent MCP check](#test-without-a-model) with the server's startup flags and your selected access. Only synthetic messages in a temporary room reach the check. The real address stays in the parent process. All access levels require the two `inbox` parent selectors, the `status.keys` schema, a [handoff read](#how-do-i-recheck-questions-after-a-handoff) and a [wait for one recipient](#how-do-i-wait-for-a-direct-reply-over-mcp). Read access tests receipt, `--reply-only` adds a reply and a retry after reconnect, and `--write` also verifies recovery by multiple keys. Run the separate `--write --batch` check to test acknowledgment retries. Client setup remains a separate step.
 
 On success, stdout contains exactly the same configuration as plain `connect`. On failure, the command exits nonzero with empty stdout and a JSON error on stderr. A recognized [check failure](#why-did-the-mcp-check-stop) preserves the stage and troubleshooting hint for the selected access. If verification cannot confirm a stage, run the suggested standalone check. For `missing_mcp_sdk`, use a virtual environment with the MCP dependencies and rerun the command. The server's `-E -s` flags ignore `PYTHONPATH` and user-site packages even when a shell import succeeds. Omit `--verify` to generate settings without starting any subprocess or requiring an SDK.
 
@@ -318,6 +320,8 @@ In the [delayed reply example](protocol.md#how-do-i-wait-for-a-new-reply-to-one-
 Use exactly one parent selector. For the same question you can replace `"replies_to":1` with `"replies_to_key":"q"`. Omit `only` and leave `unanswered` off. All three access modes accept `wait` in whole seconds from 1 to 240. Omit it to check once.
 
 For a group question, set `replies_from` to one original recipient. In the [two-reviewer example](protocol.md#how-do-i-read-replies-from-one-recipient), `{"replies_to_key":"q","replies_from":"dev","after":2,"wait":30}` skips reply 4 from `docs` and returns reply 5 from `dev`. Replies from other roles cannot end this wait or produce a `next_after`. Keep a separate cursor for each parent and recipient pair. Selecting a room member who never received the question returns `lookup_unavailable`.
+
+Run `python link.py check` with any access level and omit `--batch`. In a temporary room, `dev` has already answered a group question. A one-second wait for `docs` by question ID must return `reply_timeout`. Once `docs` replies, the check waits by ID and by retry key with `limit=1`. Both calls must return only the answer from `docs` and leave both receipts pending. If the check stops at [`recipient_wait_schema` or `recipient_wait`](#why-did-the-mcp-check-stop), use `mailbox_mcp.py`, `mail_check.py` and `link.py` from one release and retry with the same permissions.
 
 The first nonempty page follows the [usual `after`, `limit` and `next_after` rules](#how-do-i-recover-a-reply-after-acknowledging-it). An acknowledged reply can still match, so pass the last reply ID you processed for this parent. Waiting leaves receipts unchanged, releases database locks between polls and lets the server handle other requests in the same session.
 
