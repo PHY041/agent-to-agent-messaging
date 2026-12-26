@@ -1,4 +1,4 @@
-"""Read the six files from a stopped desktop check without starting a new one.
+"""Check files from a stopped desktop exchange without starting a new one.
 
 Matching files cannot attest to the sender, the deadline or a successful close.
 """
@@ -8,7 +8,11 @@ import re
 
 from link import require
 from poppy_files import private_directory, read_at
+from poppy_mail import supervised_request_id, valid_id, valid_text
 from poppy_watch import check_receipt, request_sum
+
+
+_READ_ERRORS = (OSError, ValueError, KeyError, TypeError, RecursionError)
 
 
 def _question(body):
@@ -24,7 +28,7 @@ def _question(body):
     return rid, code, int(match[1]) + int(match[2])
 
 
-def _reply(result, rid, expected, conversation, seen):
+def _reply_event(result, conversation, seen):
     """Check the local writer's single reply event and its cursor."""
     cid = result["conversation_id"]
     events = result["events"]
@@ -65,7 +69,8 @@ def _reply(result, rid, expected, conversation, seen):
         set(msg) == {"id", "role", "author", "as_of_request", "text"}
         and msg["role"] == "company"
         and msg["author"] == {"type": "agent"}
-        and msg["as_of_request"] == rid,
+        and valid_id(msg["as_of_request"])
+        and valid_text(msg["text"]),
         "Unexpected message",
     )
     for token in (event["id"], msg["id"]):
@@ -76,9 +81,41 @@ def _reply(result, rid, expected, conversation, seen):
             "Invalid or repeated ID",
         )
         seen.add(token)
+    return cid, msg
+
+
+def _reply(result, rid, expected, conversation, seen):
+    cid, msg = _reply_event(result, conversation, seen)
+    require(msg["as_of_request"] == rid, "Unexpected request")
     match = re.fullmatch(rf"{expected} \| ([0-9A-F]{{8}})", msg["text"])
     require(match, "Unexpected answer")
     return cid, match[1]
+
+
+def inspect_exchange(folder):
+    """Check the supervised ticket and its reply, even if export confirmation was lost."""
+    stage = "exchange_setup"
+    scope = "exchange_files"
+
+    def failure(check):
+        return dict(scope=scope, check=check, matched_replies=0, stage=stage)
+
+    try:
+        with private_directory(folder) as directory:
+            stage = "exchange_question"
+            rid = read_at(directory, "question.json")["id"]
+            require(valid_id(rid), "Invalid ticket")
+            stage = "exchange_request"
+            if supervised_request_id(read_at(directory, "muse.json")) != rid:
+                return failure("mismatch")
+            stage = "exchange_reply"
+            _, msg = _reply_event(read_at(directory, "events.json"), None, set())
+            if msg["as_of_request"] != rid:
+                return failure("mismatch")
+    except _READ_ERRORS as exc:
+        missing = isinstance(exc, FileNotFoundError) and stage != "exchange_setup"
+        return failure("incomplete" if missing else "invalid")
+    return dict(scope=scope, check="consistent", matched_replies=1)
 
 
 def inspect_watch(folder):
@@ -104,7 +141,7 @@ def inspect_watch(folder):
                 matched += 1
             stage = "watch_receipt"
             check_receipt(read_at(directory, "receipt.json"), rid, code, expected)
-    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+    except _READ_ERRORS as exc:
         missing = isinstance(exc, FileNotFoundError) and stage != "watch_setup"
         return dict(
             scope=scope,
