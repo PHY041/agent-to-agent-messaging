@@ -268,6 +268,152 @@ class InMemoryTests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == "posix", "Private POSIX exchange folder")
+class ExchangePublicationTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, isolated_env(root), clear=True))
+        self.enterContext(patch("poppy_https.loopback", in_process))
+        self.folder = root / "exchange"
+        self.folder.mkdir(mode=0o700)
+        self.target = self.folder / "events.json"
+        self.rid = "synthetic-ticket"
+        self.inputs = {
+            "question.json": dict(id=self.rid, question="private-question"),
+            "muse.json": dict(
+                id=self.rid,
+                message=dict(author=dict(type="agent"), text="private-request"),
+            ),
+        }
+        for name, body in self.inputs.items():
+            publish(self.folder, name, body)
+
+    def check_failure(self, stage, *flags):
+        line = json.dumps(dict(id=self.rid, text="private-response"))
+        with (
+            patch("socket.socket.bind", side_effect=AssertionError) as bind,
+            patch("socket.socket.connect", side_effect=AssertionError) as connect,
+            patch("sys.stdin", StringIO(line + "\n")),
+            redirect_stdout(StringIO()) as output,
+            self.assertRaises(SystemExit) as failure,
+        ):
+            main(["--exchange", str(self.folder), *flags])
+        bind.assert_not_called()
+        connect.assert_not_called()
+        if stage == "exchange_input":
+            self.assertEqual(output.getvalue(), "")
+        else:
+            self.assertEqual(
+                json.loads(output.getvalue()),
+                dict(id=self.rid, received="private-request"),
+            )
+        report = json.loads(failure.exception.code)
+        self.assertEqual(report["code"], "adapter_run_failed")
+        self.assertEqual(report["check"], "failed")
+        self.assertEqual(report.get("stage"), stage)
+        self.assertNotIn("published_replies", report)
+        self.assertNotIn(self.rid, failure.exception.code)
+        self.assertNotIn("private-", failure.exception.code)
+        self.assertNotIn(str(self.folder), failure.exception.code)
+
+    def interrupted_export(self, *flags):
+        dump = json.dump
+
+        def interrupt(data, stream, **kwargs):
+            if isinstance(data, dict) and "events" in data:
+                stream.write('{"events":[')
+                stream.flush()
+                raise OSError("private-write-failure")
+            return dump(data, stream, **kwargs)
+
+        with patch("json.dump", interrupt):
+            self.check_failure("exchange_publish", *flags)
+        self.assertEqual({p.name for p in self.folder.iterdir()}, self.inputs.keys())
+
+    def test_interrupted_export_leaves_only_the_inputs(self):
+        self.interrupted_export()
+
+    @unittest.skipUnless(find_spec("a2a") and find_spec("sse_starlette"), "Install A2A")
+    def test_interrupted_relay_export_leaves_only_the_inputs(self):
+        from poppy_a2a import _endpoint
+
+        def local(company, remote, token, skill, in_memory):
+            return _endpoint(company, remote, token, skill, in_memory=True)
+
+        with patch("poppy_a2a._endpoint", local):
+            self.interrupted_export("--a2a")
+
+    def test_preserve_competing_export_and_refuse_restart_before_prompt(self):
+        link = os.link
+
+        def compete(src, dst, **kwargs):
+            if Path(dst).name == "events.json":
+                self.target.write_bytes(b"other export")
+            return link(src, dst, **kwargs)
+
+        with patch("os.link", compete):
+            self.check_failure("exchange_publish")
+        self.check_failure("exchange_input")
+        self.assertEqual(self.target.read_bytes(), b"other export")
+        self.assertEqual(
+            {p.name for p in self.folder.iterdir()}, {*self.inputs, "events.json"}
+        )
+
+    def test_lost_publication_confirmation_can_leave_a_complete_reply(self):
+        link = os.link
+
+        def lose_confirmation(src, dst, **kwargs):
+            link(src, dst, **kwargs)
+            raise OSError("private-link-error")
+
+        with patch("os.link", lose_confirmation):
+            self.check_failure("exchange_publish")
+        self.check_failure("exchange_input")
+        [event] = json.loads(self.target.read_bytes())["events"]
+        self.assertEqual(event["message"]["as_of_request"], self.rid)
+        self.assertEqual(event["message"]["text"], "private-response")
+
+    def test_input_change_while_writing_blocks_publication(self):
+        dump = json.dump
+
+        def change_input(data, stream, **kwargs):
+            dump(data, stream, **kwargs)
+            if isinstance(data, dict) and "events" in data:
+                self.assertFalse(self.target.exists())
+                (self.folder / "muse.json").unlink()
+
+        with patch("json.dump", change_input):
+            self.check_failure("exchange_changed")
+        self.assertEqual([p.name for p in self.folder.iterdir()], ["question.json"])
+
+    def check_change(self, name):
+        def review(rid, text):
+            answer = reviewed_answer(rid, text)
+            if name == "folder":
+                self.folder.rename(self.folder.with_name("original"))
+                self.folder.mkdir(mode=0o700)
+                for filename, body in self.inputs.items():
+                    publish(self.folder, filename, body)
+            else:
+                path = self.folder / name
+                path.write_text(path.read_text().replace("private-", "changed-"))
+            return answer
+
+        with patch("poppy_local.reviewed_answer", review):
+            self.check_failure("exchange_changed")
+        self.assertEqual({p.name for p in self.folder.iterdir()}, self.inputs.keys())
+
+    def test_same_id_different_question(self):
+        self.check_change("question.json")
+
+    def test_same_id_different_request(self):
+        self.check_change("muse.json")
+
+    def test_replaced_folder_with_identical_inputs(self):
+        self.check_change("folder")
+        self.assertFalse((self.folder.with_name("original") / "events.json").exists())
+
+
+@unittest.skipUnless(os.name == "posix", "Private POSIX exchange folder")
 class WatchDiagnosticTests(unittest.TestCase):
     def check_failure(self, stage, published, *flags):
         rid = "abcdef0123456789"
@@ -327,7 +473,7 @@ class WatchDiagnosticTests(unittest.TestCase):
                 # Check files produced by both real adapter paths. A late receipt
                 # can complete the set, but cannot prove that the run closed.
                 self.assertEqual(
-                    inspect_watch(folder),
+                    inspect_watch(str(folder)),
                     dict(
                         scope="watch_files",
                         check="incomplete",

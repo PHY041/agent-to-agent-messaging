@@ -31,6 +31,12 @@ _POPPY_HINTS = {
     "cleanup": "Check that the temporary clients, services and mailbox files can close.",
 }
 
+_EXCHANGE_HINTS = {
+    "exchange_input": "Stopped before sending. Check the private folder, question.json, muse.json and any existing events.json.",
+    "exchange_changed": "The conversation closed. Check the original folder, question and request before sharing any reply.",
+    "exchange_publish": "The conversation closed but export is unconfirmed. Check events.json and its as_of_request before retrying.",
+}
+
 _WATCH_HINTS = {
     **_POPPY_HINTS,
     "watch_setup": "Use a new empty private directory owned by this user on a POSIX host.",
@@ -115,6 +121,9 @@ class Demo:
                 report["stage"] = stage
                 hint = _WATCH_HINTS[stage]
             hint += " Check existing event files before retrying. Do not resend automatically."
+        elif files and type(stage) is str and stage in _EXCHANGE_HINTS:
+            report["stage"] = stage
+            hint = _EXCHANGE_HINTS[stage] + " Do not resend automatically."
         elif files:
             hint = (
                 "Check private folder permissions and exchange state. "

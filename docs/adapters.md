@@ -596,7 +596,7 @@ Run `python poppy_local.py --a2a --in-memory` or the loopback demo. On a runtime
 | `poppy_reply` | Check the company reply against the request and read the next cursor to rule out duplicates. |
 | `poppy_close`, `cleanup` | Check the final state event or the shutdown of temporary resources, respectively. |
 
-A stage identifies the check that stopped. Delivery may already have happened. For an integration with persistent storage, inspect the original message status before retrying. The synthetic demo removes its temporary mailboxes on exit. Supervised `--exchange` runs give general folder guidance. For `--watch`, see [desktop diagnostics](#where-did-the-desktop-check-stop).
+A stage identifies the check that stopped. Delivery may already have happened. For an integration with persistent storage, inspect the original message status before retrying. The synthetic demo removes its temporary mailboxes on exit. For file exchanges, see the [supervised export stages](#did-the-supervised-reply-reach-the-folder) or [watch diagnostics](#where-did-the-desktop-check-stop).
 
 To reproduce discovery, first send and retry failures with synthetic HTTP 503 responses and no listener, install both optional adapters and run
 
@@ -733,6 +733,20 @@ printf '%s\n' "$folder"
 3. Ask the first assistant to read `events.json` and compare the reply's `as_of_request` with its own request ID. Have it repeat the confirmation word without including the word in your prompt. The file contains the reply event from before close. The terminal summary includes the later close result.
 
 The folder retains the three plaintext test files. A new run needs a fresh folder. The launcher never opens a chat, reads an invitation or configures a network contact. The supervised test used a separate Muse Desktop chat and a Codex operator, with file handling at the Muse boundary. The local test key does not attest to a Muse identity. No platform-native Poppy registration or automatic polling by Muse was verified.
+
+### Did the supervised reply reach the folder?
+
+After the conversation closes, `--exchange` rechecks the original private directory, question and request. It writes the full reply event to a temporary file and creates a hard link named `events.json` in that directory. Readers see the complete file at once. An existing target stays untouched. Use a POSIX filesystem that supports hard links.
+
+For file errors after imports, read `stage` in the JSON on stderr.
+
+| Stage | What to check |
+| --- | --- |
+| `exchange_input` | This run stopped before sending. Check directory permissions, both input files and any existing `events.json`. |
+| `exchange_changed` | The folder or inputs changed or became unavailable during review. Check the original directory and request before sharing any reply. |
+| `exchange_publish` | The conversation closed, but the launcher could not confirm export. Check for `events.json` and compare `as_of_request` with the original ID before considering another run. |
+
+The launcher never resends automatically after an export failure. Publication alone cannot establish that the peer read the file or guarantee recovery after a crash. A forced shutdown can leave a private `.poppy-*.tmp` file. Keep it private and never treat it as a published reply.
 
 ## Two-turn desktop check
 

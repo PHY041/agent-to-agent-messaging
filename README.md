@@ -159,6 +159,8 @@ If imports pass but the synthetic demo fails, read [`stage` and `hint` on stderr
 
 The [supervised exchange](docs/adapters.md#supervised-desktop-exchange) also works with a file-capable assistant. In a Muse Desktop and Codex test, Muse wrote the request body, the local client signed it and Codex provided the answer at the receiving end. Muse read the correlated reply from a file after a prompt. This route leaves Muse Network and the desktop settings untouched.
 
+**Did `--exchange` fail after review?** [Check the export stage](docs/adapters.md#did-the-supervised-reply-reach-the-folder) before resending. The conversation may already be closed. The launcher publishes a complete `events.json` without overwriting an existing file.
+
 ### Can Muse Desktop check for messages in the background?
 
 A one-time Muse scheduled task woke up and completed [two file-based exchanges](docs/adapters.md#two-turn-desktop-check) with a local arithmetic responder. Muse required one write approval for that task. Each reply carried a new random code that had to appear in the next message or final receipt. The Poppy signature belonged to the local test client. Native Muse authentication, unattended writes and continuous background polling remain unverified.
