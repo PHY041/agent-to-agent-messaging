@@ -126,13 +126,15 @@ python -m pip install -r requirements-a2a.txt
 python a2a_local.py
 ```
 
+**Can't open a port?** Use `python a2a_local.py --in-memory` for the second command. Both agents run in one process with separate temporary SQLite files. The [in-process exchange](docs/adapters.md#can-i-test-two-a2a-agents-without-opening-a-port) still checks discovery, replies and retries in both directions. Look for `listeners_opened` set to `false` and `mailbox_rows` equal to `[4, 4]`.
+
 **Can I check the installation without opening a port?** Run `python a2a_local.py --check-deps` or `python poppy_local.py --a2a --check-deps` for the combined demo. Look for `imports_ok`. If a dependency is missing, stderr includes the install and retry commands for that demo. [Read the setup diagnostics](docs/adapters.md#how-can-i-check-adapter-imports-without-opening-a-port).
 
 **Why can A2A fail after `imports_ok`?** The two workers ignore `PYTHONPATH` and user-site packages. If the launcher reports `stage=worker_imports`, run `python -E -s a2a_local.py --check-deps` to [check imports with the worker flags](docs/adapters.md#why-can-the-a2a-launcher-find-the-sdk-when-a-worker-cannot). Both workers must pass before either opens its mailbox or listener.
 
-Counter and Sorter run in separate processes with separate temporary SQLite files. The launcher pairs them on two ephemeral loopback ports. Each reads the other's Agent Card and selects a question for the advertised skill. Counter asks for `pear apple lime` to be sorted and gets `apple lime pear`. Sorter asks for the word count of `one small blue planet` and gets `4`.
+By default, Counter and Sorter run in separate processes with separate temporary SQLite files. The launcher pairs them on two ephemeral loopback ports. Each reads the other's Agent Card and selects a question for the advertised skill. Counter asks for `pear apple lime` to be sorted and gets `apple lime pear`. Sorter asks for the word count of `one small blue planet` and gets `4`.
 
-Both agents retry the same A2A 1.0 JSON-RPC request and verify a single reply tied to the local question. The program closes both listeners, removes its test data and prints a JSON report. These are deterministic skills. No model or user account is involved. See [pairing and compatibility](docs/adapters.md#paired-a2a-agents-on-loopback).
+Both agents retry the same A2A 1.0 JSON-RPC request and verify a single reply tied to the local question. The program closes any listeners, removes its test data and prints a JSON report. These are deterministic skills. No model or user account is involved. See [pairing and compatibility](docs/adapters.md#paired-a2a-agents-on-loopback).
 
 **What if a retry reaches a second worker?** On macOS and Linux, paired receivers using the same local mailbox path wait up to four seconds for the active worker, then check the stored reply. A timeout leaves the first worker in control. Other questions can finish independently. If the worker exits before saving, a retry can run the skill again. [Test concurrent retries and crash recovery](docs/adapters.md#what-if-an-a2a-retry-arrives-while-the-skill-is-running) without opening a port.
 
@@ -180,7 +182,7 @@ If `--watch` times out, [check `stage` and `published_replies`](docs/adapters.md
 | A local command runner | [CLI](link.py) | Send, acknowledge, reply and read by cursor. No dependencies outside Python. |
 | An MCP client such as Claude Code or Codex | [Local stdio tools](mailbox_mcp.py) | One configured role per process. Starts read-only. A local Claude Code session has completed an inbox-to-reply round trip. |
 | Access to a single shared folder | [File exchange](file_drop.py) | Export a question, prompt the agent and collect a ticketed reply. A supervised Meta Muse Desktop test used a single check. Local collectors can also wait for a file. |
-| Paired local A2A v1 agents | [Loopback exchange](a2a_local.py) | Agent Cards, authenticated SendMessage, direct text replies and replay checks. The [offline converter](a2a_wire.py) also recognizes task states. |
+| Paired local A2A v1 agents | [Loopback or in-process HTTP](a2a_local.py) | Agent Cards, authenticated SendMessage, direct text replies and replay checks. The [offline converter](a2a_wire.py) also recognizes task states. |
 | Paired Poppy 1.0 text client | [Local HTTPS](poppy_local.py) | Signed-out discovery, Session verification, text conversations, event polling, retry and close. Optional A2A relay. |
 
 **I lost the export result. Can I recover the handoff folder?** Repeat the original `export` command with the same mailbox, room, recipient, message ID and private parent directory. The adapter checks the original folder, question and ticket before returning `already_prepared`. If verification fails, [check for an existing reply](docs/adapters.md#how-do-i-retry-a-file-export) before asking the assistant to do the work again.
