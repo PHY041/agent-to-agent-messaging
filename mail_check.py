@@ -128,6 +128,7 @@ def verify_runtime(python: str, access: str) -> None:
     result = report.get("independent_mcp")
     expected = dict(
         inbox="verified",
+        unanswered="verified",
         replies_to="advertised",
         replies_to_key="advertised",
         status_keys="advertised",
@@ -303,6 +304,9 @@ async def _check_reader_tools(session, expected, progress):
     require(own.get("default") is False, "Recipient selection must be opt-in")
     progress.stage = "key_schema"
     _check_key_schema(schemas["status"])
+    progress.stage = "unanswered_schema"
+    unanswered = _optional_field(schemas["inbox"], "unanswered", "boolean")
+    require(unanswered.get("default") is False, "Inbox filtering must be opt-in")
     progress.stage = previous
     return names
 
@@ -363,11 +367,62 @@ async def _check_reply_filter(session, answer, *, key=None):
     )
 
 
+def _send_question(local, key, text):
+    return local(
+        "send", "demo", "--from", "sender", "--to", "reader", "--key", key, body=text
+    )["id"]
+
+
+def _answered_question(local):
+    # Seed an older exchange before the new question. Its answer stays outside
+    # the sender's later --after check, even with a read-only MCP client.
+    parent = _send_question(local, "earlier", "Earlier question")
+    reply = local(
+        "reply",
+        "demo",
+        str(parent),
+        "--as",
+        "reader",
+        "--key",
+        "earlier-answer",
+        body="Earlier answer",
+    )["id"]
+    return parent, reply
+
+
+def _reader_page(access, mid):
+    page = dict(
+        room="demo",
+        role="reader",
+        access=access,
+        messages=[
+            dict(
+                id=mid,
+                source="sender",
+                to=["reader"],
+                text="Test question",
+                reply_to=None,
+            )
+        ],
+    )
+    if access == "write":
+        page["peers"] = ["sender"]
+    return page
+
+
+async def _check_unanswered(session, access, pending, answered):
+    page = await call(session, "inbox", only=[pending, answered], unanswered=True)
+    expected = dict(_reader_page(access, pending), answered_ids=[answered])
+    require(_same_json(page, expected), "Unexpected handoff selection")
+
+
 async def round_trip(root, access, progress=None):
     if progress is None:
         progress = _CheckProgress()
     local = isolated_mailbox(root)
     local("create", "demo", "sender", "reader")
+    progress.stage = "send_question"
+    earlier, answer_id = await asyncio.to_thread(_answered_question, local)
     db = root / "demo.db"
     config = server(db, "demo", "reader", access)
     read_tools = {"inbox", "resume", "status"}
@@ -387,18 +442,7 @@ async def round_trip(root, access, progress=None):
             retried = await call(sender, "send", **note)
             require(retried == dict(id=mid, duplicate=True), "Send retry mismatch")
     else:
-        progress.stage = "send_question"
-        mid = local(
-            "send",
-            "demo",
-            "--from",
-            "sender",
-            "--to",
-            "reader",
-            "--key",
-            "question",
-            body="Test question",
-        )["id"]
+        mid = _send_question(local, "question", "Test question")
 
     async with progress.session(root, config, "receive") as reader:
         names = await _check_reader_tools(reader, expected, progress)
@@ -416,27 +460,7 @@ async def round_trip(root, access, progress=None):
             "Unexpected mailbox summary",
         )
         inbox = await call(reader, "inbox", only=mid)
-        require(
-            inbox["room"] == "demo"
-            and inbox["role"] == "reader"
-            and inbox["access"] == access
-            and inbox.get("peers") == (["sender"] if access == "write" else None),
-            "Mailbox identity mismatch",
-        )
-        notes = inbox["messages"]
-        require(
-            notes
-            == [
-                dict(
-                    id=mid,
-                    source="sender",
-                    to=["reader"],
-                    text="Test question",
-                    reply_to=None,
-                )
-            ],
-            "Inbox mismatch",
-        )
+        require(_same_json(inbox, _reader_page(access, mid)), "Inbox mismatch")
         state = await call(reader, "status", message_id=mid)
         require(state["recipients"] == {"reader": "pending"}, "Unexpected receipt")
         # A new server can advertise keys while invoking an older CLI. Both
@@ -447,9 +471,36 @@ async def round_trip(root, access, progress=None):
         require(
             _same_json(result, dict(statuses=misses)), "Unexpected reader key scope"
         )
+        progress.stage = "unanswered"
+        await _check_unanswered(reader, access, mid, earlier)
+        # Check storage independently. A plausible page could hide a changed
+        # receipt or a second reply to an already answered question.
+        stored = await asyncio.to_thread(
+            local,
+            "statuses",
+            "demo",
+            str(mid),
+            str(earlier),
+            "--as",
+            "sender",
+            "--details",
+        )
+        expected_receipts = [
+            dict(id=mid, recipients={"reader": "pending"}, reply_ids={"reader": []}),
+            dict(
+                id=earlier,
+                recipients={"reader": "answered"},
+                reply_ids={"reader": [answer_id]},
+            ),
+        ]
+        require(
+            _same_json(stored, dict(statuses=expected_receipts)),
+            "Handoff receipts changed",
+        )
         report = dict(
             tools=names,
             inbox="verified",
+            unanswered="verified",
             replies_to="advertised",
             replies_to_key="advertised",
             status_keys="advertised",
@@ -621,6 +672,8 @@ class CheckFailed(ValueError):
         "send_question": "Run python link.py demo to check local delivery, then retry the MCP check.",
         "receive": "Check the reader's tools, role and inbox with python link.py check.",
         "reply_schema": "Use matching mailbox_mcp.py and link.py files. Check that inbox lists optional replies_to (integer) and replies_to_key (string).",
+        "unanswered_schema": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check that inbox lists unanswered as an optional boolean with default false.",
+        "unanswered": "Use matching mailbox_mcp.py, mail_check.py and link.py files. Check that inbox(only=..., unanswered=true) skips answered questions, returns their IDs in answered_ids and leaves receipts unchanged.",
         "key_schema": "Use matching mailbox_mcp.py and link.py files. Check that status lists optional keys for 1-100 distinct strings of 1-128 characters.",
         "key_scope": "Check that link.py supports lookup-many. Another sender's key and an unused key must each return lookup_not_found for the reader.",
         "own_replies": "Use matching mailbox_mcp.py and link.py files. Check that status accepts own_replies=true for one addressed message and returns only this role's reply IDs.",

@@ -39,6 +39,8 @@ python link.py check --reply-only
 
 `independent_mcp` tests receipt, reply, reconnect and retry in a disposable room. On macOS, `python link.py check --reply-only --dsh` also opens an isolated DSH session. The `dsh` result reports the tools listed in a separate, empty room. It leaves DSH inbox and reply unverified. Neither check sends a prompt. [Generate a role-bound client configuration](docs/adapters.md#generate-client-settings) when ready.
 
+**Can I skip questions my role answered in another session?** Run `python link.py check`. If `independent_mcp.unanswered` is `verified`, the [handoff read](docs/adapters.md#how-do-i-recheck-questions-after-a-handoff) returned the open question and only the ID of the answered one. Both receipts stayed unchanged.
+
 **Can an MCP client and a file collector avoid answering twice?** Use [`if_unanswered: true` on MCP replies](docs/adapters.md#what-if-two-clients-answer-for-the-same-role) and `collect --wait 30` on the file side. For the same role and question, only the first answer is stored. A retry with the original key and identical content recovers its ID. Run `python link.py check --reply-only` and look for `independent_mcp.if_unanswered` set to `verified`.
 
 **Which questions did my role already answer?** Call [MCP `status`](docs/adapters.md#how-do-i-find-my-own-replies-after-a-restart) with `{"message_id":1,"own_replies":true}` or [check up to 100 questions at once](docs/protocol.md#which-questions-did-my-role-answer) with `{"message_ids":[2,1],"own_replies":true}`. A read-only client gets its role's receipts and direct reply IDs in question order, even after acknowledgment. No retry keys or message text are needed.

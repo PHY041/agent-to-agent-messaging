@@ -39,11 +39,13 @@ Use the same interpreter for the following commands and for `connect`. Substitut
 | `python link.py check --write` | The sender sends and retries a question, then reconnects with read-only access. Look for `verified` under `reply_lookup`, `reply_filter`, `reply_key_filter` and `status_keys`. [See what each result verifies](#how-do-i-recover-a-reply-after-acknowledging-it). |
 | `python link.py check --write --batch` | [Recover two replies after a restart](#recover-two-out-of-order-replies), retry a reply and both receipts, and check that an intervening note remains pending. |
 
-The first three commands report `advertised` for the optional `inbox` arguments `replies_to` (integer) and `replies_to_key` (string). All four commands check that `status` lists an optional `keys` array of 1–100 distinct strings of 1–128 characters.
+The first three commands [recheck a handoff](#how-do-i-recheck-questions-after-a-handoff) with one pending question and one already answered by the same role. Look for `independent_mcp.unanswered` set to `verified`. The reader must get the pending question in `messages` and only the other ID in `answered_ids`. Both receipts must stay unchanged during the read.
 
-The single-message checks also ask the reader to look up another sender's key and an unused key. Both must return indexed misses. This catches a server that lists `keys` but invokes an older CLI. Read-only and reply-only checks report `independent_mcp.status_keys` as `advertised` because two misses cannot establish that an answer can be recovered. Both write checks [recover answers by key](#how-can-i-recover-several-replies-with-only-retry-keys) before reporting `status_keys` as `verified`.
+These three commands report `advertised` for the optional `inbox` arguments `replies_to` (integer) and `replies_to_key` (string). All four commands check that `status` lists an optional `keys` array of 1–100 distinct strings of 1–128 characters.
 
-On macOS, **only if you trust the local DSH installation**, add `--dsh acp` (or `--dsh`) to a single-message check to test the ACP `mcpServers` route. Use `--dsh patch` to check the YAML route. Both use the fixed launcher inside `/Applications/DeepSeek Harness.app`. PATH matches and per-user bundles are never launched. This check assumes a trusted local installation and does not verify the vendor signature.
+Checks without `--batch` also ask the reader to look up another sender's key and an unused key. Both must return indexed misses. This catches a server that lists `keys` but invokes an older CLI. Read-only and reply-only checks report `independent_mcp.status_keys` as `advertised` because two misses cannot establish that an answer can be recovered. Both write checks [recover answers by key](#how-can-i-recover-several-replies-with-only-retry-keys) before reporting `status_keys` as `verified`.
+
+On macOS, **only if you trust the local DSH installation**, add `--dsh acp` (or `--dsh`) to a check without `--batch` to test the ACP `mcpServers` route. Use `--dsh patch` to check the YAML route. Both use the fixed launcher inside `/Applications/DeepSeek Harness.app`. PATH matches and per-user bundles are never launched. This check assumes a trusted local installation and does not verify the vendor signature.
 
 The check starts the ACP profile with a new HOME, DSH_HOME, blank workspace, separate empty database and telemetry disabled. It requires an empty session list, creates one session and closes it. A stdio relay records just the tool names returned to DSH. No prompt, permission grant or session resume is sent. These checks were exercised with DSH 0.2.1-rc.2. They do not configure the Electron desktop profile.
 
@@ -68,6 +70,8 @@ When the independent check fails, the CLI exits with status 1, leaves stdout emp
 | `create_mailbox`, `cleanup` | Check temporary directory access and open files. Run `python link.py demo` to exercise the local mailbox. |
 | `open_session`, `receive` | Use the same interpreter for `python link.py check`. Check the SDK installation first, then the reader's tools, role and inbox. |
 | `reply_schema` | An older server can list the same tools while omitting `replies_to` or `replies_to_key`. Use `mailbox_mcp.py` and `link.py` from one release. Retry with the same permissions. |
+| `unanswered_schema` | Check that `inbox` lists `unanswered` as an optional boolean with default `false`. |
+| `unanswered` | The [handoff read](#how-do-i-recheck-questions-after-a-handoff) failed, returned the wrong result or changed a receipt. Check that the CLI supports `inbox --unanswered` even if the server lists the argument. |
 | `key_schema` | Inspect `status` in `tools/list`. Check that `keys` is optional and accepts 1–100 distinct strings of 1–128 characters each. Use matching server and CLI files. |
 | `key_scope` | Check that the CLI supports `lookup-many`. The reader must get two `lookup_not_found` rows in order, including for the key used only by the sender. |
 | `send_question`, `retry_send` | Check the question ID. Retrying with the same key and content should return that ID. |
@@ -172,7 +176,7 @@ python link.py --db "$db" connect launch --as reviewer --reply-only --format acp
 
 ### Can I verify the server before exporting settings?
 
-With `--verify`, the configured Python runs the [independent MCP check](#test-without-a-model) with the server's startup flags and your selected access. Only synthetic messages in a temporary room reach the check. The real address stays in the parent process. All access levels require the two `inbox` parent selectors and the `status.keys` schema. Read access tests receipt, `--reply-only` adds a reply and a retry after reconnect, and `--write` also verifies recovery by multiple keys. Run the separate `--write --batch` check to test acknowledgment retries. Client setup remains a separate step.
+With `--verify`, the configured Python runs the [independent MCP check](#test-without-a-model) with the server's startup flags and your selected access. Only synthetic messages in a temporary room reach the check. The real address stays in the parent process. All access levels require the two `inbox` parent selectors, the `status.keys` schema and a successful [handoff read](#how-do-i-recheck-questions-after-a-handoff). Read access tests receipt, `--reply-only` adds a reply and a retry after reconnect, and `--write` also verifies recovery by multiple keys. Run the separate `--write --batch` check to test acknowledgment retries. Client setup remains a separate step.
 
 On success, stdout contains exactly the same configuration as plain `connect`. On failure, the command exits nonzero with empty stdout and a JSON error on stderr. A recognized [check failure](#why-did-the-mcp-check-stop) preserves the stage and troubleshooting hint for the selected access. If verification cannot confirm a stage, run the suggested standalone check. For `missing_mcp_sdk`, use a virtual environment with the MCP dependencies and rerun the command. The server's `-E -s` flags ignore `PYTHONPATH` and user-site packages even when a shell import succeeds. Omit `--verify` to generate settings without starting any subprocess or requiring an SDK.
 
@@ -205,7 +209,9 @@ Pass the `id` values from the `incoming` list in `resume` to `inbox` with `{"onl
 
 For one question use `{"only":1,"unanswered":true}`. Select 1–100 distinct originals addressed to this role. Keep `after` at zero and omit `limit` and both parent filters. A reply ID or an unavailable ID fails the entire call. The default `unanswered=false` keeps ordinary inbox reads unchanged.
 
-Treat a failed call as an unknown outcome. If the server rejects `unanswered` or returns `lookup_unavailable`, check the IDs, role and mailbox, then verify that `mailbox_mcp.py` and `link.py` come from the same checkout. Test this read in a temporary room with `python -B -m unittest tests.test_mcp.StdioTest.test_unanswered_rechecks_selected_questions_after_reconnect`.
+Treat a failed call as an unknown outcome. Check the IDs, role and mailbox, then run `python link.py check` in the server's environment. If the check stops at [`unanswered_schema` or `unanswered`](#why-did-the-mcp-check-stop), use `mail_check.py`, `mailbox_mcp.py` and `link.py` from the same checkout and retry with the same permissions.
+
+To reproduce a handoff across sessions, run `python -B -m unittest tests.test_mcp.StdioTest.test_unanswered_rechecks_selected_questions_after_reconnect`. Another session can still answer after a read. Use [`if_unanswered` on the reply](#what-if-two-clients-answer-for-the-same-role) to prevent a second answer.
 
 ### What if two clients answer for the same role?
 

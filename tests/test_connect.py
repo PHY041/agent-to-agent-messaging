@@ -275,6 +275,7 @@ class ConnectTest(unittest.TestCase):
     def test_verify_requires_evidence_of_the_reply_parameter_for_every_role(self):
         checks = dict(
             inbox="verified",
+            unanswered="verified",
             reply="disabled",
             send="disabled",
             replies_to="advertised",
@@ -306,19 +307,21 @@ class ConnectTest(unittest.TestCase):
             )
             with patch("mail_check.subprocess.run", return_value=child):
                 self.assertEqual(self.connect("--verify", *flags), self.connect(*flags))
-            if access == "write":
-                weak = dict(
-                    complete, independent_mcp=dict(result, status_keys="advertised")
-                )
+            for field in ("unanswered", "status_keys"):
+                if result[field] != "verified":
+                    continue
+                weak = dict(complete, independent_mcp={**result, field: "advertised"})
                 child = subprocess.CompletedProcess(
                     [], 0, json.dumps(weak).encode(), b""
                 )
                 with (
+                    self.subTest(access=access, advertised=field),
                     patch("mail_check.subprocess.run", return_value=child),
                     self.assertRaises(ValueError),
                 ):
                     self.connect("--verify", *flags)
             for field in {
+                "unanswered",
                 "replies_to",
                 "replies_to_key",
                 "status_keys",
@@ -356,6 +359,10 @@ class ConnectTest(unittest.TestCase):
             ("key_scope", False, []),
             ("key_scope", True, ["--reply-only"]),
             ("key_scope", False, ["--write"]),
+            ("unanswered_schema", False, []),
+            ("unanswered", False, []),
+            ("unanswered", True, ["--reply-only"]),
+            ("unanswered", False, ["--write"]),
             ("recover_by_keys", False, ["--write"]),
             ("own_replies", False, []),
             ("own_replies", True, ["--reply-only"]),
@@ -610,41 +617,54 @@ class CheckTest(unittest.TestCase):
             self.assertIn("replies_to", report["hint"])
             self.assertNotIn("private data", str(report))
 
-    def test_reader_rejects_missing_or_malformed_batch_keys_before_tool_calls(self):
+    def test_reader_rejects_bad_key_and_unanswered_schemas_before_tool_calls(self):
         items = dict(type="string", minLength=1, maxLength=128)
         keys = dict(
             type="array", items=items, minItems=1, maxItems=100, uniqueItems=True
         )
-        for bad, required in (
-            (None, []),
-            ("private schema", []),
-            (dict(keys, type="string"), []),
-            (dict(keys, items=dict(items, type="integer")), []),
-            (dict(keys, items=dict(items, maxLength=1)), []),
-            (dict(keys, maxItems=1), []),
-            (dict(keys, minItems=True), []),
-            (dict(keys, uniqueItems=1), []),
-            (keys, ["keys"]),
+        flag = dict(type="boolean", default=False)
+        for field, bad in (
+            ("keys", None),
+            ("keys", "private schema"),
+            ("keys", dict(keys, type="string")),
+            ("keys", dict(keys, items=dict(items, type="integer"))),
+            ("keys", dict(keys, items=dict(items, maxLength=1))),
+            ("keys", dict(keys, maxItems=1)),
+            ("keys", dict(keys, minItems=True)),
+            ("keys", dict(keys, uniqueItems=1)),
+            ("keys", "required"),
+            ("unanswered", None),
+            ("unanswered", "private schema"),
+            ("unanswered", dict(flag, type="string")),
+            ("unanswered", dict(type="boolean")),
+            ("unanswered", dict(flag, default=True)),
+            ("unanswered", dict(flag, default=0)),
+            ("unanswered", "required"),
         ):
-            fields = dict(own_replies=dict(type="boolean", default=False))
-            if bad is not None:
-                fields["keys"] = bad
             schemas = dict(
                 inbox=dict(
                     properties=dict(
                         replies_to=dict(type="integer"),
                         replies_to_key=dict(type="string"),
+                        unanswered=flag,
                     )
                 ),
                 resume={},
-                status=dict(properties=fields, required=required),
+                status=dict(properties=dict(own_replies=flag, keys=keys)),
             )
+            schema = schemas["status" if field == "keys" else "inbox"]
+            if bad is None:
+                del schema["properties"][field]
+            elif bad == "required":
+                schema["required"] = [field]
+            else:
+                schema["properties"][field] = bad
             tools = [SimpleNamespace(name=n, inputSchema=s) for n, s in schemas.items()]
             reader = SimpleNamespace(
                 list_tools=AsyncMock(return_value=SimpleNamespace(tools=tools))
             )
             with (
-                self.subTest(bad=bad, required=required),
+                self.subTest(field=field, bad=bad),
                 patch("mail_check.find_spec", return_value=object()),
                 patch("mail_check.isolated_mailbox"),
                 patch("mail_check.client", return_value=nullcontext(reader)),
@@ -654,9 +674,90 @@ class CheckTest(unittest.TestCase):
                 run("check")
             call.assert_not_called()
             report = caught.exception.report
-            self.assertEqual(report["stage"], "key_schema")
-            self.assertIn("keys", report["hint"])
+            stage = "key_schema" if field == "keys" else "unanswered_schema"
+            self.assertEqual(report["stage"], stage)
+            self.assertIn(field, report["hint"])
             self.assertNotIn("private schema", str(report))
+
+    def test_unanswered_requires_the_pending_body_and_only_the_answered_id(self):
+        pending = dict(
+            id=3, source="sender", to=["reader"], reply_to=None, text="Test question"
+        )
+        page = dict(
+            room="demo",
+            role="reader",
+            access="read",
+            messages=[pending],
+            answered_ids=[1],
+        )
+        for wrong in (
+            dict(answered_ids=[]),
+            dict(answered_ids=[True]),
+            dict(answered_ids=[3]),
+            dict(messages=[]),
+            dict(messages=[pending, dict(pending, id=1)]),
+            dict(messages=[dict(pending, text="wrong")]),
+            dict(messages=[dict(pending, id=3.0)]),
+            dict(role="sender"),
+            dict(next_after=3),
+        ):
+            with (
+                self.subTest(wrong=wrong),
+                patch("mail_check.call", return_value=dict(page, **wrong)) as call,
+                self.assertRaises(ValueError),
+            ):
+                asyncio.run(mail_check._check_unanswered(None, "read", 3, 1))
+            call.assert_awaited_once_with(None, "inbox", only=[3, 1], unanswered=True)
+
+    @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
+    def test_read_check_rejects_a_server_ignoring_unanswered(self):
+        call = mail_check.call
+        observed = []
+
+        async def ignore_filter(session, operation, **args):
+            if operation == "inbox" and args.pop("unanswered", False):
+                page = await call(session, operation, **args)
+                observed.extend(page["messages"])
+                return page
+            return await call(session, operation, **args)
+
+        with (
+            patch("mail_check.call", new=ignore_filter),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(link.CliError) as caught,
+        ):
+            link.main(["check"])
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual([row["id"] for row in observed], [3, 1])
+        report = caught.exception.report
+        self.assertEqual(report["stage"], "unanswered")
+        self.assertIn("unanswered", report["hint"])
+        for row in observed:
+            self.assertNotIn(row["text"], str(report))
+
+    @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
+    def test_unanswered_check_detects_a_silent_acknowledgment(self):
+        factory = mail_check.isolated_mailbox
+        observed = []
+
+        def change_receipt(root):
+            local = factory(root)
+
+            def invoke(*args, **kwargs):
+                if args[0] == "statuses" and "sender" in args:
+                    observed.append(local("ack", "demo", args[2], "--as", "reader"))
+                return local(*args, **kwargs)
+
+            return invoke
+
+        with (
+            patch("mail_check.isolated_mailbox", new=change_receipt),
+            self.assertRaises(link.CliError) as caught,
+        ):
+            run("check")
+        self.assertEqual([item["status"] for item in observed], ["acknowledged"])
+        self.assertEqual(caught.exception.report["stage"], "unanswered")
+        self.assertNotIn("Test question", str(caught.exception.report))
 
     @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
     def test_read_check_requires_a_working_sender_scoped_key_lookup(self):
@@ -1027,6 +1128,7 @@ class CheckTest(unittest.TestCase):
         self.assertNotIn("dsh", report)
         checks = report["independent_mcp"]
         self.assertEqual(checks["send"], "verified")
+        self.assertEqual(checks["unanswered"], "verified")
         self.assertEqual(checks["retry"], "deduplicated")
         self.assertEqual(checks["if_unanswered"], "verified")
         self.assertEqual(checks["own_replies"], "verified")
@@ -1098,7 +1200,7 @@ class CheckTest(unittest.TestCase):
             self.assertRaises(link.CliError) as caught,
         ):
             run("check", "--reply-only")
-        self.assertEqual(ignored, [dict(message_id=1)])
+        self.assertEqual(ignored, [dict(message_id=3)])
         self.assertEqual(caught.exception.report["stage"], "own_replies")
 
     @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
@@ -1210,7 +1312,7 @@ class CheckTest(unittest.TestCase):
             local = factory(root)
 
             def invoke(*args, **kwargs):
-                if args[0] == "statuses":
+                if args[0] == "statuses" and args[-1] == "reader":
                     # The second answer should still be pending after the read.
                     observed.append(local("ack", "demo", args[4], "--as", "sender"))
                 return local(*args, **kwargs)
@@ -1238,6 +1340,7 @@ class CheckTest(unittest.TestCase):
             dict(
                 tools=["acknowledge", "inbox", "reply", "resume", "status"],
                 inbox="verified",
+                unanswered="verified",
                 replies_to="advertised",
                 replies_to_key="advertised",
                 status_keys="advertised",
