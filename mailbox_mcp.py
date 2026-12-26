@@ -1,12 +1,15 @@
 """One role in one local room per stdio process. No network listener."""
 
 import argparse
+import asyncio
+from contextlib import suppress
 import json
 from pathlib import Path
 import re
 import subprocess
 from typing import Annotated, Any
 
+from anyio import CancelScope, fail_after
 from jsonschema import Draft202012Validator
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
@@ -20,6 +23,7 @@ MessageID = Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
 MessageIDs = Annotated[list[MessageID], Field(min_length=1, max_length=100)]
 Cursor = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
 Limit = Annotated[int, Field(strict=True, ge=1, le=100)]
+Wait = Annotated[int, Field(strict=True, ge=1, le=240)]
 ResumeCursor = Annotated[str, Field(strict=True, min_length=1, max_length=300)]
 Recipients = Annotated[list[str], Field(min_length=1, max_length=32)]
 Note = Annotated[str, Field(min_length=1, max_length=2000)]
@@ -208,8 +212,8 @@ def valid_unanswered(page, ids, room, role, members):
     return True
 
 
-def valid_reply_page(page, room, role, members, after, limit):
-    """A failed child must never look like a successful empty key lookup."""
+def valid_reply_page(page, room, role, members, after, limit, *, parent=None):
+    """Accept one ordered page of direct replies to a single parent."""
     if not isinstance(page, dict) or page.get("room") != room:
         return False
     rows = page.get("messages")
@@ -217,7 +221,7 @@ def valid_reply_page(page, room, role, members, after, limit):
         return False
     if page.keys() - {"room", "messages", "next_after"}:
         return False
-    parent, last = None, after
+    last = after
     for row in rows:
         if not isinstance(row, dict) or set(row) != {
             "id",
@@ -238,6 +242,9 @@ def valid_reply_page(page, room, role, members, after, limit):
             and row["source"] in members
             and row["source"] != role
             and isinstance(row["text"], str)
+            and len(row["text"]) <= 2000
+            and row["text"].strip()
+            and row["text"].isprintable()
         ):
             return False
         parent, last = original, mid
@@ -246,6 +253,44 @@ def valid_reply_page(page, room, role, members, after, limit):
         and type(page["next_after"]) is int
         and page["next_after"] == last
     )
+
+
+async def _wait_for_page(db, room, role, selector, seconds, by_key):
+    """Let one CLI process own the cursor, mailbox identity and wait deadline."""
+    # Defer these imports so a mixed checkout can still serve ordinary reads.
+    from file_drop import mailbox_command
+    from link import REPLY_TIMEOUT
+
+    command = mailbox_command(
+        db, "inbox", room, "--as", role, *selector, "--wait", str(seconds)
+    )
+    child = await asyncio.create_subprocess_exec(
+        *command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        # Leave room for interpreter startup. Only the CLI can confirm an
+        # expired reply wait. A stuck or interrupted child has no known result.
+        with fail_after(seconds + 5):
+            stdout, stderr = await child.communicate()
+    finally:
+        if child.returncode is None:
+            with suppress(ProcessLookupError):
+                child.kill()
+            with CancelScope(shield=True):
+                await child.communicate()
+
+    if child.returncode == 1 and not stdout:
+        reports = (REPLY_TIMEOUT, LOOKUP_NOT_FOUND) if by_key else (REPLY_TIMEOUT,)
+        for report in reports:
+            encoded = json.dumps(report).encode("ascii")
+            if stderr in (encoded + b"\n", encoded + b"\r\n"):
+                raise CliError(report)
+    if child.returncode or stderr:
+        raise ValueError("Unverified reply wait")
+    return json.loads(stdout.decode("utf-8"))
 
 
 def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
@@ -274,7 +319,7 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         return mailbox(db, "resume", room, "--as", role, "--limit", str(limit), *extra)
 
     @app.tool()
-    def inbox(
+    async def inbox(
         after: Cursor = 0,
         only: MessageID | MessageIDs | None = None,
         limit: Limit | None = None,
@@ -282,6 +327,7 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         replies_to: MessageID = Field(default_factory=int),
         replies_to_key: Key = Field(default_factory=str),
         unanswered: StrictBool = False,
+        wait: Wait = Field(default_factory=int),
     ) -> Annotated[CallToolResult, dict[str, Any]]:
         """Read addressed messages after a cursor, by parent, or by exact IDs.
 
@@ -290,6 +336,8 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         A missing key returns lookup_not_found. A failed read returns lookup_unavailable.
         Results include acknowledged replies in ascending ID order (default 20 per page).
         Keep the same parent and pass next_after as after to continue (limit 1-100).
+        With one parent selector, wait 1-240 whole seconds for a nonempty page.
+        Omit wait to read once. On reply_timeout, keep the parent and cursor.
         For only, give one ID or 1-100 distinct IDs in the desired order. Omit
         both parent selectors and limit, and leave after at zero. Use each reply's own id
         from resume. Every selected ID must belong to this inbox. Reading never
@@ -307,6 +355,8 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
             )
         if only is not None and (after != 0 or limit is not None):
             raise ValueError("Omit limit and leave after at zero when using only.")
+        if wait and not (replies_to or replies_to_key):
+            raise ValueError("Set replies_to or replies_to_key with wait.")
         if isinstance(only, list):
             selector = ("--ids", *map(str, only))
         elif only is not None:
@@ -329,20 +379,43 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
             if len(set(ids)) != len(ids):
                 raise ValueError("Use distinct message IDs.")
             selector += ("--unanswered",)
-        try:
-            result = mailbox(db, "inbox", room, "--as", role, *selector)
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
-            if unanswered:
+        if wait:
+            try:
+                result = await _wait_for_page(
+                    db, room, role, selector, wait, bool(replies_to_key)
+                )
+            except CliError as exc:
+                return tool_result(exc.report, error=True)
+            except (
+                ImportError,
+                OSError,
+                subprocess.SubprocessError,
+                ValueError,
+                RecursionError,
+            ):
                 return lookup_error()
-            if replies_to_key:
-                return lookup_error(exc)
-            raise
+        else:
+            try:
+                result = mailbox(db, "inbox", room, "--as", role, *selector)
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                if unanswered:
+                    return lookup_error()
+                if replies_to_key:
+                    return lookup_error(exc)
+                raise
         if unanswered and not valid_unanswered(result, ids, room, role, members):
             return lookup_error()
-        if replies_to_key and not valid_reply_page(
-            result, room, role, members, after, limit or 20
-        ):
-            return lookup_error()
+        if replies_to_key or wait:
+            if not valid_reply_page(
+                result,
+                room,
+                role,
+                members,
+                after,
+                limit or 20,
+                parent=replies_to or None,
+            ) or (wait and not result["messages"]):
+                return lookup_error()
         result.update(role=role, access=access)
         if writable:
             result["peers"] = [member for member in members if member != role]
