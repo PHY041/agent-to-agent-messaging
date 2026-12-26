@@ -744,9 +744,33 @@ For file errors after imports, read `stage` in the JSON on stderr.
 | --- | --- |
 | `exchange_input` | This run stopped before sending. Check directory permissions, both input files and any existing `events.json`. |
 | `exchange_changed` | The folder or inputs changed or became unavailable during review. Check the original directory and request before sharing any reply. |
-| `exchange_publish` | The conversation closed, but the launcher could not confirm export. Check for `events.json` and compare `as_of_request` with the original ID before considering another run. |
+| `exchange_publish` | The conversation closed, but the launcher could not confirm export. Check the files offline before considering another run. |
 
 The launcher never resends automatically after an export failure. Publication alone cannot establish that the peer read the file or guarantee recovery after a crash. A forced shutdown can leave a private `.poppy-*.tmp` file. Keep it private and never treat it as a published reply.
+
+**Check a supervised export offline.** Once all writers stop, use the original private directory on a POSIX host. Run this command alone, even if the exchange used `--a2a`.
+
+```sh
+python poppy_local.py --inspect-exchange "$folder"
+```
+
+The check uses only the Python standard library. It leaves the files untouched, reads no stdin and opens no mailbox or network connection. It compares the ID in `question.json` with the request ID in `muse.json` and the single reply's `as_of_request` in `events.json`. It also checks the reply envelope and event cursor. For a two-turn `--watch` run, use [`--inspect-watch`](#how-can-i-check-the-files-after-the-listener-exits).
+
+If all three files agree, the command exits 0 and prints this JSON on stdout.
+
+```json
+{"scope":"exchange_files","check":"consistent","matched_replies":1}
+```
+
+Keep the existing reply for review and avoid resending. Matching IDs cannot prove delivery, timing or a successful close. They cannot establish who wrote the files or whether the text changed.
+
+On failure the command exits 1 and reports `matched_replies=0` on stderr. The first failed `stage` identifies the directory (`exchange_setup`), question (`exchange_question`), request (`exchange_request`) or reply (`exchange_reply`).
+
+| `check` | Next step |
+| --- | --- |
+| `incomplete` | Locate the missing file in the original exchange. |
+| `mismatch` | A valid request or reply ID points elsewhere. Keep the files separate and check which request the reply belongs to. |
+| `invalid` | Check directory permissions and file contents. A truncated reply cannot be verified. |
 
 ## Two-turn desktop check
 

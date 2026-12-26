@@ -22,7 +22,7 @@ import httpx
 from file_drop import CollectionError
 from mail_check import isolated_env
 from poppy_https import in_process
-from poppy_inspect import inspect_watch
+from poppy_inspect import inspect_exchange, inspect_watch
 from poppy_local import deliver, exchange, file_request, main, reviewed_answer
 from poppy_mail import PoppyMailbox
 from poppy_watch import Watch, publish, wait_file
@@ -311,6 +311,8 @@ class ExchangePublicationTests(unittest.TestCase):
         self.assertEqual(report["check"], "failed")
         self.assertEqual(report.get("stage"), stage)
         self.assertNotIn("published_replies", report)
+        if stage in ("exchange_input", "exchange_publish"):
+            self.assertIn("--inspect-exchange", report["hint"])
         self.assertNotIn(self.rid, failure.exception.code)
         self.assertNotIn("private-", failure.exception.code)
         self.assertNotIn(str(self.folder), failure.exception.code)
@@ -328,6 +330,15 @@ class ExchangePublicationTests(unittest.TestCase):
         with patch("json.dump", interrupt):
             self.check_failure("exchange_publish", *flags)
         self.assertEqual({p.name for p in self.folder.iterdir()}, self.inputs.keys())
+        self.assertEqual(
+            inspect_exchange(self.folder),
+            dict(
+                scope="exchange_files",
+                check="incomplete",
+                stage="exchange_reply",
+                matched_replies=0,
+            ),
+        )
 
     def test_interrupted_export_leaves_only_the_inputs(self):
         self.interrupted_export()
@@ -367,6 +378,10 @@ class ExchangePublicationTests(unittest.TestCase):
 
         with patch("os.link", lose_confirmation):
             self.check_failure("exchange_publish")
+        self.assertEqual(
+            inspect_exchange(self.folder),
+            dict(scope="exchange_files", check="consistent", matched_replies=1),
+        )
         self.check_failure("exchange_input")
         [event] = json.loads(self.target.read_bytes())["events"]
         self.assertEqual(event["message"]["as_of_request"], self.rid)
@@ -741,6 +756,7 @@ class LocalTests(unittest.IsolatedAsyncioTestCase):
         [event] = json.loads(result)["events"]
         self.assertEqual(event["message"]["text"], "Reviewed answer")
         self.assertEqual(event["message"]["as_of_request"], "A")
+        self.assertEqual(inspect_exchange(self.folder)["matched_replies"], 1)
         self.assertEqual(
             set(f.name for f in self.folder.iterdir()),
             {"question.json", "muse.json", "events.json"},

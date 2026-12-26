@@ -44,22 +44,13 @@ def result(turn, rid, text):
     )
 
 
-@unittest.skipUnless(os.name == "posix", "Private POSIX folder")
-class InspectTests(unittest.TestCase):
+class InspectCLI:
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
         self.folder = self.home / "private-exchange"
         self.folder.mkdir(mode=0o700)
-        self.files = {
-            "question": dict(id=RID, code="A1234B67", question="15+25=?"),
-            "muse-1": request(RID, "A1234B67 | 40 | 23+45=?"),
-            "events-1": result(1, RID, "68 | B1234C67"),
-            "muse-2": request(RID + "-2", "B1234C67|68|37+72"),
-            "events-2": result(2, RID + "-2", "109 | C1234D67"),
-            "receipt": dict(id=RID + "-2", code="C1234D67", answer=109),
-        }
         for name, body in self.files.items():
             self.path(name).write_text(json.dumps(body))
 
@@ -73,7 +64,7 @@ class InspectTests(unittest.TestCase):
                 "-B",
                 "-S",
                 "poppy_local.py",
-                "--inspect-watch",
+                self.option,
                 self.folder,
                 *extra,
             ],
@@ -85,13 +76,13 @@ class InspectTests(unittest.TestCase):
             timeout=10,
         )
 
-    def failure(self, stage, count, check="invalid"):
+    def failure(self, stage, count=0, check="invalid"):
         result = self.cli()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertEqual(
             json.loads(result.stderr),
-            dict(scope="watch_files", check=check, matched_replies=count, stage=stage),
+            dict(scope=self.scope, check=check, matched_replies=count, stage=stage),
         )
 
     def test_only_file_consistency_and_no_changes(self):
@@ -107,25 +98,52 @@ class InspectTests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         self.assertEqual(
             json.loads(result.stdout),
-            dict(scope="watch_files", check="consistent", matched_replies=2),
+            dict(scope=self.scope, check="consistent", matched_replies=self.matches),
         )
         self.assertEqual(snapshot(), before)
 
     def test_missing_file_stops_at_first_gap_even_if_later_files_exist(self):
-        for name, stage, count in (
-            ("question", "watch_question", 0),
-            ("muse-1", "watch_request_1", 0),
-            ("events-1", "watch_publish_1", 0),
-            ("muse-2", "watch_request_2", 1),
-            ("events-2", "watch_publish_2", 1),
-            ("receipt", "watch_receipt", 2),
-        ):
+        for name, stage, count in self.gaps:
             with self.subTest(name=name):
                 path = self.path(name)
                 path.unlink()
                 self.failure(stage, count, "incomplete")
                 self.assertFalse(path.exists())
                 path.write_text(json.dumps(self.files[name]))
+
+    def test_no_relay_or_listener_flags(self):
+        for extra in (
+            ["--a2a"],
+            ["--watch", str(self.folder)],
+            [self.option, str(self.folder)],
+        ):
+            result = self.cli(*extra)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn(str(self.folder), result.stderr)
+
+
+@unittest.skipUnless(os.name == "posix", "Private POSIX folder")
+class InspectTests(InspectCLI, unittest.TestCase):
+    option = "--inspect-watch"
+    scope = "watch_files"
+    matches = 2
+    files = {
+        "question": dict(id=RID, code="A1234B67", question="15+25=?"),
+        "muse-1": request(RID, "A1234B67 | 40 | 23+45=?"),
+        "events-1": result(1, RID, "68 | B1234C67"),
+        "muse-2": request(RID + "-2", "B1234C67|68|37+72"),
+        "events-2": result(2, RID + "-2", "109 | C1234D67"),
+        "receipt": dict(id=RID + "-2", code="C1234D67", answer=109),
+    }
+    gaps = (
+        ("question", "watch_question", 0),
+        ("muse-1", "watch_request_1", 0),
+        ("events-1", "watch_publish_1", 0),
+        ("muse-2", "watch_request_2", 1),
+        ("events-2", "watch_publish_2", 1),
+        ("receipt", "watch_receipt", 2),
+    )
 
     def test_mismatches_cannot_pass_on_filenames_alone(self):
         for name, old, new, stage, count in (
@@ -176,9 +194,59 @@ class InspectTests(unittest.TestCase):
         self.folder.symlink_to(original, target_is_directory=True)
         self.failure("watch_setup", 0)
 
-    def test_no_relay_or_listener_flags(self):
-        for extra in (["--a2a"], ["--watch", str(self.folder)]):
-            result = self.cli(*extra)
-            self.assertEqual(result.returncode, 2)
-            self.assertEqual(result.stdout, "")
-            self.assertNotIn(str(self.folder), result.stderr)
+
+@unittest.skipUnless(os.name == "posix", "Private POSIX folder")
+class InspectExchangeTests(InspectCLI, unittest.TestCase):
+    option = "--inspect-exchange"
+    scope = "exchange_files"
+    matches = 1
+    files = {
+        "question": dict(id=RID, question="Private question"),
+        "muse": request(RID, "Private follow-up"),
+        "events": result(1, RID, "Reviewed answer"),
+    }
+    gaps = (
+        ("question", "exchange_question", 0),
+        ("muse", "exchange_request", 0),
+        ("events", "exchange_reply", 0),
+    )
+
+    def test_wrong_ticket_differs_from_malformed_data(self):
+        for name, stage in (("muse", "exchange_request"), ("events", "exchange_reply")):
+            path = self.path(name)
+            original = path.read_text()
+            for ticket, check in (("different-id", "mismatch"), ("bad id", "invalid")):
+                with self.subTest(name=name, ticket=ticket):
+                    path.write_text(original.replace(RID, ticket))
+                    self.failure(stage, check=check)
+            path.write_text(original)
+
+    def test_reject_invalid_inputs_and_incomplete_event_json(self):
+        for name, stage, raw in (
+            ("question", "exchange_question", json.dumps(dict(id="a" * 257))),
+            ("muse", "exchange_request", json.dumps(request(RID, " "))),
+            ("muse", "exchange_request", json.dumps(request(RID, "line\nbreak"))),
+            ("events", "exchange_reply", '{"events":['),
+            ("events", "exchange_reply", json.dumps(result(1, RID, "x" * 2001))),
+            (
+                "events",
+                "exchange_reply",
+                json.dumps(dict(self.files["events"], working=True)),
+            ),
+        ):
+            with self.subTest(name=name, raw=raw[:40]):
+                path = self.path(name)
+                path.write_text(raw)
+                self.failure(stage)
+                self.assertEqual(path.read_text(), raw)
+                path.write_text(json.dumps(self.files[name]))
+
+    def test_private_directory_and_regular_event_file_required(self):
+        self.folder.chmod(0o755)
+        self.failure("exchange_setup")
+        self.folder.chmod(0o700)
+        target = self.home / "outside.json"
+        path = self.path("events")
+        path.rename(target)
+        path.symlink_to(target)
+        self.failure("exchange_reply")

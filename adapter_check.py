@@ -32,9 +32,9 @@ _POPPY_HINTS = {
 }
 
 _EXCHANGE_HINTS = {
-    "exchange_input": "Stopped before sending. Check the private folder, question.json, muse.json and any existing events.json.",
+    "exchange_input": "Stopped before sending. Check the private folder and inputs. If events.json exists, run python poppy_local.py --inspect-exchange DIR.",
     "exchange_changed": "The conversation closed. Check the original folder, question and request before sharing any reply.",
-    "exchange_publish": "The conversation closed but export is unconfirmed. Check events.json and its as_of_request before retrying.",
+    "exchange_publish": "The conversation closed but export is unconfirmed. Run python poppy_local.py --inspect-exchange DIR on the original directory before retrying.",
 }
 
 _WATCH_HINTS = {

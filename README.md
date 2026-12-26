@@ -159,7 +159,7 @@ If imports pass but the synthetic demo fails, read [`stage` and `hint` on stderr
 
 The [supervised exchange](docs/adapters.md#supervised-desktop-exchange) also works with a file-capable assistant. In a Muse Desktop and Codex test, Muse wrote the request body, the local client signed it and Codex provided the answer at the receiving end. Muse read the correlated reply from a file after a prompt. This route leaves Muse Network and the desktop settings untouched.
 
-**Did `--exchange` fail after review?** [Check the export stage](docs/adapters.md#did-the-supervised-reply-reach-the-folder) before resending. The conversation may already be closed. The launcher publishes a complete `events.json` without overwriting an existing file.
+**Lost confirmation after `--exchange`?** Once writing stops, run [`python poppy_local.py --inspect-exchange "$folder"`](docs/adapters.md#did-the-supervised-reply-reach-the-folder). A complete reply may already match the original request. The offline check sends nothing and never asks you to review again.
 
 ### Can Muse Desktop check for messages in the background?
 

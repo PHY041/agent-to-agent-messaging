@@ -89,8 +89,35 @@ def saved_answer(db, room, personal, company, mid, key) -> tuple[dict, str] | No
         return {"id": receipt["id"], "duplicate": True}, text
 
 
-def _id(value):
-    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", value)
+def valid_id(value):
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", value) is not None
+    )
+
+
+def valid_text(value):
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 2000
+        and value.isprintable()
+        and not value.isspace()
+    )
+
+
+def supervised_request_id(body):
+    """Validate the file adapter's single agent message before comparing IDs."""
+    msg = body.get("message")
+    require(
+        set(body) == {"id", "message"}
+        and valid_id(body["id"])
+        and isinstance(msg, dict)
+        and set(msg) == {"author", "text"}
+        and msg["author"] == {"type": "agent"}
+        and valid_text(msg["text"]),
+        "Expected a file ticket and one agent message",
+    )
+    return body["id"]
 
 
 def _event(kind, **fields):
@@ -114,17 +141,11 @@ def _user_message(body):
     ):
         raise ValueError("Expected an agent text message")
     text = msg.get("text")
-    require(
-        isinstance(text, str)
-        and text.strip()
-        and len(text) <= 2000
-        and text.isprintable(),
-        "Expected a single printable line",
-    )
+    require(valid_text(text), "Expected a single printable line")
     # Never take addressing, sender identity or local reply IDs from the peer.
     result = dict(id=body["id"], role="user", author={"type": "agent"}, text=text)
     if "as_of_cursor" in msg:
-        require(_id(msg["as_of_cursor"]), "Invalid cursor hint")
+        require(valid_id(msg["as_of_cursor"]), "Invalid cursor hint")
         result["as_of_cursor"] = msg["as_of_cursor"]
     return result
 
@@ -320,7 +341,7 @@ class PoppyMailbox:
         thread = self.threads.get(cid)
         retry = False
         if action != "events":
-            if not isinstance(body, dict) or not _id(body.get("id")):
+            if not isinstance(body, dict) or not valid_id(body.get("id")):
                 return invalid
             rid = body["id"]
             fingerprint = (
@@ -338,7 +359,7 @@ class PoppyMailbox:
 
         start = 0
         if cursor is not None:
-            if not thread or not _id(cursor):
+            if not thread or not valid_id(cursor):
                 return 400, {"error": "invalid_cursor"}
             for start, event in enumerate(thread.events, 1):
                 if event["id"] == cursor:

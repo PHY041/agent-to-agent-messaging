@@ -19,26 +19,25 @@ from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
 from adapter_check import POPPY, RELAY, PoppyProgress
-from file_drop import CollectionError, read_one
+from file_drop import AddressOption, CollectionError, read_one
 from link import require
 from poppy_discovery import discover
 from poppy_files import check_directory, private_directory, publish_at, read_at
-from poppy_mail import PoppyMailbox, mailbox_identity, saved_answer
+from poppy_mail import (
+    PoppyMailbox,
+    mailbox_identity,
+    saved_answer,
+    supervised_request_id,
+    valid_text,
+)
 
 
 def _inputs(directory):
     question = read_at(directory, "question.json")
     body = read_at(directory, "muse.json")
-    msg = body.get("message")
     require(
-        set(body) == {"id", "message"}
-        and isinstance(body["id"], str)
-        and body["id"] == question.get("id")
-        and isinstance(msg, dict)
-        and set(msg) == {"author", "text"}
-        and msg["author"] == {"type": "agent"}
-        and isinstance(msg["text"], str),
-        "Expected a matching file ticket and one agent message",
+        supervised_request_id(body) == question.get("id"),
+        "Expected a matching file ticket",
     )
     return question, body
 
@@ -70,10 +69,7 @@ def reviewed_answer(rid, text):
         isinstance(obj, dict)
         and set(obj) == {"id", "text"}
         and obj["id"] == rid
-        and isinstance(obj["text"], str)
-        and obj["text"].strip()
-        and obj["text"].isprintable()
-        and len(obj["text"]) <= 2000,
+        and valid_text(obj["text"]),
         "Expected the same request ID and a printable reply",
     )
     return obj["text"]
@@ -150,13 +146,7 @@ async def _direct_answer(box, room, mid, rid, question, interactive, watch, resp
         return saved
     if review is None:
         text = await asyncio.to_thread(respond, question)
-        require(
-            isinstance(text, str)
-            and text.strip()
-            and text.isprintable()
-            and len(text) <= 2000,
-            "Invalid reviewed answer",
-        )
+        require(valid_text(text), "Invalid reviewed answer")
         review = _DirectReview(binding, watch, text)
     else:
         require(review.write_not_started, "Cannot verify the previous review")
@@ -462,7 +452,15 @@ def main(argv=None):
         help="Watch a new empty private directory for two arithmetic test rounds. No stdin.",
     )
     source.add_argument(
+        "--inspect-exchange",
+        action=AddressOption,
+        type=Path,
+        metavar="DIR",
+        help="Check a retained --exchange reply offline without another review. No SDK required.",
+    )
+    source.add_argument(
         "--inspect-watch",
+        action=AddressOption,
         type=Path,
         metavar="DIR",
         help="Check retained --watch files offline without replaying either turn. No SDK required.",
@@ -473,12 +471,16 @@ def main(argv=None):
         help="Relay each addressed message over a paired local A2A endpoint",
     )
     args = parser.parse_args(argv)
-    if args.inspect_watch is not None:
+    if args.inspect_exchange is not None or args.inspect_watch is not None:
         if args.a2a:
-            parser.error("--inspect-watch cannot be combined with --a2a")
-        from poppy_inspect import inspect_watch
+            parser.error("Offline inspection cannot be combined with --a2a")
+        from poppy_inspect import inspect_exchange, inspect_watch
 
-        report = inspect_watch(args.inspect_watch)
+        report = (
+            inspect_exchange(args.inspect_exchange)
+            if args.inspect_exchange is not None
+            else inspect_watch(args.inspect_watch)
+        )
         if report["check"] != "consistent":
             sys.exit(json.dumps(report))
         print(json.dumps(report))
