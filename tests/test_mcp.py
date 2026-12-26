@@ -1114,6 +1114,95 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(value, str(result.content))
         self.assertEqual(self.db.read_bytes(), before)
 
+    async def test_replies_from_scopes_the_page_cursor_and_wait(self):
+        from link import LOOKUP_UNAVAILABLE, REPLY_TIMEOUT
+
+        def send(role, key, targets, parent=None):
+            note = SimpleNamespace(room="desk", role=role, key=key, text=key)
+            return post(db, note, targets, parent)["id"]
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            question = send("editor", "-review", ["reviewer", "observer"])
+            send("reviewer", "Started", ["editor"], question)
+            first = send("observer", "Checking", ["editor"], question)
+            send("reviewer", "Progress", ["editor"], question)
+            last = send("observer", "Ready", ["editor"], question)
+            send("reviewer", "Update", ["editor"], question)
+            single = send("editor", "single", ["reviewer"])
+            foreign = send("reviewer", "other", ["observer"])
+        mailbox(self.db, "ack", "desk", str(first), "--as", "editor")
+        before = self.db.read_bytes()
+        async with self.client("editor") as sender:
+            by_id = dict(replies_to=question, replies_from="observer", limit=1)
+            by_key = dict(replies_to_key="-review", replies_from="observer", limit=1)
+            page = await sender.call_tool("inbox", by_id)
+            self.assertFalse(page.isError)
+            self.assertEqual(page.structuredContent["next_after"], first)
+            self.assertEqual(
+                [r["id"] for r in page.structuredContent["messages"]], [first]
+            )
+            tail = await sender.call_tool("inbox", dict(by_key, after=first, wait=10))
+            self.assertFalse(tail.isError)
+            self.assertNotIn("next_after", tail.structuredContent)
+            self.assertEqual(
+                [r["id"] for r in tail.structuredContent["messages"]], [last]
+            )
+            empty = await sender.call_tool("inbox", dict(by_id, after=last))
+            self.assertEqual(empty.structuredContent["messages"], [])
+            for args, expected in (
+                (dict(by_id, after=last, wait=1), REPLY_TIMEOUT),
+                (dict(by_id, replies_to=single), LOOKUP_UNAVAILABLE),
+                (dict(by_key, replies_to_key="single", wait=1), LOOKUP_UNAVAILABLE),
+                (dict(by_id, replies_to=foreign), LOOKUP_UNAVAILABLE),
+                (dict(by_key, replies_to_key="missing"), LOOKUP_NOT_FOUND),
+            ):
+                with self.subTest(args=args):
+                    result = await sender.call_tool("inbox", args)
+                    self.assertTrue(result.isError)
+                    self.assertEqual(result.structuredContent, expected)
+        self.assertEqual(self.db.read_bytes(), before)
+
+    async def test_replies_from_requires_one_role_and_one_parent(self):
+        async with self.client("editor") as reader:
+            schema = next(
+                t.inputSchema
+                for t in (await reader.list_tools()).tools
+                if t.name == "inbox"
+            )
+            self.assertNotIn("replies_from", schema.get("required", []))
+            spec = schema["properties"]["replies_from"]
+            self.assertEqual(spec["type"], "string")
+            self.assertEqual((spec["minLength"], spec["maxLength"]), (1, 64))
+            for args in (
+                *(
+                    dict(replies_to=1, replies_from=v)
+                    for v in (None, False, 1, [], "", " ", "x" * 65)
+                ),
+                dict(replies_from="reviewer"),
+                dict(replies_from="reviewer", only=1),
+                dict(replies_from="reviewer", replies_to=1, replies_to_key="saved"),
+            ):
+                with self.subTest(args=args):
+                    result = await reader.call_tool("inbox", args)
+                    self.assertTrue(result.isError)
+                    self.assertIsNone(result.structuredContent)
+
+    async def test_replies_from_rejects_another_members_body(self):
+        app = build(self.db, "desk", "editor", False)
+        note = dict(id=3, source="reviewer", to=["editor"], text="Private", reply_to=1)
+        args = dict(replies_to=1, replies_from="observer")
+        for child, options in (
+            ("mailbox_mcp.mailbox", args),
+            ("mailbox_mcp._wait_for_page", dict(args, wait=1)),
+        ):
+            page = dict(room="desk", messages=[note])
+            with self.subTest(child=child), patch(child, return_value=page) as command:
+                result = await app.call_tool("inbox", options)
+                command.assert_called_once()
+                self.assertTrue(result.isError)
+                self.assertEqual(result.structuredContent["code"], "lookup_unavailable")
+                self.assertNotIn("Private", str(result))
+
     async def test_wait_allows_status_before_a_follow_up_on_the_same_session(self):
         def send(db, role, target, key, parent=None):
             note = SimpleNamespace(room="desk", role=role, key=key, text=key)

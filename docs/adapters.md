@@ -317,6 +317,8 @@ In the [delayed reply example](protocol.md#how-do-i-wait-for-a-new-reply-to-one-
 
 Use exactly one parent selector. For the same question you can replace `"replies_to":1` with `"replies_to_key":"q"`. Omit `only` and leave `unanswered` off. All three access modes accept `wait` in whole seconds from 1 to 240. Omit it to check once.
 
+For a group question, set `replies_from` to one original recipient. In the [two-reviewer example](protocol.md#how-do-i-read-replies-from-one-recipient), `{"replies_to_key":"q","replies_from":"dev","after":2,"wait":30}` skips reply 4 from `docs` and returns reply 5 from `dev`. Replies from other roles cannot end this wait or produce a `next_after`. Keep a separate cursor for each parent and recipient pair. Selecting a room member who never received the question returns `lookup_unavailable`.
+
 The first nonempty page follows the [usual `after`, `limit` and `next_after` rules](#how-do-i-recover-a-reply-after-acknowledging-it). An acknowledged reply can still match, so pass the last reply ID you processed for this parent. Waiting leaves receipts unchanged, releases database locks between polls and lets the server handle other requests in the same session.
 
 When `isError` is true, check `structuredContent.code`.

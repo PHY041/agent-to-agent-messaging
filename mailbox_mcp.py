@@ -24,6 +24,7 @@ MessageIDs = Annotated[list[MessageID], Field(min_length=1, max_length=100)]
 Cursor = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
 Limit = Annotated[int, Field(strict=True, ge=1, le=100)]
 Wait = Annotated[int, Field(strict=True, ge=1, le=240)]
+ReplyAuthor = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
 ResumeCursor = Annotated[str, Field(strict=True, min_length=1, max_length=300)]
 Recipients = Annotated[list[str], Field(min_length=1, max_length=32)]
 Note = Annotated[str, Field(min_length=1, max_length=2000)]
@@ -212,7 +213,9 @@ def valid_unanswered(page, ids, room, role, members):
     return True
 
 
-def valid_reply_page(page, room, role, members, after, limit, *, parent=None):
+def valid_reply_page(
+    page, room, role, members, after, limit, *, parent=None, author=None
+):
     """Accept one ordered page of direct replies to a single parent."""
     if not isinstance(page, dict) or page.get("room") != room:
         return False
@@ -241,6 +244,7 @@ def valid_reply_page(page, room, role, members, after, limit, *, parent=None):
             and row["to"] == [role]
             and row["source"] in members
             and row["source"] != role
+            and (author is None or row["source"] == author)
             and isinstance(row["text"], str)
             and len(row["text"]) <= 2000
             and row["text"].strip()
@@ -328,6 +332,7 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         replies_to_key: Key = Field(default_factory=str),
         unanswered: StrictBool = False,
         wait: Wait = Field(default_factory=int),
+        replies_from: ReplyAuthor = Field(default_factory=str),
     ) -> Annotated[CallToolResult, dict[str, Any]]:
         """Read addressed messages after a cursor, by parent, or by exact IDs.
 
@@ -338,6 +343,8 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         Keep the same parent and pass next_after as after to continue (limit 1-100).
         With one parent selector, wait 1-240 whole seconds for a nonempty page.
         Omit wait to read once. On reply_timeout, keep the parent and cursor.
+        To read or wait for one recipient's replies, set replies_from to that role.
+        Keep a separate cursor for each parent and recipient pair.
         For only, give one ID or 1-100 distinct IDs in the desired order. Omit
         both parent selectors and limit, and leave after at zero. Use each reply's own id
         from resume. Every selected ID must belong to this inbox. Reading never
@@ -357,6 +364,8 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
             raise ValueError("Omit limit and leave after at zero when using only.")
         if wait and not (replies_to or replies_to_key):
             raise ValueError("Set replies_to or replies_to_key with wait.")
+        if replies_from and not (replies_to or replies_to_key):
+            raise ValueError("Set replies_to or replies_to_key with replies_from.")
         if isinstance(only, list):
             selector = ("--ids", *map(str, only))
         elif only is not None:
@@ -368,6 +377,8 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
             elif replies_to_key:
                 validate_key(replies_to_key)
                 selector += (f"--replies-to-key={replies_to_key}",)
+            if replies_from:
+                selector += ("--replies-from", name(replies_from))
         if limit is not None:
             selector += ("--limit", str(limit))
         if unanswered:
@@ -402,10 +413,12 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
                     return lookup_error()
                 if replies_to_key:
                     return lookup_error(exc)
+                if replies_from:
+                    return lookup_error()
                 raise
         if unanswered and not valid_unanswered(result, ids, room, role, members):
             return lookup_error()
-        if replies_to_key or wait:
+        if replies_to_key or replies_from or wait:
             if not valid_reply_page(
                 result,
                 room,
@@ -414,6 +427,7 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
                 after,
                 limit or 20,
                 parent=replies_to or None,
+                author=replies_from or None,
             ) or (wait and not result["messages"]):
                 return lookup_error()
         result.update(role=role, access=access)
