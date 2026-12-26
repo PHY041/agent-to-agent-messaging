@@ -829,6 +829,38 @@ class CheckTest(unittest.TestCase):
         for row in history:
             self.assertNotIn(row["text"], str(report))
 
+    def test_pending_reply_check_requires_one_filtered_page_by_id_and_key(self):
+        pending = dict(id=6, source="docs", to=["reader"], reply_to=4, text="Ready")
+        page = dict(room="demo", role="reader", access="read", messages=[pending])
+        exact = dict(page, handled_ids=[7, 5])
+        for wrong in (
+            dict(page, messages=[dict(pending, id=5)]),
+            dict(page, next_after=6),
+            exact,
+        ):
+            for position in (1, 2):
+                results = [exact, page, page]
+                results[position] = wrong
+                local = Mock(side_effect=[dict(id=7), {}, dict(id=8)])
+                with (
+                    self.subTest(wrong=wrong, position=position),
+                    patch("mail_check.call", side_effect=results) as read,
+                    self.assertRaisesRegex(ValueError, "Unexpected pending reply page"),
+                ):
+                    asyncio.run(
+                        mail_check._check_pending_replies(
+                            None, "read", local, 5, pending
+                        )
+                    )
+                selector = (
+                    dict(replies_to=4)
+                    if position == 1
+                    else dict(replies_to_key="review")
+                )
+                read.assert_awaited_with(
+                    None, "inbox", **selector, pending_replies=True, limit=1
+                )
+
     @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
     def test_pending_reply_check_detects_a_silent_acknowledgment(self):
         call = mail_check.call
@@ -836,13 +868,15 @@ class CheckTest(unittest.TestCase):
 
         async def acknowledge_after_read(session, operation, **args):
             page = await call(session, operation, **args)
-            if args.get("pending_replies"):
+            if args.get("pending_replies") and "only" in args:
                 states = await call(
                     session, "status", message_ids=args["only"], own_replies=True
                 )
+                observed.update(page=page, states=states["statuses"])
+            if args.get("pending_replies") and "replies_to_key" in args:
                 [reply] = page["messages"]
                 ack = await call(session, "acknowledge", message_id=reply["id"])
-                observed.update(page=page, states=states["statuses"], ack=ack["status"])
+                observed["ack"] = ack["status"]
             return page
 
         with (
@@ -1410,10 +1444,13 @@ class CheckTest(unittest.TestCase):
         seen = []
 
         async def ignore_parent(session, operation, **arguments):
+            # Target the sender's historical read after reconnect, leaving
+            # the earlier pending-only and recipient checks intact.
             if (
                 operation == "inbox"
                 and "replies_to" in arguments
                 and "replies_from" not in arguments
+                and "pending_replies" not in arguments
             ):
                 arguments.pop("replies_to")
                 result = await call(session, operation, **arguments)

@@ -1,6 +1,6 @@
 """Bounded direct-reply reads against a disposable mailbox."""
 
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -123,8 +123,40 @@ class ReplyWaitTest(unittest.TestCase):
                 self.call(f"status review {mid}")["recipients"]["lead"], state
             )
 
-    def test_replies_from_requires_the_sender_and_an_addressed_recipient(self):
-        self.call("send review --from dev --to docs --key private-key", "Other mailbox")
+    def test_pending_parent_wait_skips_handled_mail_and_other_recipients(self):
+        self.call("send review --from lead --to dev docs --key group", "Ready?")
+        self.call("reply review 2 --as docs --key first", "Draft")
+        self.call("ack review 3 --as lead")
+        query = (
+            f"{self.inbox} --pending-replies --replies-to-key group --replies-from docs"
+        )
+
+        def publish(_):
+            if pause.call_count == 1:
+                self.call("reply review 2 --as dev --key other", "Other recipient")
+            else:
+                self.assertEqual(pause.call_count, 2)
+                self.call("reply review 2 --as docs --key ready", "Done")
+
+        with patch("link.sleep", side_effect=publish) as pause:
+            page = self.call(f"{query} --wait 30")
+        self.assertEqual(pause.call_count, 2)
+        self.assertEqual(page, self.call(f"{self.inbox} --only 5"))
+        self.assertEqual(self.call(query), page)
+
+    def test_pending_parent_rejects_a_stale_receipt_before_reading_any_body(self):
+        self.call(f"{self.reply} first", "Valid pending reply")
+        self.call(f"{self.reply} second", "Answered reply")
+        self.call("reply review 3 --as lead --key follow", "Details?")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE deliveries SET status='pending' WHERE message=3")
+        with self.assert_no_body_reads():
+            self.assert_failure(
+                "--replies-to 1 --pending-replies", "lookup_unavailable"
+            )
+
+    @contextmanager
+    def assert_no_body_reads(self):
         statements = []
         connect = sqlite3.connect
 
@@ -133,14 +165,22 @@ class ReplyWaitTest(unittest.TestCase):
             db.set_trace_callback(statements.append)
             return db
 
+        with patch("sqlite3.connect", side_effect=trace):
+            yield
+        self.assertFalse(any("body" in sql.lower() for sql in statements))
+
+    def test_replies_from_requires_the_sender_and_an_addressed_recipient(self):
+        self.call("send review --from dev --to docs --key private-key", "Other mailbox")
         with (
             patch("link.sleep", side_effect=AssertionError),
-            patch("sqlite3.connect", side_effect=trace),
+            self.assert_no_body_reads(),
         ):
             for parent in (
                 "--replies-to 1",
                 "--replies-to-key original --wait 1",
                 "--replies-to 2",
+                "--pending-replies --replies-to 1",
+                "--pending-replies --replies-to 2",
             ):
                 self.assert_failure(
                     f"{parent} --replies-from docs", "lookup_unavailable"
@@ -149,7 +189,9 @@ class ReplyWaitTest(unittest.TestCase):
                 "--replies-to-key private-key --replies-from docs --wait 1",
                 "lookup_not_found",
             )
-        self.assertFalse(any("body" in sql.lower() for sql in statements))
+            self.assert_failure(
+                "--pending-replies --replies-to-key private-key", "lookup_not_found"
+            )
 
     def test_replies_from_requires_one_parent_and_one_role(self):
         parent = "--replies-to 1"

@@ -43,7 +43,7 @@ python -m pip install -r requirements-mcp.txt
 python link.py check --reply-only
 ```
 
-**接手时能跳过同一角色在别处已处理的消息吗？** 运行 `python link.py check`。查看 `independent_mcp` 下的 [`unanswered`（原信）](docs/adapters.md#how-do-i-recheck-questions-after-a-handoff)和 [`pending_replies`（回信）](docs/adapters.md#how-do-i-recheck-replies-after-a-handoff)。两项均为 `verified`，说明已答的原信、已确认或已跟进的回信只返回编号，读取前后回执不变。
+**接手时能跳过同一角色在别处已处理的消息吗？** 运行 `python link.py check`。查看 `independent_mcp` 下的 [`unanswered`（原信）](docs/adapters.md#how-do-i-recheck-questions-after-a-handoff)和 [`pending_replies`（回信）](docs/adapters.md#how-do-i-recheck-replies-after-a-handoff)。两项均为 `verified`，说明取信时能跳过已答原信、已确认或已跟进回信的正文，读取前后回执不变。
 
 **MCP 和文件助手同时替同一个角色回信，会发两遍吗？** 在 MCP 的 `reply` 里加 [`"if_unanswered": true`](docs/adapters.md#what-if-two-clients-answer-for-the-same-role)，文件端用 `collect --wait 30`。双方都启用后，同一角色对同一封原信只写入第一封答复。同键同内容重试仍能找回原编号。运行 `python link.py check --reply-only`，看到 `independent_mcp.if_unanswered` 为 `verified` 就说明临时信箱通过了 MCP 检查。
 
@@ -186,7 +186,9 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **只记得原信编号，怎么找回已确认的回信？** 用原发件人“负责人”的角色运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --replies-to 1`，或给 MCP 的 `inbox` 传入 `{"replies_to":1}`。这会按到达顺序读出第 1 条消息的直接回信，包含已确认的答复，跳过另发的通知和对答复的追问。只需要编号时用 [status 详情](docs/adapters.md#how-do-i-recover-a-reply-after-acknowledging-it)。
 
-按原信查收默认每页 20 封。翻页时保持原信编号不变，把返回的 `next_after` 数字传给 `--after` 或 MCP 的 `after`。每条原信和普通收件箱分别保存进度。[两人复核、重试和翻页示例](docs/protocol.md#how-do-i-read-direct-replies-to-one-question)
+**第 1 条原信还有哪些答复待处理？** 运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --replies-to 1 --pending-replies`，或给 MCP 的 `inbox` 传入 `{"replies_to_key":"首轮","pending_replies":true}`。[按原信编号或重试键查收](docs/protocol.md#which-direct-replies-still-need-review)都会跳过负责人已签收或已跟进的答复，无需先找回信编号。
+
+按原信查收默认每页 20 封。翻页时保持原信和筛选条件不变，把返回的 `next_after` 数字传给 `--after` 或 MCP 的 `after`。每种查法分别保存进度。[两人复核、重试和翻页示例](docs/protocol.md#how-do-i-read-direct-replies-to-one-question)
 
 **怎么只等第 1 条原信的新答复？** 处理完第 2 条回信后，给 [MCP 的 `inbox`](docs/adapters.md#how-do-i-wait-for-a-direct-reply-over-mcp) 传入 `{"replies_to":1,"after":2,"wait":30}`，或运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --replies-to 1 --after 2 --wait 30`。两种方式都[最多等 30 秒](docs/protocol.md#how-do-i-wait-for-a-new-reply-to-one-question)，其他通知仍留在收件箱。遇到 `reply_timeout`，用相同的原信编号和游标再查，不要直接重发。
 

@@ -387,8 +387,9 @@ def cli():
             cmd.add_argument(
                 "--pending-replies",
                 action="store_true",
-                help="With --ids or --only, read selected replies still pending for "
-                "this role. Return acknowledged or answered IDs in handled_ids.",
+                help="Read replies still pending for this role. With --replies-to "
+                "or --replies-to-key, filter before paging or waiting. With --ids "
+                "or --only, return skipped IDs in handled_ids.",
             )
             cmd.add_argument(
                 "--replies-to",
@@ -790,16 +791,19 @@ def read_messages(db, args):
 
     unanswered = getattr(args, "unanswered", False)
     pending_replies = getattr(args, "pending_replies", False)
-    skipped = {}
-    if inbox and (unanswered or pending_replies):
-        require(not (unanswered and pending_replies), "Choose questions or replies")
+    extras = {}
+    pending_page = pending_replies and (replies_to is not None or key is not None)
+    require(not (unanswered and pending_replies), "Choose questions or replies")
+    if pending_page:
+        require(only is None and ids is None, "Choose a parent or exact reply IDs")
+    elif inbox and (unanswered or pending_replies):
         require(
             (only is not None) != (ids is not None)
             and args.after is None
             and replies_to is None
             and key is None
             and getattr(args, "wait", None) is None,
-            "Use --pending-replies with --ids or --only for replies"
+            "Use --pending-replies with --replies-to, --replies-to-key, --ids or --only"
             if pending_replies
             else "Use --unanswered with --ids or --only for original questions",
         )
@@ -810,9 +814,9 @@ def read_messages(db, args):
             [only] if only is not None else ids,
             replies=pending_replies,
         )
-        skipped["handled_ids" if pending_replies else "answered_ids"] = omitted
+        extras["handled_ids" if pending_replies else "answered_ids"] = omitted
         if not ids:
-            return dict(room=args.room, messages=[], **skipped)
+            return dict(room=args.room, messages=[], **extras)
         only = None
 
     # Scope both the page and its lookahead to the same parent. Check ownership
@@ -846,6 +850,27 @@ def read_messages(db, args):
         after = max(after, replies_to)
         if limit is None:
             limit = 20
+
+    if pending_page:
+        # Page by delivery state before fetching text. One extra ID settles
+        # the cursor even if a long tail of handled replies follows this page.
+        candidates = db.execute(
+            f"""SELECT m.id FROM messages AS m JOIN deliveries AS d ON d.message=m.id
+                WHERE m.room=? AND m.id>? {parent_filter}
+                  AND d.role=? AND d.status='pending'
+                ORDER BY m.id LIMIT ?""",
+            (args.room, after, *parent_args, role, limit + 1),
+        ).fetchall()
+        if not candidates:
+            return dict(room=args.room, messages=[])
+        ids = [row[0] for row in candidates[:limit]]
+        # Apply the same parent and follow-up consistency checks as a saved
+        # list, within this snapshot. Only the selected bodies may be read.
+        ids, omitted = _outstanding_ids(db, args.room, role, ids, replies=True)
+        require(not omitted, "Inconsistent reply receipt")
+        if len(candidates) > limit:
+            extras["next_after"] = ids[-1]
+        limit = None
 
     selector, positions = "> ?", (after,)
     if only is not None:
@@ -898,7 +923,7 @@ def read_messages(db, args):
         by_id = {message["id"]: message for message in messages}
         require(len(by_id) == len(ids), "Message not in this inbox")
         messages = [by_id[mid] for mid in ids]
-    result = {"room": args.room, "messages": messages, **skipped}
+    result = {"room": args.room, "messages": messages, **extras}
     if limit is not None and len(messages) == limit:
         # Check for another delivery in the same transaction without decoding
         # any body beyond the requested batch or advancing past unseen mail.
@@ -1257,17 +1282,22 @@ def _wait_for_replies(args):
 def run_mailbox_command(args):
     wait = getattr(args, "wait", None)
     responder = getattr(args, "replies_from", None)
+    pending = getattr(args, "pending_replies", False)
+    pending_page = pending and (
+        args.replies_to is not None or args.replies_to_key is not None
+    )
     if responder is not None:
         name(responder)
-    if wait is not None or responder is not None:
+    if wait is not None or responder is not None or pending_page:
         option = "--replies-from" if responder is not None else "--wait"
+        if pending_page:
+            option = "--pending-replies"
         require(
             args.action == "inbox"
             and (args.replies_to is None) != (args.replies_to_key is None)
             and args.only is None
             and args.ids is None
-            and not args.unanswered
-            and not getattr(args, "pending_replies", False),
+            and not args.unanswered,
             f"Use {option} with just one of --replies-to and --replies-to-key",
         )
         _check_page(args.after or 0, args.limit)
@@ -1276,13 +1306,14 @@ def run_mailbox_command(args):
     if (
         getattr(args, "own_replies", False)
         or getattr(args, "unanswered", False)
-        or getattr(args, "pending_replies", False)
+        or (pending and not pending_page)
     ):
         with read_snapshot(args.db) as db:
             return handle(db, args)
     if (
         wait is not None
         or responder is not None
+        or pending_page
         or args.action in ("lookup", "lookup-many")
         or getattr(args, "replies_to_key", None) is not None
     ):

@@ -1118,6 +1118,68 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("private-", str(bad))
         self.assertEqual(self.db.read_bytes(), before)
 
+    async def test_pending_replies_page_by_parent_id_or_key(self):
+        from link import LOOKUP_UNAVAILABLE, REPLY_TIMEOUT
+
+        def send(role, key, targets, parent=None):
+            note = SimpleNamespace(room="desk", role=role, key=key, text=key)
+            return post(db, note, targets, parent)["id"]
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            question = send("editor", "-review", ["reviewer", "observer"])
+            seen = send("reviewer", "private-seen", ["editor"], question)
+            first = send("observer", "first", ["editor"], question)
+            done = send("reviewer", "private-done", ["editor"], question)
+            send("editor", "followup", ["reviewer"], done)
+            last = send("observer", "last", ["editor"], question)
+            send("reviewer", "private-other", ["editor"])
+        mailbox(self.db, "ack", "desk", str(seen), "--as", "editor")
+        before = self.db.read_bytes()
+        async with self.client("editor") as reader:
+            by_id = dict(replies_to=question, pending_replies=True, limit=1)
+            by_key = dict(replies_to_key="-review", pending_replies=True, limit=1)
+            page = await reader.call_tool("inbox", by_id)
+            self.assertFalse(page.isError)
+            self.assertEqual(page.structuredContent["next_after"], first)
+            tail = await reader.call_tool("inbox", dict(by_key, after=first, wait=5))
+            self.assertFalse(tail.isError)
+            self.assertNotIn("next_after", tail.structuredContent)
+            for result, mid in ((page, first), (tail, last)):
+                self.assertNotIn("handled_ids", result.structuredContent)
+                self.assertNotIn("private-", str(result))
+                self.assertEqual(
+                    [row["id"] for row in result.structuredContent["messages"]], [mid]
+                )
+            handled = dict(by_key, replies_from="reviewer")
+            empty = await reader.call_tool("inbox", handled)
+            self.assertEqual(empty.structuredContent["messages"], [])
+            for args, expected in (
+                (dict(handled, wait=1), REPLY_TIMEOUT),
+                (dict(by_id, replies_to=first), LOOKUP_UNAVAILABLE),
+                (dict(by_key, replies_to_key="private-seen"), LOOKUP_NOT_FOUND),
+            ):
+                with self.subTest(args=args):
+                    result = await reader.call_tool("inbox", args)
+                    self.assertTrue(result.isError)
+                    self.assertEqual(result.structuredContent, expected)
+        self.assertEqual(self.db.read_bytes(), before)
+
+    async def test_pending_parent_rejects_a_different_parent_and_saved_id_results(self):
+        app = build(self.db, "desk", "editor", False)
+        row = dict(id=3, source="reviewer", to=["editor"], text="Private", reply_to=1)
+        page = dict(room="desk", messages=[row])
+        for bad in (
+            dict(page, handled_ids=[]),
+            dict(page, messages=[dict(row, reply_to=2)]),
+        ):
+            with self.subTest(page=bad), patch("mailbox_mcp.mailbox", return_value=bad):
+                result = await app.call_tool(
+                    "inbox", dict(replies_to=1, pending_replies=True)
+                )
+                self.assertTrue(result.isError)
+                self.assertEqual(result.structuredContent["code"], "lookup_unavailable")
+                self.assertNotIn("Private", str(result))
+
     async def test_pending_replies_rejects_stale_or_wider_cli_results(self):
         app = build(self.db, "desk", "editor", False)
         args = dict(only=[7, 4, 3, 2], pending_replies=True)

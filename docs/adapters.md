@@ -44,7 +44,7 @@ The first three commands test two handoff reads in a temporary room. Each check 
 | Report field | What `verified` means |
 | --- | --- |
 | `independent_mcp.unanswered` | [Rechecking questions](#how-do-i-recheck-questions-after-a-handoff) returned the open question in `messages` and only the answered question's ID in `answered_ids`. |
-| `independent_mcp.pending_replies` | [Rechecking replies](#how-do-i-recheck-replies-after-a-handoff) returned the pending reply in `messages`. An acknowledged reply and one the reader answered appeared only as IDs in `handled_ids`. |
+| `independent_mcp.pending_replies` | [Rechecking replies](#how-do-i-recheck-replies-after-a-handoff) by saved reply IDs, question ID and retry key returned the same pending reply. Only the saved list reported the acknowledged and answered IDs in `handled_ids`. |
 
 These three commands report `advertised` for the optional `inbox` arguments `replies_to` (integer) and `replies_to_key` (string). Look for `independent_mcp.recipient_wait` set to `verified` to confirm [both can select one recipient's replies](#how-do-i-wait-for-a-direct-reply-over-mcp). All four commands check that `status` lists an optional `keys` array of 1–100 distinct strings of 1–128 characters.
 
@@ -80,7 +80,7 @@ When the independent check fails, the CLI exits with status 1, leaves stdout emp
 | `unanswered_schema` | Check that `inbox` lists `unanswered` as an optional boolean with default `false`. |
 | `unanswered` | The [handoff read](#how-do-i-recheck-questions-after-a-handoff) failed, returned the wrong result or changed a receipt. Check that the CLI supports `inbox --unanswered` even if the server lists the argument. |
 | `pending_replies_schema` | Check that `inbox` lists `pending_replies` as an optional boolean with default `false`. |
-| `pending_replies` | Check that the CLI supports `inbox --pending-replies`. [Recheck the saved reply IDs](#how-do-i-recheck-replies-after-a-handoff) and compare the returned messages, `handled_ids` and stored receipts. |
+| `pending_replies` | Check that `inbox --pending-replies` works with [saved IDs and both parent selectors](#how-do-i-recheck-replies-after-a-handoff). Compare the returned messages and stored receipts. Expect `handled_ids` only with saved IDs. |
 | `key_schema` | Inspect `status` in `tools/list`. Check that `keys` is optional and accepts 1–100 distinct strings of 1–128 characters each. Use matching server and CLI files. |
 | `key_scope` | Check that the CLI supports `lookup-many`. The reader must get two `lookup_not_found` rows in order, including for the key used only by the sender. |
 | `send_question`, `retry_send` | Check the question ID. Retrying with the same key and content should return that ID. |
@@ -224,9 +224,17 @@ To reproduce a handoff across sessions, run `python -B -m unittest tests.test_mc
 
 ### How do I recheck replies after a handoff?
 
-Use the reply IDs in `resume.replies` as `only`. In the [lead's example](handoff.md#which-replies-still-need-review), call `inbox(only=[4,3,2], pending_replies=true)`. Another session acknowledged reply 4 and followed up on reply 3. Only reply 2 appears in `messages`. The call returns `[4,3]` in `handled_ids` without reading those bodies or changing any receipts.
+In the [lead's example](handoff.md#which-replies-still-need-review), another session acknowledged reply 4 and followed up on reply 3. These `inbox` calls return only reply 2 in `messages`. They skip the other bodies and leave receipts unchanged.
 
-Select 1–100 distinct replies addressed to this role. For one, pass `{"only":2,"pending_replies":true}`. Leave `after` at zero and omit `unanswered`, `limit`, `wait`, `replies_from` and both parent filters. An original or unavailable ID fails the whole call. Omitting `pending_replies` preserves historical reads.
+| What you saved | Arguments |
+| --- | --- |
+| Question ID | `{"replies_to":1,"pending_replies":true,"limit":1}` |
+| Retry key | `{"replies_to_key":"release","pending_replies":true,"limit":1}` |
+| Reply IDs from `resume.replies` | `{"only":[4,3,2],"pending_replies":true}` |
+
+With [one parent](protocol.md#which-direct-replies-still-need-review), the filter applies before pagination. Use `next_after` when present and keep the same filters. You can add `replies_from` and `wait`. These pages omit `handled_ids`.
+
+With `only`, the example also returns `[4,3]` in `handled_ids`. Select 1–100 distinct replies addressed to this role. For one, pass `{"only":2,"pending_replies":true}`. Leave `after` at zero and omit `limit`, `wait`, `replies_from` and both parent filters. An original or unavailable ID fails the whole call. In all three calls, leave `unanswered` off. Omit `pending_replies` for historical reads.
 
 If `check` or `connect --verify` stops at [`pending_replies_schema` or `pending_replies`](#why-did-the-mcp-check-stop), use `mailbox_mcp.py`, `mail_check.py` and `link.py` from the same checkout. Retry with the same permissions.
 
@@ -332,13 +340,13 @@ In the [delayed reply example](protocol.md#how-do-i-wait-for-a-new-reply-to-one-
 {"replies_to":1,"after":2,"wait":30}
 ```
 
-Use exactly one parent selector. For the same question you can replace `"replies_to":1` with `"replies_to_key":"q"`. Omit `only` and leave `unanswered` and `pending_replies` off. All three access modes accept `wait` in whole seconds from 1 to 240. Omit it to check once.
+Use exactly one parent selector. For the same question you can replace `"replies_to":1` with `"replies_to_key":"q"`. Omit `only` and leave `unanswered` off. All three access modes accept `wait` in whole seconds from 1 to 240. Omit it to check once.
 
 For a group question, set `replies_from` to one original recipient. In the [two-reviewer example](protocol.md#how-do-i-read-replies-from-one-recipient), `{"replies_to_key":"q","replies_from":"dev","after":2,"wait":30}` skips reply 4 from `docs` and returns reply 5 from `dev`. Replies from other roles cannot end this wait or produce a `next_after`. Keep a separate cursor for each parent and recipient pair. Selecting a room member who never received the question returns `lookup_unavailable`.
 
 Run `python link.py check` with any access level and omit `--batch`. In a temporary room, `dev` has already answered a group question. A one-second wait for `docs` by question ID must return `reply_timeout`. Once `docs` replies, the check waits by ID and by retry key with `limit=1`. Both calls must return only the answer from `docs` and leave both receipts pending. If the check stops at [`recipient_wait_schema` or `recipient_wait`](#why-did-the-mcp-check-stop), use `mailbox_mcp.py`, `mail_check.py` and `link.py` from one release and retry with the same permissions.
 
-The first nonempty page follows the [usual `after`, `limit` and `next_after` rules](#how-do-i-recover-a-reply-after-acknowledging-it). An acknowledged reply can still match, so pass the last reply ID you processed for this parent. Waiting leaves receipts unchanged, releases database locks between polls and lets the server handle other requests in the same session.
+The first nonempty page follows the [usual `after`, `limit` and `next_after` rules](#how-do-i-recover-a-reply-after-acknowledging-it). By default an acknowledged reply can still match. Set [`"pending_replies":true`](#how-do-i-recheck-replies-after-a-handoff) to keep waiting past replies already acknowledged or answered. Waiting leaves receipts unchanged, releases database locks between polls and lets the server handle other requests in the same session.
 
 When `isError` is true, check `structuredContent.code`.
 

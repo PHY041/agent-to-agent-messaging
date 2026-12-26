@@ -26,8 +26,8 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 | `send ROOM --from ROLE --to ROLE ... --key KEY` | Atomically adds one message and one pending delivery per recipient. No self-send. Returns `id` and `duplicate`. |
 | `resume ROOM --as ROLE [--limit N] [--cursor VALUE]` | [Recovery snapshot](handoff.md#page-through-outstanding-work) with IDs, roles, states and totals. Each of the three lists defaults to 20 rows and supports 1–100. Only a partial result includes `next_cursor`. No message text or keys. |
 | `inbox ROOM --as ROLE [--after N] [--limit K]` | Returns `room` and addressed `messages` in ascending ID order. Optional [batches](#how-can-i-read-a-busy-inbox-in-batches) of 1–100 messages include `next_after` only when more mail is available. |
-| `inbox ROOM --as SENDER --replies-to ID [--replies-from ROLE] [--after N] [--limit K] [--wait SECONDS]` | Reads [direct replies to one message](#how-do-i-read-direct-replies-to-one-question) you sent, even after acknowledgment. Defaults to 20 per page. Optionally [select one recipient](#how-do-i-read-replies-from-one-recipient) or [wait for a reply](#how-do-i-wait-for-a-new-reply-to-one-question). |
-| `inbox ROOM --as SENDER --replies-to-key KEY [--replies-from ROLE] [--after N] [--limit K] [--wait SECONDS]` | Reads the same [direct replies by retry key](#can-i-read-answers-using-only-the-retry-key). Each read resolves the key and its replies in one snapshot. |
+| `inbox ROOM --as SENDER --replies-to ID [--pending-replies] [--replies-from ROLE] [--after N] [--limit K] [--wait SECONDS]` | Reads [direct replies to one message](#how-do-i-read-direct-replies-to-one-question) you sent. Defaults to 20 per page, including acknowledged replies. Optionally [skip handled replies](#which-direct-replies-still-need-review), [select one recipient](#how-do-i-read-replies-from-one-recipient) or [wait for a reply](#how-do-i-wait-for-a-new-reply-to-one-question). |
+| `inbox ROOM --as SENDER --replies-to-key KEY [--pending-replies] [--replies-from ROLE] [--after N] [--limit K] [--wait SECONDS]` | Reads the same [direct replies by retry key](#can-i-read-answers-using-only-the-retry-key). Each read resolves the key and its replies in one snapshot. |
 | `inbox ROOM --as ROLE --only ID` | Returns exactly one addressed message in the same envelope. Absent and unaddressed IDs both fail. Cannot be combined with `--after` or `--limit`. |
 | `inbox ROOM --as ROLE --ids ID [ID ...]` | Reads 1–100 distinct addressed messages in the requested order. If any ID is missing or outside this inbox, the entire request fails before fetching bodies. Omit `--only`, `--after` and `--limit`. |
 | `inbox ROOM --as ROLE --unanswered --ids ID [ID ...]` | [Rechecks selected originals](handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer) in one read-only snapshot. Use `--only ID` in place of `--ids` for one original. |
@@ -45,7 +45,7 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 
 With `--unanswered`, select 1–100 distinct original messages addressed to this role. Omit `--after`, `--limit`, `--wait` and all reply filters. A reply ID or an unavailable ID rejects the entire request. `messages` contains pending and acknowledged originals. `answered_ids` lists the originals this role already answered, without their bodies. Each list preserves request order. If this role has answered every question, `messages` is empty. Another recipient's reply leaves this role's question open.
 
-With `--pending-replies`, select 1–100 distinct reply IDs addressed to this role, including replies to replies. An original or unavailable ID rejects the entire selection before any body is fetched. Omit `--unanswered`, `--after`, `--limit`, `--wait` and parent or recipient filters. The result contains `room`, pending replies in `messages` and acknowledged or answered reply IDs in `handled_ids`. Both lists preserve request order. When all selected replies have been handled, `messages` is empty. Receipts stay unchanged.
+With `--pending-replies` and `--only` or `--ids`, select 1–100 distinct reply IDs addressed to this role, including replies to replies. An original or unavailable ID rejects the entire selection before any body is fetched. Omit `--unanswered`, `--after`, `--limit`, `--wait` and parent or recipient filters. The result contains `room`, pending replies in `messages` and acknowledged or answered reply IDs in `handled_ids`. Both lists preserve request order. When all selected replies have been handled, `messages` is empty. Receipts stay unchanged.
 
 Use `--after` with the last processed ID. Advance a cursor only after storing the result locally. The cursor is exclusive. Use a different cursor per database, room, role and read mode.
 
@@ -230,6 +230,19 @@ The default page holds up to 20 replies. Set `--limit` to 1–100 to change it. 
 
 For a large mailbox, [measure lookup time and the cost of indexing replies](handoff.md#how-fast-can-i-reopen-an-old-question) with synthetic data.
 
+### Which direct replies still need review?
+
+Run the [handoff example](handoff.md#which-replies-still-need-review) first to create `$reply_db`. The lead acknowledged reply 4 and answered reply 3. Use either the question ID or its retry key to find the remaining work.
+
+```sh
+python3 link.py --db "$reply_db" inbox review --as lead --replies-to 1 --pending-replies --limit 1
+python3 link.py --db "$reply_db" inbox review --as lead --replies-to-key release --pending-replies --limit 1
+```
+
+Both reads return reply 2 with no `next_after`. The mailbox skips handled replies before reading bodies, applying the limit or checking for another page. A parent lookup returns `room`, `messages` and, when more matches exist, `next_after`. Only an exact selection with `--only` or `--ids` returns `handled_ids`.
+
+You can add `--replies-from` and `--wait`. Only a pending match can end this wait. Omit `--pending-replies` to include history. Keep a separate `--after` cursor for each combination of filters. [MCP](adapters.md#how-do-i-recheck-replies-after-a-handoff) supports both reads. Neither changes receipts.
+
 ### How do I read replies from one recipient?
 
 Continue in the [two-reviewer mailbox above](#how-do-i-read-direct-replies-to-one-question). The lead wants the answer from `docs` and then the next update from `dev` after reply 2.
@@ -264,7 +277,7 @@ wait "$writer"
 
 The inbox command returns reply 4 with `reply_to` equal to 1. Note 3 stays pending. Replacing `--replies-to 1` with `--replies-to-key q` gives the same result. Without `--after 2`, the earlier reply can satisfy the wait immediately, even if acknowledged.
 
-Choose 1–240 whole seconds. The CLI checks immediately and returns the first nonempty JSON page with the usual `--limit` and `next_after` rules. It releases database locks between reads. It never acknowledges mail, resends the question or starts an assistant. Omit `--only`, `--ids`, `--unanswered` and `--pending-replies`. The [MCP `inbox` tool](adapters.md#how-do-i-wait-for-a-direct-reply-over-mcp) accepts `wait` in seconds. Both interfaces check once by default.
+Choose 1–240 whole seconds. The CLI checks immediately and returns the first nonempty JSON page with the usual `--limit` and `next_after` rules. It releases database locks between reads. It never acknowledges mail, resends the question or starts an assistant. Omit `--only`, `--ids` and `--unanswered`. Add [`--pending-replies`](#which-direct-replies-still-need-review) to wait only for an outstanding answer. The [MCP `inbox` tool](adapters.md#how-do-i-wait-for-a-direct-reply-over-mcp) accepts `wait` in seconds. Both interfaces check once by default.
 
 If the deadline expires before a matching page returns, the CLI exits with status 1, leaves stdout empty and writes JSON with `code` set to `reply_timeout` on stderr. A reply can still arrive later. A sender key missing on the first check gives [`lookup_not_found`](#did-the-lookup-fail-or-is-the-key-missing). If the CLI cannot verify the mailbox or detects a change of parent during the wait, it reports `lookup_unavailable`. Stop, check the cause and keep the same parent and cursor for the next read.
 
