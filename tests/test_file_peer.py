@@ -56,7 +56,7 @@ class FilePeerTest(unittest.TestCase):
     ):
         script = Path(__file__).resolve().parents[1] / "file_peer.py"
         cmd = [sys.executable, "-B", "-S", "-X", "utf8", script]
-        if action == "receipt":
+        if action in ("receipt", "receipt-status"):
             home = self.address[0].parent
             cmd.extend(["--db", self.address[0]])
             cmd.extend([action, "launch", "planner", "reviewer", self.box])
@@ -109,6 +109,75 @@ class FilePeerTest(unittest.TestCase):
         saved = exchange(*self.address, self.box, "collect", if_unanswered=True)
         self.assertNotEqual(saved["id"], local)
         return saved["id"], local
+
+    def receipt_status(self, *, rejected=None):
+        def snapshot():
+            return {
+                path: (path.stat().st_mtime_ns, path.read_bytes())
+                for path in (self.address[0], *self.box.iterdir())
+            }
+
+        before = snapshot()
+        result = self.command("receipt-status", rejected=rejected)
+        self.assertEqual(snapshot(), before)
+        return result
+
+    def manual_reply(self):
+        return self.sender(
+            "reply",
+            "launch",
+            str(self.address[-1]),
+            "--as",
+            "reviewer",
+            "--key",
+            "manual",
+            body=read_file(self.reply)["reply"],
+        )["id"]
+
+    def test_receipt_status_recovers_sender_ids_without_writing(self):
+        saved, _ = self.collect_answer()
+        self.receipt_status(rejected="receipt")
+        self.sender("ack", "launch", str(saved), "--as", "planner")
+        expected = dict(id=saved, reply_to=self.address[-1], status="ready")
+        self.assertEqual(self.receipt_status(), expected)
+        self.command("receipt", rejected="usage")
+        self.command("receipt-status", saved, rejected="usage")
+        self.command("receipt-status", options=("--wait", "1"), rejected="usage")
+        self.assertFalse(self.receipt.exists())
+        self.command("receipt", saved)
+        self.assertEqual(
+            self.receipt_status(), dict(expected, status="already_prepared")
+        )
+        wrong = dict(read_file(self.receipt), ticket="other")
+        self.receipt.write_text(json.dumps(wrong), encoding="utf8")
+        self.receipt_status(rejected="receipt")
+
+    def test_receipt_status_never_infers_collection_from_matching_text(self):
+        body = "private-value"
+        self.command("pack", self.answer(self.local_id, body))
+        shutil.copyfile(self.reply, self.box / "reply.json")
+        self.receipt_status(rejected="receipt")
+        manual = self.manual_reply()
+        self.sender("ack", "launch", str(manual), "--as", "planner")
+        self.receipt_status(rejected="receipt")
+
+    def test_receipt_status_requires_original_export_and_unchanged_files(self):
+        saved, _ = self.collect_answer()
+        self.sender("ack", "launch", str(saved), "--as", "planner")
+        with patch.object(self, "box", self.folder):
+            self.receipt_status(rejected="receipt")
+        reply = self.box / "reply.json"
+        changed = dict(read_file(reply), reply="private-value")
+        reply.write_text(json.dumps(changed), encoding="utf8")
+        self.receipt_status(rejected="receipt")
+        reply.unlink()
+        self.receipt_status(rejected="receipt")
+        shutil.copyfile(self.reply, reply)
+        question = self.box / "question.json"
+        question.write_bytes(b"{")
+        self.receipt_status(rejected="question")
+        question.unlink()
+        self.receipt_status(rejected="question")
 
     def test_receipt_requires_handling_and_matches_without_changing_local_state(self):
         saved, local = self.collect_answer()
@@ -236,26 +305,20 @@ class FilePeerTest(unittest.TestCase):
             "follow",
             body="Thank you.",
         )
+        self.assertEqual(self.receipt_status()["id"], saved)
         self.assertEqual(self.command("receipt", saved)["status"], "prepared")
         shutil.copyfile(self.receipt, self.returned)
         self.assertEqual(self.command("verify", local)["status"], "matched")
         self.receipt.write_bytes(b"{")
+        self.receipt_status(rejected="receipt")
         self.command("receipt", saved, rejected="publish")
         self.assertEqual(self.receipt.read_bytes(), b"{")
 
     def test_receipt_rejects_another_reply_even_with_same_text_and_parent(self):
         saved, _ = self.collect_answer()
-        other = self.sender(
-            "reply",
-            "launch",
-            str(self.address[-1]),
-            "--as",
-            "reviewer",
-            "--key",
-            "manual",
-            body=read_file(self.reply)["reply"],
-        )["id"]
+        other = self.manual_reply()
         self.sender("ack-many", "launch", str(saved), str(other), "--as", "planner")
+        self.assertEqual(self.receipt_status()["id"], saved)
         self.command("receipt", other, rejected="receipt")
         self.assertFalse(self.receipt.exists())
         self.assertEqual(self.command("receipt", saved)["status"], "prepared")

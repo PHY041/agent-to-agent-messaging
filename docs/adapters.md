@@ -553,7 +553,7 @@ If B gets `file_peer_failed` on stderr, check `stage` and `hint`. For `question`
 
 Continue the [two-computer example](#how-do-i-exchange-a-review-between-two-computers). Keep the original `question.json` and `reply.json` in both folders. Both `pack` and `receipt` require the reply ID from the mailbox where you run them.
 
-**On A**, read and acknowledge reply 2. Skip `ack` if the lead already acknowledged or answered it. Then prepare the receipt in the original export folder on a filesystem that supports hard links.
+**On A**, read and acknowledge reply 2. Skip `ack` if the lead already acknowledged or answered it. If you lost the ID after that, [look it up from the export folder](#how-can-i-recover-the-senders-reply-id-from-the-export-folder). Then prepare the receipt in the original export folder on a filesystem that supports hard links.
 
 ```sh
 python3 link.py --db "$a" ack review 2 --as lead
@@ -599,6 +599,22 @@ On `file_peer_failed`, check `stage` before retrying.
 - `publish` — Inspect any existing receipt.
 - `selection` — Check B's mailbox, room, roles and any supplied ID. Two identical replies by the same reviewer to the same question are ambiguous even with an ID.
 - `verify` — Check that `reply.json` and `handoff-receipt.json` are present and belong to this exchange. A failed check alone is no reason to resend.
+
+### How can I recover the sender's reply ID from the export folder?
+
+On A, set `a` to the existing mailbox and `folder_a` to the original export folder. Even if you lost both local IDs, you can check a reply you already acknowledged or answered. Omit both `--reply-id` and `--wait`.
+
+```sh
+python3 file_peer.py --db "$a" receipt-status review lead reviewer "$folder_a"
+```
+
+```json
+{"id":2,"reply_to":1,"status":"ready"}
+```
+
+Here A's reply 2 belongs to question 1. `ready` means the reply was handled and the folder currently has no receipt. To [prepare one](#how-can-the-reviewer-check-an-offline-receipt), run `receipt` on A with `--reply-id 2`. A matching local receipt gives `already_prepared`. Neither status confirms delivery. After manual transfer, the reviewer runs `verify` on B.
+
+The lookup matches the folder, ticket, room, roles and `question.json` against the export. The reply in `reply.json` must match the mailbox reply saved under the file key. A missing question or reply, a pending reply, a mismatch or a conflicting receipt stops the check. The lookup never marks a reply read, writes files or transfers anything.
 
 ## File-capable assistants
 

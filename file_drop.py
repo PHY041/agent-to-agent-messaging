@@ -311,7 +311,7 @@ def _receipt(conn, room, peer, mid):
         raise CollectionError("receipt_unavailable")
     # Bind the key to the same room and recipient. A CLI user can also use
     # this key, so a hit alone does not prove a reply to this question.
-    row = conn.execute(
+    rows = conn.execute(
         """SELECT m.source, d.status, r.roles, k.id FROM exports AS e
            JOIN deliveries AS d USING (message, role)
            JOIN messages AS m ON m.id=e.message
@@ -319,10 +319,10 @@ def _receipt(conn, room, peer, mid):
            LEFT JOIN messages AS k ON k.room=m.room AND k.source=e.role AND k.token=?
            WHERE m.room=? AND e.role=? AND e.message=?""",
         (_file_key(mid), room, peer, mid),
-    ).fetchone()
-    if not row:
+    ).fetchmany(2)
+    if len(rows) != 1:
         raise CollectionError("receipt_unavailable")
-    sender, state, roster, key_id = row
+    sender, state, roster, key_id = rows[0]
     roles = json.loads(roster)
     states = ("pending", "acknowledged", "answered")
     if (

@@ -11,7 +11,7 @@ Try two independent mailboxes on one computer.
 
 Before sending a question, run `python3 link.py check-folder PATH` to [test hard links and overwrite protection](docs/adapters.md#can-i-use-this-folder-for-replies-and-receipts) in your private local folder. It uses only temporary test files.
 
-After a restart, the reviewer can [recover the local reply ID](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt) with `verify --wait 30`. Omit `--reply-id` to look it up.
+Lost the IDs after a restart? Once the sender has acknowledged or answered the reply, `receipt-status` [recovers the local question and reply IDs](docs/adapters.md#how-can-i-recover-the-senders-reply-id-from-the-export-folder) from the original export folder. The reviewer can [recover their own reply ID](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt) with `verify --wait 30`. Omit `--reply-id` for either lookup.
 
 [中文说明](README.zh-CN.md) · [Messaging contract](docs/protocol.md) · [Connect a tool](docs/adapters.md) · [Pipyard dashboard](https://github.com/PHY041/pipyard-agents)
 

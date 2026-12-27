@@ -11,7 +11,7 @@
 
 发出问题前，运行 `python3 link.py check-folder PATH`，把 `PATH` 换成本机私有目录。命令用临时文件[测试能否创建硬链接，并确认重试不会覆盖同名文件](docs/adapters.md#can-i-use-this-folder-for-replies-and-receipts)。
 
-重启后，复核方运行 `verify --wait 30` 时省略 `--reply-id`，可等待收据最多 30 秒并[找回本机回信编号](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt)。
+重启后，如果提问方已签收或答复了对方的回信，可用 `receipt-status` [从原导出目录找回本机的问题和回信编号](docs/adapters.md#how-can-i-recover-the-senders-reply-id-from-the-export-folder)。复核方可用 `verify --wait 30` 等待收据最多 30 秒并[找回自己的回信编号](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt)。两种查询都省略 `--reply-id`。
 
 [English](README.md) · [消息约定](docs/protocol.md) · [接入说明](docs/adapters.md) · [Pipyard 像素看板](https://github.com/PHY041/pipyard-agents)
 
