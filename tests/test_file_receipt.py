@@ -148,6 +148,18 @@ class FileReceiptTest(unittest.TestCase):
         self.reply(f"file:{self.mid}", mid=self.send("other"))
         self.assert_unavailable()
 
+    def test_ambiguous_file_key_in_a_damaged_mailbox_is_never_guessed(self):
+        key = f"file:{self.mid}"
+        self.reply(key)
+        other = self.reply("other")
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            # Simulate a restored table that lost its uniqueness constraint.
+            conn.execute("CREATE TABLE saved AS SELECT * FROM messages")
+            conn.execute("DROP TABLE messages")
+            conn.execute("ALTER TABLE saved RENAME TO messages")
+            conn.execute("UPDATE messages SET token=? WHERE id=?", (key, other))
+        self.assert_unavailable()
+
     def test_reply_addressed_to_another_recipient_is_not_a_receipt(self):
         rid = self.reply(f"file:{self.mid}")
         with closing(sqlite3.connect(self.db)) as conn, conn:
