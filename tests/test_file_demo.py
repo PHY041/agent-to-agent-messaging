@@ -5,10 +5,12 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import file_demo
+import link
 from mail_check import isolated_env, isolated_mailbox
 
 
@@ -49,37 +51,106 @@ class FileDemoTest(unittest.TestCase):
             ),
         )
 
+    def test_file_peer_matches_a_receipt_across_different_local_ids(self):
+        result = self.cli("demo", "--file-peer")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            dict(
+                scope="temporary",
+                sender=dict(question=1, reply=2),
+                reviewer=dict(question=2, reply=3),
+                receipt="matched",
+                retry="deduplicated",
+                duplicate_replies=0,
+            ),
+        )
+
     def test_explain_reports_ids_and_duplicate_count_in_both_languages(self):
-        for args, word in (([], "duplicate"), (["zh"], "重复")):
-            with self.subTest(args=args):
-                result = self.cli("demo", "--file", "--explain", *args)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertFalse(result.stderr)
-                for marker in ("#1", "#2", "0", word):
-                    self.assertIn(marker, result.stdout.lower())
-                self.assertNotRegex(result.stdout, r"pipyard-|file:1|[a-f0-9]{24}")
-                self.assertNotIn("Can we publish the draft?", result.stdout)
-                self.assertNotIn("Please verify the totals.", result.stdout)
+        for flag, ids in (
+            ("--file", ("#1", "#2")),
+            ("--file-peer", ("#1", "#2", "#3")),
+        ):
+            for args, word in (([], "duplicate"), (["zh"], "重复")):
+                with self.subTest(flag=flag, args=args):
+                    result = self.cli("demo", flag, "--explain", *args)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(result.stderr)
+                    for marker in (*ids, "0", word):
+                        self.assertIn(marker, result.stdout.lower())
+                    self.assertNotRegex(result.stdout, r"pipyard-|file:|[a-f0-9]{24}")
+                    self.assertNotIn("Can we publish the draft?", result.stdout)
+                    self.assertNotIn("Please verify the totals.", result.stdout)
 
     def test_rejects_caller_mail_and_history(self):
         for args in (
             ("--db", "demo.db", "demo", "--file"),
             ("demo", "--file", "--history", "0"),
             ("demo", "--history", "1", "--file"),
+            ("--db", "demo.db", "demo", "--file-peer"),
+            ("demo", "--file-peer", "--history", "0"),
+            ("demo", "--file", "--file-peer"),
         ):
             with self.subTest(args=args):
                 result = self.cli(*args)
                 self.assertEqual(result.returncode, 2)
                 self.assertFalse(result.stdout)
 
-    def assert_failed(self, stage):
+    def assert_failed(self, stage, run=file_demo.run_file_demo):
         with self.assertRaises(file_demo.FileDemoFailed) as caught:
-            file_demo.run_file_demo()
+            run()
         report = caught.exception.report
         self.assertEqual(set(report), {"code", "stage", "error", "hint"})
         self.assertEqual(report["code"], "file_demo_failed")
         self.assertEqual(report["stage"], stage)
         self.assertNotIn("private-marker", json.dumps(report))
+
+    def test_file_peer_rejects_missing_verify_or_mismatched_local_id(self):
+        peer = file_demo._peer
+
+        def changed(root, action, folder, rid=None):
+            if action == "verify" and missing:
+                raise subprocess.CalledProcessError(
+                    2, ["private-marker"], stderr=b"private-marker"
+                )
+            result = peer(root, action, folder, rid)
+            if action == "verify":
+                # The sender's reply ID is valid only in the other mailbox.
+                return dict(result, id=2)
+            return result
+
+        for missing in (True, False):
+            with self.subTest(missing=missing), patch("file_demo._peer", changed):
+                self.assert_failed("verify", file_demo.run_peer_demo)
+
+    def test_older_demo_module_cannot_fall_back_to_one_mailbox(self):
+        old = SimpleNamespace(
+            FileDemoFailed=file_demo.FileDemoFailed,
+            run_file_demo=file_demo.run_file_demo,
+            explain_file_demo=file_demo.explain_file_demo,
+        )
+        with (
+            patch.dict(sys.modules, file_demo=old),
+            self.assertRaises(link.CliError) as caught,
+        ):
+            link.main(["demo", "--file-peer"])
+        report = caught.exception.report
+        self.assertEqual(report["code"], "file_demo_failed")
+        self.assertEqual(report["stage"], "setup")
+        self.assertNotIn(str(Path(__file__).parent), json.dumps(report))
+
+    def test_file_peer_checks_that_retry_recovered_the_imported_question(self):
+        peer = file_demo._peer
+
+        def changed(root, action, folder, rid=None):
+            result = peer(root, action, folder, rid)
+            if action == "receive" and result["duplicate"]:
+                return dict(result, id=1)
+            return result
+
+        with patch("file_demo._peer", changed):
+            self.assert_failed("receive", file_demo.run_peer_demo)
 
     def test_requires_matching_receipt_and_deduplicated_retry(self):
         adapter = file_demo._adapter

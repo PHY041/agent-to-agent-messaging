@@ -176,6 +176,12 @@ def cli():
         action="store_true",
         help="Recover a lost file reply receipt and verify a retry without an SDK.",
     )
+    example.add_argument(
+        "--file-peer",
+        action="store_true",
+        help="Exchange a question, reply and receipt between two temporary "
+        "mailboxes on this computer. No network or SDK needed.",
+    )
     commands.add_parser(
         "discover", help="Find installation markers without launching clients"
     )
@@ -1264,11 +1270,26 @@ def main(argv=None):
     if args.action in ("demo", "discover", "check"):
         if args.db is not None:
             parser.error(f"{args.action} does not accept --db")
-        if args.action == "demo" and args.file:
-            from file_demo import FileDemoFailed, explain_file_demo, run_file_demo
+        if args.action == "demo" and (args.file or args.file_peer):
+            try:
+                from file_demo import FileDemoFailed, explain_file_demo
+
+                if args.file_peer:
+                    from file_demo import run_peer_demo as run_example
+                else:
+                    from file_demo import run_file_demo as run_example
+            except ImportError:
+                raise CliError(
+                    dict(
+                        code="file_demo_failed",
+                        stage="setup",
+                        error="Could not load the file demo.",
+                        hint="Run from a clean checkout with all files from the same revision.",
+                    )
+                ) from None
 
             try:
-                result = run_file_demo()
+                result = run_example()
             except FileDemoFailed as exc:
                 raise CliError(exc.report) from None
             if args.explain:

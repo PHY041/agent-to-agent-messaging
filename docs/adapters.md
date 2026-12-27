@@ -432,6 +432,24 @@ The planner exports question 1 for the reviewer. The demo copies the ticket from
 
 `reply_to` matches `message_id` and the planner received one answer. Add `--explain` for English or `--explain zh` for Chinese. If stderr reports `file_demo_failed`, read `stage` to see where the check stopped.
 
+## How can I test two mailboxes on one computer?
+
+Run this from the repository root with Python 3.10+. The filesystem used for temporary files must support hard links. No SDK, model or network connection is needed.
+
+```sh
+python3 link.py demo --file-peer
+```
+
+The demo creates a private temporary home and SQLite mailbox for each side. It copies `question.json`, `reply.json` and `handoff-receipt.json` locally. A note already occupies ID 1 on the reviewer's side, so the same question and answer have different IDs.
+
+```json
+{"scope":"temporary","sender":{"question":1,"reply":2},"reviewer":{"question":2,"reply":3},"receipt":"matched","retry":"deduplicated","duplicate_replies":0}
+```
+
+The sender acknowledges reply 2. The reviewer uses `verify` to match the receipt to reply 3. Retrying `receive`, `pack`, `collect` and `receipt` leaves one answer. Add `--explain` for English or `--explain zh` for Chinese.
+
+If `file_demo_failed` reports `setup`, check that `file_demo.py` matches `link.py`. For `receipt` or `verify`, check for an older `file_peer.py`. Retry from a clean directory containing one complete revision. On [separate computers](#how-do-i-exchange-a-review-between-two-computers), transfer the files manually and verify the other person's identity separately.
+
 ## How do I exchange a review between two computers?
 
 Keep a private SQLite mailbox on each computer. Manually transfer `question.json` from A to B and `reply.json` back. A can then [return an optional receipt](#how-can-the-reviewer-check-an-offline-receipt). Use a trusted channel and verify the other person separately. The question and reply contain plaintext. The ticket matches the reply to a question and provides no proof of identity. Inspect each file before importing it. Keep the databases, export folders and client settings local.
