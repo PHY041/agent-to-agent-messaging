@@ -9,6 +9,8 @@ Try two independent mailboxes on one computer.
 - `python3 link.py demo --file-peer --explain` [copies the files](docs/adapters.md#how-can-i-test-two-mailboxes-on-one-computer) between private folders.
 - `python3 link.py demo --shared-folder --explain` uses [one temporary folder](docs/adapters.md#can-two-local-mailboxes-exchange-files-without-copying-them). The sender waits for the reply and the reviewer waits for the receipt.
 
+Before sending a question, run `python3 link.py check-folder PATH` to [test hard links and overwrite protection](docs/adapters.md#can-i-use-this-folder-for-replies-and-receipts) in your private local folder. It uses only temporary test files.
+
 After a restart, the reviewer can [recover the local reply ID](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt) with `verify --wait 30`. Omit `--reply-id` to look it up.
 
 [中文说明](README.zh-CN.md) · [Messaging contract](docs/protocol.md) · [Connect a tool](docs/adapters.md) · [Pipyard dashboard](https://github.com/PHY041/pipyard-agents)

@@ -159,7 +159,7 @@ def cli():
         type=Path,
         action=_SingleSelector,
         hint="Choose one mailbox path before the command.",
-        help="Private SQLite file (except demo, discover and check)",
+        help="Private SQLite file (except demo, discover, check and check-folder)",
     )
     commands = parser.add_subparsers(dest="action", required=True)
     demo = commands.add_parser(
@@ -191,6 +191,15 @@ def cli():
     commands.add_parser(
         "discover", help="Find installation markers without launching clients"
     )
+    folder = commands.add_parser(
+        "check-folder",
+        allow_abbrev=False,
+        help="Check local file handoffs in a proposed exchange folder",
+        description="Try publishing synthetic files in a fresh temporary child "
+        "directory. Checks local hard links, overwrite protection, reading and "
+        "cleanup. No mailbox, SDK or peer is involved.",
+    )
+    folder.add_argument("path", metavar="PATH", help="Existing private local directory")
     check = commands.add_parser(
         "check",
         allow_abbrev=False,
@@ -1273,7 +1282,7 @@ class CliError(ValueError):
 def main(argv=None):
     parser = cli()
     args = parser.parse_args(argv)
-    if args.action in ("demo", "discover", "check"):
+    if args.action in ("demo", "discover", "check", "check-folder"):
         if args.db is not None:
             parser.error(f"{args.action} does not accept --db")
         if args.action == "demo" and (
@@ -1312,6 +1321,22 @@ def main(argv=None):
             if args.explain:
                 print(explain_demo(result, args.explain))
                 return
+        elif args.action == "check-folder":
+            try:
+                from folder_check import FolderCheckFailed, check_folder
+            except ImportError:
+                raise CliError(
+                    dict(
+                        code="folder_check_failed",
+                        stage="setup",
+                        error="Could not load the folder check.",
+                        hint="Run from a clean checkout with all files from the same revision.",
+                    )
+                ) from None
+            try:
+                result = check_folder(args.path)
+            except FolderCheckFailed as exc:
+                raise CliError(exc.report) from None
         elif args.action == "discover":
             from discovery import discover
 
