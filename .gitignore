@@ -21,6 +21,7 @@ client_secret*.json
 *.jsonl
 question.json
 reply.json
+handoff-receipt.json
 muse.json
 events.json
 .poppy-*.tmp

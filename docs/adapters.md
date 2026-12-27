@@ -434,11 +434,11 @@ The planner exports question 1 for the reviewer. The demo copies the ticket from
 
 ## How do I exchange a review between two computers?
 
-Keep a private SQLite mailbox on each computer. Manually transfer **only** `question.json` from A to B and `reply.json` back. Use a trusted channel and verify the other person separately. Both files contain plaintext. The ticket matches the reply to a question and provides no proof of identity. Inspect each file before importing it. Keep the databases, export folders and client settings local.
+Keep a private SQLite mailbox on each computer. Manually transfer `question.json` from A to B and `reply.json` back. A can then [return an optional receipt](#how-can-the-reviewer-check-an-offline-receipt). Use a trusted channel and verify the other person separately. The question and reply contain plaintext. The ticket matches the reply to a question and provides no proof of identity. Inspect each file before importing it. Keep the databases, export folders and client settings local.
 
 On each side, run these commands from the repository root with Python 3.10+ in a POSIX shell. Keep each shell open and stop on any error. On B, use a private local folder on a filesystem that supports hard links so `pack` can publish a complete file without overwriting an existing reply.
 
-To rehearse on one computer, use one shell and the two optional copy commands below. This test uses synthetic data and two local mailboxes. It opens no listener and tests no network transport.
+To rehearse on one computer, use one shell and the optional copy commands below. This test uses synthetic data and two local mailboxes. It opens no listener and tests no network transport.
 
 **A · Export a question.** The fresh mailbox assigns ID 1.
 
@@ -485,11 +485,38 @@ python3 file_drop.py --db "$a" collect review reviewer 1 "$folder_a" --if-unansw
 python3 link.py --db "$a" inbox review --as lead --replies-to-key draft
 ```
 
-Expect one reply on A with `id=2`, `reply_to=1` and the text “Please verify the totals.” B's local note stays on B. Receipts stay local too. Even after A acknowledges reply 2, B can still see `pending` for reply 3. Confirm delivery on A before requesting another answer.
+Expect one reply on A with `id=2`, `reply_to=1` and the text “Please verify the totals.” B's local note stays on B. The two mailboxes track delivery separately.
 
 Repeating `receive` or `collect` with the same files and addresses returns the original local ID with `duplicate=true`. Repeating a matching `pack` reports `already_prepared`. If collection is uncertain, [check A's receipt](#did-the-mailbox-save-my-file-reply).
 
 If B gets `file_peer_failed` on stderr, check `stage` and `hint`. For `question` or `receive`, verify B's local roles, room and original `question.json`. For `selection`, [find the reviewer's direct reply](#how-do-i-find-my-own-replies-after-a-restart) to the imported question. For `publish`, check folder permissions and hard-link support, then inspect any existing `reply.json` before retrying.
+
+### How can the reviewer check an offline receipt?
+
+Continue the [two-computer example](#how-do-i-exchange-a-review-between-two-computers). Keep the original `question.json` and `reply.json` in both folders. Use each mailbox's **reply ID**.
+
+**On A**, read and acknowledge reply 2. Skip `ack` if the lead already acknowledged or answered it. Then prepare the receipt in the original export folder on a filesystem that supports hard links.
+
+```sh
+python3 link.py --db "$a" ack review 2 --as lead
+python3 file_peer.py --db "$a" receipt review lead reviewer "$folder_a" --reply-id 2
+```
+
+Expect `status=prepared` or `already_prepared` on an identical retry. Transfer only `handoff-receipt.json` to B's original folder through a trusted channel. For the local rehearsal, run `cp "$folder_a/handoff-receipt.json" "$folder_b/"`.
+
+**On B**, check the receipt against reply 3.
+
+```sh
+python3 file_peer.py --db "$b" verify review lead reviewer "$folder_b" --reply-id 3
+```
+
+```json
+{"id":3,"reply_to":2,"status":"matched","receipt":"handled"}
+```
+
+`handled` reports that A acknowledged or answered the reply. B's local delivery can still read `pending`. Verification leaves it unchanged. Keep the receipt private. It contains only the ticket, the `handled` marker and a SHA-256 checksum covering the ticket, question and reply. The file is unsigned. A match cannot establish identity or human approval.
+
+On `file_peer_failed`, check `stage`. For `receipt`, check A's reply ID, acknowledgment and original files. For `publish`, inspect any existing receipt before retrying. For `selection`, check B's local reply ID. If the reviewer sent the same text twice to this question, verification stops because the receipt cannot distinguish the two IDs. For `verify`, check that the receipt arrived and belongs to this exchange. A failed check alone is no reason to resend.
 
 ## File-capable assistants
 
