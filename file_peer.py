@@ -111,26 +111,49 @@ def _selected_reply(args, question, key, *, recovery_text=None, timeout=5.0):
     return parent, rid, dict(ticket=question["ticket"], reply=text)
 
 
+def _export_record(db, args, question):
+    """Match the sender's original folder and envelope before trusting a ticket."""
+    rows = db.execute(
+        """SELECT q.id FROM exports AS e JOIN messages AS q ON q.id=e.message
+           WHERE e.ticket=? AND e.directory=? AND e.role=?
+             AND q.room=? AND q.source=? AND q.body=?""",
+        (
+            question["ticket"],
+            str(args.directory.resolve(strict=True)),
+            args.reviewer,
+            args.room,
+            args.sender,
+            question["question"],
+        ),
+    ).fetchmany(2)
+    require(len(rows) == 1, "Use the original export")
+    parent = rows[0][0]
+    require(type(parent) is int and parent > 0, "Invalid question ID")
+    return _receipt(db, args.room, args.reviewer, parent)
+
+
+def _saved_text(db, rid):
+    text = db.execute("SELECT body FROM messages WHERE id=?", (rid,)).fetchone()[0]
+    require(_note(text), "Invalid reply")
+    return text
+
+
+def _stage_target(args, question):
+    """A retry may restore a missing file only with the collected text."""
+    with read_snapshot(args.db) as db:
+        record = _export_record(db, args, question)
+        rid = record["file_key_reply_id"]
+        if rid is None:
+            require(not record["reply_ids"], "Already answered by another route")
+            return record["message_id"], None
+        return record["message_id"], _saved_text(db, rid)
+
+
 def _handled_reply(args, question):
     """Check the export, collected file reply and sender's disposition together."""
     with read_snapshot(args.db) as db:
-        rows = db.execute(
-            """SELECT q.id FROM exports AS e JOIN messages AS q ON q.id=e.message
-               WHERE e.ticket=? AND e.directory=? AND e.role=?
-                 AND q.room=? AND q.source=? AND q.body=?""",
-            (
-                question["ticket"],
-                str(args.directory.resolve(strict=True)),
-                args.reviewer,
-                args.room,
-                args.sender,
-                question["question"],
-            ),
-        ).fetchmany(2)
-        require(len(rows) == 1, "Use the original export")
-        parent = rows[0][0]
-        require(type(parent) is int and parent > 0, "Invalid question ID")
-        receipt = _receipt(db, args.room, args.reviewer, parent)
+        receipt = _export_record(db, args, question)
+        parent = receipt["message_id"]
         rid = receipt["file_key_reply_id"]
         require(type(rid) is int and rid > parent, "No collected file reply")
         if args.action == "receipt":
@@ -139,8 +162,7 @@ def _handled_reply(args, question):
         # leaves the reply pending and must not issue a receipt.
         pending, _ = _outstanding_ids(db, args.room, args.sender, [rid], replies=True)
         require(not pending, "Reply still pending")
-        text = db.execute("SELECT body FROM messages WHERE id=?", (rid,)).fetchone()[0]
-        require(_note(text), "Invalid reply")
+        text = _saved_text(db, rid)
     return parent, rid, dict(ticket=question["ticket"], reply=text)
 
 
@@ -162,9 +184,9 @@ def _check_files(folder, question, answer):
     require(read_file(folder / "reply.json") == answer, "Reply changed")
 
 
-def _packed_answer(folder, question):
-    """Bind a verification to the answer on disk before the first lookup."""
-    answer = read_file(folder / "reply.json")
+def _packed_answer(path, question):
+    """Read a complete reply bound to this question before publishing or verifying."""
+    answer = read_file(path)
     require(
         set(answer) == {"ticket", "reply"}
         and answer["ticket"] == question["ticket"]
@@ -247,8 +269,17 @@ def main():
     parser.add_argument("--db", required=True, type=Path, action=AddressOption)
     parser.add_argument(
         "action",
-        choices=["receive", "pack", "receipt-status", "receipt", "verify"],
-        help="Receive and pack on the reviewer's computer. After the sender "
+        choices=[
+            "receive",
+            "pack",
+            "stage-reply",
+            "receipt-status",
+            "receipt",
+            "verify",
+        ],
+        help="Receive and pack on the reviewer's computer. On the sender's "
+        "computer, stage-reply checks the returned file and places it in the "
+        "original export folder before collection. After the sender "
         "acknowledges or answers the collected reply, receipt-status looks up "
         "the sender's local IDs in the original export folder without writing. "
         "Use receipt there to prepare a receipt and verify on the reviewer's computer.",
@@ -258,6 +289,14 @@ def main():
     parser.add_argument("reviewer", help="Local recipient who answers the question")
     parser.add_argument(
         "directory", type=Path, help="Private folder with question.json"
+    )
+    parser.add_argument(
+        "--from-file",
+        type=Path,
+        action=AddressOption,
+        metavar="PATH",
+        help="Only for stage-reply. Use a manually transferred local reply file. "
+        "Existing replies stay in place. A waiting collector can pick it up.",
     )
     parser.add_argument(
         "--reply-id",
@@ -275,9 +314,16 @@ def main():
         "the local folder. By default, check once. No files are sent.",
     )
     args = parser.parse_args()
+    if args.action == "stage-reply" and args.from_file is None:
+        parser.error("stage-reply requires --from-file PATH")
+    if args.action != "stage-reply" and args.from_file is not None:
+        parser.error("only stage-reply accepts --from-file")
     if args.wait is not None and args.action != "verify":
         parser.error("only verify accepts --wait")
-    if args.action in ("receive", "receipt-status") and args.reply_id is not None:
+    if (
+        args.action in ("receive", "stage-reply", "receipt-status")
+        and args.reply_id is not None
+    ):
         parser.error(f"omit --reply-id for {args.action}")
     if args.action == "pack" and args.reply_id is None:
         parser.error("pack requires --reply-id")
@@ -294,6 +340,19 @@ def main():
         if args.action == "receive":
             stage = "receive"
             result = _receive(args, question, key)
+        elif args.action == "stage-reply":
+            stage = "export"
+            folder = args.directory.lstat()
+            mailbox = args.db.lstat()
+            parent, saved = _stage_target(args, question)
+            stage = "incoming"
+            answer = _packed_answer(args.from_file, question)
+            require(saved is None or answer["reply"] == saved, "Different reply")
+            stage = "publish"
+            _same_entry(args.db, mailbox)
+            _same_entry(args.directory, folder)
+            status = _publish(args.directory, question, answer)
+            result = dict(reply_to=parent, status=status)
         elif args.action in ("receipt-status", "receipt"):
             stage = "receipt"
             folder = args.directory.lstat()
@@ -326,7 +385,7 @@ def main():
             stage = "verify"
             deadline = monotonic() + args.wait if args.wait is not None else None
             folder = args.directory.lstat()
-            answer = _packed_answer(args.directory, question)
+            answer = _packed_answer(args.directory / "reply.json", question)
             expected = _receipt_data(question, answer)
             path = args.directory / RECEIPT_FILE
             stage = "selection"
@@ -378,6 +437,8 @@ def main():
         hints = {
             "question": "Check the local roles, folder and original question.json.",
             "receive": "Check the local room and inbox before retrying the same import.",
+            "export": "Check the sender's original export, roles and any replies already saved in the mailbox.",
+            "incoming": "Check the complete reply file, its ticket and any previously collected answer.",
             "selection": "Check the imported question, reviewer and local reply ID. Verification needs one matching direct reply and cannot distinguish identical answers.",
             "receipt": "Check the original export, matching file reply and any existing receipt. The sender must have acknowledged or answered that reply.",
             "publish": "Check the private folder and inspect any existing output before retrying.",
