@@ -471,11 +471,30 @@ To try the [individual commands](#how-do-i-exchange-a-review-between-two-compute
 3. **A** runs `python3 file_drop.py --db "$a" collect review reviewer 1 "$folder_a" --wait 120`. While it waits, **B** runs the receive, inbox, reply and pack commands.
 4. After packing, **B** runs `python3 file_peer.py --db "$b" verify review lead reviewer "$folder_b" --wait 120`. Once collection succeeds, **A** reads and acknowledges the reply, then [prepares the receipt](#how-can-the-reviewer-check-an-offline-receipt). **B** should see `id=3` and `status=matched`.
 
+## Can I use this folder for replies and receipts?
+
+The demos use temporary storage. Before a handoff, run `python3 link.py check-folder PATH` where the reviewer will run `pack` and the sender will run `receipt`. Use an existing private local directory on each computer and avoid symlinks. To try a fresh folder in a POSIX shell, run this from the repository root with Python 3.10+.
+
+```sh
+exchange="$(mktemp -d)"
+python3 link.py check-folder "$exchange"
+```
+
+The check creates a temporary subdirectory, publishes a test file with a hard link, checks that a second write cannot replace it and reads back the original bytes after removing the source name. It cleans up its test files and subdirectory before reporting success on stdout.
+
+```json
+{"scope":"local_folder","hard_link":true,"no_overwrite":true,"read_back":true,"cleanup":true}
+```
+
+The command needs no SDK, accepts no `--db` and opens no mailbox or pre-existing files in the folder. Reports omit paths and messages. A pass only covers local file operations. It cannot verify a network drive, another user's access to the files or their identity.
+
+On failure, the command exits with status 1 and writes `folder_check_failed` JSON to stderr. Read `error` and `hint` for the failed `stage`. For `folder` or `setup`, check the path and permissions. For `publish`, `conflict` or `read_back`, try a different local filesystem that supports hard links. For `cleanup`, inspect the temporary `.handoff-check-` subdirectory. The check never recursively deletes its contents.
+
 ## How do I exchange a review between two computers?
 
 Keep a private SQLite mailbox on each computer. Manually transfer `question.json` from A to B and `reply.json` back. A can then [return an optional receipt](#how-can-the-reviewer-check-an-offline-receipt). Use a trusted channel and verify the other person separately. The question and reply contain plaintext. The ticket matches the reply to a question and provides no proof of identity. Inspect each file before importing it. Keep the databases, export folders and client settings local.
 
-On each side, run these commands from the repository root with Python 3.10+ in a POSIX shell. Keep each shell open and stop on any error. On B, use a private local folder on a filesystem that supports hard links so `pack` can publish a complete file without overwriting an existing reply.
+On each side, run these commands from the repository root with Python 3.10+ in a POSIX shell. Keep each shell open and stop on any error. On B, [check the private local folder](#can-i-use-this-folder-for-replies-and-receipts) for hard links so `pack` can publish a complete file without overwriting an existing reply.
 
 To rehearse on one computer, use one shell and the optional copy commands below. This test uses synthetic data and two local mailboxes. It opens no listener and tests no network transport.
 
