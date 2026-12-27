@@ -45,7 +45,7 @@ python link.py check --reply-only
 
 **接手时能跳过同一角色在别处已处理的消息吗？** 运行 `python link.py check`。查看 `independent_mcp` 下的 [`unanswered`（原信）](docs/adapters.md#how-do-i-recheck-questions-after-a-handoff)和 [`pending_replies`（回信）](docs/adapters.md#how-do-i-recheck-replies-after-a-handoff)。两项均为 `verified`，说明取信时能跳过已答原信、已确认或已跟进回信的正文，读取前后回执不变。
 
-**MCP 和文件助手同时替同一个角色回信，会发两遍吗？** 在 MCP 的 `reply` 里加 [`"if_unanswered": true`](docs/adapters.md#what-if-two-clients-answer-for-the-same-role)，文件端用 `collect --wait 30`。双方都启用后，同一角色对同一封原信只写入第一封答复。同键同内容重试仍能找回原编号。运行 `python link.py check --reply-only`，看到 `independent_mcp.if_unanswered` 为 `verified` 就说明临时信箱通过了 MCP 检查。
+**MCP 和文件助手同时替同一个角色回信，会发两遍吗？** 在 MCP 的 `reply` 里加 [`"if_unanswered": true`](docs/adapters.md#what-if-two-clients-answer-for-the-same-role)，文件端用 `collect --if-unanswered`。双方都启用后，同一角色对同一封原信只写入第一封答复。同键同内容重试仍能找回原编号。运行 `python link.py check --reply-only`，看到 `independent_mcp.if_unanswered` 为 `verified` 就说明临时信箱通过了 MCP 检查。
 
 **换了会话，怎么知道我的角色已经回复了哪些问题？** 用原信编号调用 [MCP `status`](docs/adapters.md#how-do-i-find-my-own-replies-after-a-restart)。单封用 `{"message_id":1,"own_replies":true}`，[批量查询](docs/protocol.md#which-questions-did-my-role-answer)用 `{"message_ids":[2,1],"own_replies":true}`，一次最多查 100 封。只读会话也能按指定顺序找回本角色的收件状态和直接回信编号，包括对方已确认的回信。无需重试键，结果不含正文或其他收件人的记录。
 
@@ -237,7 +237,7 @@ python link.py --db "$db" connect 发布 --as 开发 --format codex
 
 **文件导出后丢了目录名，能找回来吗？** 用同一信箱、房间、收件角色、原信编号和私有父目录重新运行原来的 `export` 命令。目录、问题和票号核对通过才会返回 `already_prepared`。若核对失败，保留已有的 `reply.json`，先[按原信查收并恢复交接](docs/adapters.md#how-do-i-retry-a-file-export)，避免让助手重复处理。
 
-**能用一条命令等文件回信吗？** 在 `file_drop.py collect` 命令末尾加 [`--wait 30`](docs/adapters.md#when-should-a-job-check-for-a-reply-again)，就会在本机等文件最多 30 秒。若同一收件角色已答复这封原信，等待命令不会再投一封。遇到 `reply_timeout` 或 `reply_already_recorded` 就停止，按原信查收。默认只查一次，只有 `reply_pending` 表示可以在截止时间内稍后重查。等待不会唤醒助手或代替写入授权。
+**只查一次文件回信，怎样避免重复答复？** 核对 `reply.json` 后，在 `collect` 命令末尾加 [`--if-unanswered`](docs/adapters.md#file-capable-assistants)。默认的 `collect` 允许在手动回信后再追加一封。若要等文件最多 30 秒，用 [`--wait 30`](docs/adapters.md#when-should-a-job-check-for-a-reply-again) 也能防止重复答复。只有 `reply_pending` 表示可以在截止时间内稍后重查。遇到 `reply_timeout` 或 `reply_already_recorded` 就停止，按原信[核对该角色的回信编号](docs/protocol.md#which-replies-did-my-role-send)。等待不会唤醒助手或代替写入授权。
 
 ## 使用边界
 

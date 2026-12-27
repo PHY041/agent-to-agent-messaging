@@ -1827,7 +1827,10 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
 
         one, first_box = prepare("one")
         two, second_box = prepare("two")
-        saved = exchange(self.db, "desk", "reviewer", one, first_box, "collect", wait=1)
+        collect_first = (self.db, "desk", "reviewer", one, first_box, "collect")
+        saved = exchange(*collect_first, if_unanswered=True)
+        self.assertFalse(saved["duplicate"])
+        self.assertEqual(exchange(*collect_first, wait=1), dict(saved, duplicate=True))
         answer = dict(message_id=one, text="Ready.", key="-guard", if_unanswered=True)
         before = self.db.read_bytes()
         async with self.client("reviewer", "--reply-only") as reader:
@@ -1847,9 +1850,15 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(first.isError)
             self.assertFalse(first.structuredContent["duplicate"])
         before = self.db.read_bytes()
-        with self.assertRaises(CollectionError) as caught:
-            exchange(self.db, "desk", "reviewer", two, second_box, "collect", wait=1)
-        self.assertEqual(caught.exception.report, blocked.structuredContent)
+        for options in (dict(if_unanswered=True), dict(wait=1)):
+            with (
+                self.subTest(options=options),
+                self.assertRaises(CollectionError) as caught,
+            ):
+                exchange(
+                    self.db, "desk", "reviewer", two, second_box, "collect", **options
+                )
+            self.assertEqual(caught.exception.report, blocked.structuredContent)
         async with self.client("reviewer", "--write") as writer:
             replay = await writer.call_tool("reply", response)
             self.assertEqual(

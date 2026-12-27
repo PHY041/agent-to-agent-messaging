@@ -293,13 +293,21 @@ def _require_unanswered(uri, mid, peer, binding, deadline):
         raise CollectionError("collection_unconfirmed")
 
 
-class InvalidWait(ValueError):
+class InvalidCollectionOption(ValueError):
+    """Reject invalid arguments before reading the mailbox or handoff."""
+
+
+class InvalidWait(InvalidCollectionOption):
     """Invalid wait option, distinct from a failed collection."""
 
 
-def exchange(db, room, peer, mid, directory, action, *, wait=None):
+def exchange(db, room, peer, mid, directory, action, *, wait=None, if_unanswered=False):
     if action not in {"export", "collect"}:
         raise ValueError("Unknown operation")
+    if type(if_unanswered) is not bool:
+        raise InvalidCollectionOption("if_unanswered must be a boolean")
+    if if_unanswered and action != "collect":
+        raise InvalidCollectionOption("--if-unanswered requires collect")
     if wait is not None and (
         action != "collect" or type(wait) is not int or not 1 <= wait <= 240
     ):
@@ -349,6 +357,9 @@ def exchange(db, room, peer, mid, directory, action, *, wait=None):
             _require_unanswered(uri, mid, peer, binding, deadline)
     if deadline is not None:
         _remaining(deadline)
+    # Check inside the mailbox write, after matching a retry by key. A
+    # separate receipt read here would race another adapter's reply.
+    guarded = if_unanswered or wait is not None
     return mailbox(
         db,
         "reply",
@@ -358,7 +369,7 @@ def exchange(db, room, peer, mid, directory, action, *, wait=None):
         peer,
         "--key",
         "file:" + str(mid),
-        *(["--if-unanswered"] if wait is not None else []),
+        *(["--if-unanswered"] if guarded else []),
         body=text,
     )
 
@@ -381,6 +392,12 @@ if __name__ == "__main__":
         help="Private parent for export (reuse it on retry), exact returned folder for collect",
     )
     parser.add_argument(
+        "--if-unanswered",
+        action="store_true",
+        help="With collect, skip a new reply if this role already answered. "
+        "Identical retries recover the original ID. Also enabled by --wait.",
+    )
+    parser.add_argument(
         "--wait",
         type=int,
         metavar="SECONDS",
@@ -399,10 +416,11 @@ if __name__ == "__main__":
                     args.directory,
                     args.action,
                     wait=args.wait,
+                    if_unanswered=args.if_unanswered,
                 )
             )
         )
-    except InvalidWait as exc:
+    except InvalidCollectionOption as exc:
         parser.error(str(exc))
     except (ExportUnavailable, CollectionError) as exc:
         sys.exit(json.dumps(exc.report))
