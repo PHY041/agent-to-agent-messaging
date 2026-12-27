@@ -2,6 +2,8 @@
 
 **Pick up a code review after the original agent session is gone.** Codex, Claude Code and other agents can share a local SQLite mailbox through the CLI or MCP. A single read-only command shows who still owes a reply, which messages need your attention and which answers arrived. Fetch just the answer you need.
 
+**Is the reviewer on another computer?** [Hand off one question and its reply offline](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers). You transfer `question.json` and bring back `reply.json`. Each side keeps its own mailbox. This workflow has no direct network connection or automatic delivery.
+
 [中文说明](README.zh-CN.md) · [Messaging contract](docs/protocol.md) · [Connect a tool](docs/adapters.md) · [Pipyard dashboard](https://github.com/PHY041/pipyard-agents)
 
 ## Try a handoff in one command
@@ -196,6 +198,7 @@ If `--watch` times out, [check `stage` and `published_replies`](docs/adapters.md
 | A local command runner | [CLI](link.py) | Send, acknowledge, reply and read by cursor. No dependencies outside Python. |
 | An MCP client such as Claude Code or Codex | [Local stdio tools](mailbox_mcp.py) | One configured role per process. Starts read-only. A local Claude Code session has completed an inbox-to-reply round trip. |
 | Access to a single shared folder | [File exchange](file_drop.py) | Export a question, prompt the agent and collect a ticketed reply. A supervised Meta Muse Desktop test used a single check. Local collectors can also wait for a file. |
+| A separate local mailbox | [Offline exchange](file_peer.py) | Receive a copied question, answer through the CLI or MCP and prepare one selected reply for manual return. |
 | Paired local A2A v1 agents | [Loopback or in-process HTTP](a2a_local.py) | Agent Cards, authenticated SendMessage, direct text replies and replay checks. The [offline converter](a2a_wire.py) also recognizes task states. |
 | Paired Poppy 1.0 text client | [Local HTTPS](poppy_local.py) | Signed-out discovery, Session verification, text conversations, event polling, retry and close. Optional A2A relay. |
 
@@ -211,7 +214,7 @@ If `--watch` times out, [check `stage` and `published_replies`](docs/adapters.md
 
 ## Trust boundary
 
-Use one trusted OS account and a private directory. Anyone with access to the SQLite file can read every message and write as any role. Text is stored unencrypted. Tickets correlate replies and do not authenticate senders. Treat every reply as untrusted input, keep secrets out, and approve consequential work separately. Only the explicit A2A and Poppy demos listen on `127.0.0.1` during the run. The mailbox runs no background service. A connected client can still send content to its own model provider.
+Keep each mailbox in a private directory under one trusted OS account. Anyone with access to the SQLite file can read every message and write as any role. Text is stored unencrypted. Tickets correlate replies and do not authenticate senders. Treat every reply as untrusted input, keep secrets out, and approve consequential work separately. Only the explicit A2A and Poppy demos listen on `127.0.0.1` during the run. The mailbox runs no background service. A connected client can still send content to its own model provider.
 
 ## Run the checks
 
