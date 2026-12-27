@@ -200,7 +200,11 @@ class CollectionError(ValueError):
         ),
         "collection_unconfirmed": (
             "Cannot confirm file collection.",
-            "Check the original handoff and sender's inbox before another attempt.",
+            "Check file_drop.py status for this export before another attempt.",
+        ),
+        "receipt_unavailable": (
+            "Cannot verify a receipt for this export.",
+            "Check the original mailbox, room, recipient and message ID. Do not resend.",
         ),
     }
 
@@ -293,6 +297,77 @@ def _require_unanswered(uri, mid, peer, binding, deadline):
         raise CollectionError("collection_unconfirmed")
 
 
+def _file_key(mid):
+    return f"file:{mid}"
+
+
+def _receipt(conn, room, peer, mid):
+    tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    if {name for (name,) in tables} != {"rooms", "messages", "deliveries", "exports"}:
+        raise CollectionError("receipt_unavailable")
+    # Bind the key to the same room and recipient. A CLI user can also use
+    # this key, so a hit alone does not prove a reply to this question.
+    row = conn.execute(
+        """SELECT m.source, d.status, r.roles, k.id FROM exports AS e
+           JOIN deliveries AS d USING (message, role)
+           JOIN messages AS m ON m.id=e.message
+           JOIN rooms AS r ON r.name=m.room
+           LEFT JOIN messages AS k ON k.room=m.room AND k.source=e.role AND k.token=?
+           WHERE m.room=? AND e.role=? AND e.message=?""",
+        (_file_key(mid), room, peer, mid),
+    ).fetchone()
+    if not row:
+        raise CollectionError("receipt_unavailable")
+    sender, state, roster, key_id = row
+    roles = json.loads(roster)
+    states = ("pending", "acknowledged", "answered")
+    if (
+        not isinstance(roles, list)
+        or not all(isinstance(role, str) for role in roles)
+        or len(set(roles)) != len(roles)
+        or sender == peer
+        or sender not in roles
+        or peer not in roles
+        or state not in states
+    ):
+        raise CollectionError("receipt_unavailable")
+
+    ids = []
+    for rid, target, status in conn.execute(
+        """SELECT m.id, d.role, d.status FROM messages AS m
+           LEFT JOIN deliveries AS d ON d.message=m.id
+           WHERE m.room=? AND m.reply_to=? AND m.source=? ORDER BY m.id""",
+        (room, mid, peer),
+    ):
+        # Each direct reply goes only to the sender of the original message.
+        if rid <= mid or target != sender or status not in states:
+            raise CollectionError("receipt_unavailable")
+        ids.append(rid)
+    if (state == "answered") != bool(ids) or (key_id is not None and key_id not in ids):
+        raise CollectionError("receipt_unavailable")
+    return dict(message_id=mid, delivery=state, reply_ids=ids, file_key_reply_id=key_id)
+
+
+def collection_status(db, room, peer, mid):
+    """Read one exported recipient's receipt without opening the handoff files."""
+    try:
+        path = Path(db).absolute()
+        if (
+            type(mid) is not int
+            or not 1 <= mid < 2**63
+            or not all(re.fullmatch(r"[^\W_][\w.-]{0,63}", s) for s in (room, peer))
+            or path.is_symlink()
+            or not path.is_file()
+        ):
+            raise CollectionError("receipt_unavailable")
+        uri = path.as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn, conn:
+            conn.execute("BEGIN")
+            return _receipt(conn, room, peer, mid)
+    except (OSError, sqlite3.Error, TypeError, ValueError, RecursionError):
+        raise CollectionError("receipt_unavailable") from None
+
+
 class InvalidCollectionOption(ValueError):
     """Reject invalid arguments before reading the mailbox or handoff."""
 
@@ -368,7 +443,7 @@ def exchange(db, room, peer, mid, directory, action, *, wait=None, if_unanswered
         "--as",
         peer,
         "--key",
-        "file:" + str(mid),
+        _file_key(mid),
         *(["--if-unanswered"] if guarded else []),
         body=text,
     )
@@ -382,14 +457,16 @@ if __name__ == "__main__":
         "command may be polled again. Never resend automatically.",
     )
     parser.add_argument("--db", type=Path, action=AddressOption, required=True)
-    parser.add_argument("action", choices=["export", "collect"])
+    parser.add_argument("action", choices=["export", "collect", "status"])
     parser.add_argument("room")
     parser.add_argument("peer")
     parser.add_argument("id", type=int)
     parser.add_argument(
         "directory",
+        nargs="?",
         type=Path,
-        help="Private parent for export (reuse it on retry), exact returned folder for collect",
+        help="Private parent for export (reuse it on retry), exact returned folder "
+        "for collect. Omit for a read-only status check.",
     )
     parser.add_argument(
         "--if-unanswered",
@@ -404,22 +481,28 @@ if __name__ == "__main__":
         help="With collect, wait 1 to 240 seconds for a missing reply file "
         "(default: check once). Stop on reply_timeout.",
     )
-    args = parser.parse_args()
+    # Keep accepting flags between the ID and the now optional directory.
+    args = parser.parse_intermixed_args()
+    if args.action == "status":
+        if args.directory is not None or args.wait is not None or args.if_unanswered:
+            parser.error("status takes only the room, recipient and original ID")
+    elif args.directory is None:
+        parser.error("export and collect require a directory")
     try:
-        print(
-            json.dumps(
-                exchange(
-                    args.db,
-                    args.room,
-                    args.peer,
-                    args.id,
-                    args.directory,
-                    args.action,
-                    wait=args.wait,
-                    if_unanswered=args.if_unanswered,
-                )
+        if args.action == "status":
+            result = collection_status(args.db, args.room, args.peer, args.id)
+        else:
+            result = exchange(
+                args.db,
+                args.room,
+                args.peer,
+                args.id,
+                args.directory,
+                args.action,
+                wait=args.wait,
+                if_unanswered=args.if_unanswered,
             )
-        )
+        print(json.dumps(result))
     except InvalidCollectionOption as exc:
         parser.error(str(exc))
     except (ExportUnavailable, CollectionError) as exc:

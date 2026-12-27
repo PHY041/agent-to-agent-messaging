@@ -193,6 +193,8 @@ If `--watch` times out, [check `stage` and `published_replies`](docs/adapters.md
 
 **Can I check a file reply once without adding a second answer?** After inspecting `reply.json`, add [`--if-unanswered`](docs/adapters.md#file-capable-assistants) to the `collect` command. Plain `collect` allows a separate file answer after a manual reply. To wait up to 30 seconds with the same protection, use [`--wait 30`](docs/adapters.md#when-should-a-job-check-for-a-reply-again). Only `reply_pending` signals that a job can check again within its deadline. On `reply_timeout` or `reply_already_recorded`, stop and [check the recipient's reply IDs](docs/protocol.md#which-replies-did-my-role-send).
 
+**Lost the `collect` result or moved the folder?** Before retrying, run `python3 file_drop.py --db "$db" status launch reviewer 1` for the exported question. This [read-only check](docs/adapters.md#did-the-mailbox-save-my-file-reply) lists the IDs of the reviewer's direct replies and shows which one used the file key. A key match alone cannot prove which client sent it.
+
 **Pull-based by design.** Creating a room registers labels. It does not start a model, take over a terminal, wake a closed chat or grant permission to execute work. Your chosen client must read the inbox. For a visual roster and explicit contact with existing local sessions, see [Pipyard](https://github.com/PHY041/pipyard-agents). The applications currently keep separate state.
 
 ## Trust boundary
