@@ -51,19 +51,17 @@ class FilePeerTest(unittest.TestCase):
         self.assertEqual(received, dict(id=self.local_id, duplicate=False))
         self.assertNotEqual(self.local_id, mid)
 
-    def command(
-        self, action, rid=None, reviewer="editor", *, options=(), rejected=None
-    ):
+    def command(self, action, rid=None, reviewer=None, *, options=(), rejected=None):
         script = Path(__file__).resolve().parents[1] / "file_peer.py"
         cmd = [sys.executable, "-B", "-S", "-X", "utf8", script]
-        if action in ("receipt", "receipt-status"):
+        if action in ("stage-reply", "receipt", "receipt-status"):
             home = self.address[0].parent
             cmd.extend(["--db", self.address[0]])
-            cmd.extend([action, "launch", "planner", "reviewer", self.box])
+            cmd.extend([action, "launch", "planner", reviewer or "reviewer", self.box])
         else:
             home = self.peer
             cmd.extend(["--db", self.peer / "demo.db"])
-            cmd.extend([action, "desk", "lead", reviewer, self.folder])
+            cmd.extend([action, "desk", "lead", reviewer or "editor", self.folder])
         if rid is not None:
             cmd.extend(["--reply-id", str(rid)])
         cmd.extend(options)
@@ -394,6 +392,100 @@ class FilePeerTest(unittest.TestCase):
         self.command("verify", rejected="verify")
         self.assertFalse(self.reply.exists())
 
+    def test_stage_reply_requires_one_source_and_no_reply_id_or_wait(self):
+        source = ("--from-file", self.reply)
+        for options in ((), source * 2, source + ("--wait", "1")):
+            self.command("stage-reply", options=options, rejected="usage")
+        self.command("stage-reply", 2, options=source, rejected="usage")
+        self.command("receive", options=source, rejected="usage")
+
+    def test_stage_reply_checks_the_export_and_other_answers(self):
+        self.command("pack", self.answer(self.local_id, "private-value"))
+        source = ("--from-file", self.reply)
+        self.command(
+            "stage-reply", reviewer="observer", options=source, rejected="export"
+        )
+        with patch.object(self, "box", self.folder):
+            self.command("stage-reply", options=source, rejected="export")
+        self.manual_reply()
+        self.command("stage-reply", options=source, rejected="export")
+        self.assertFalse((self.box / "reply.json").exists())
+        (self.box / "question.json").unlink()
+        self.command("stage-reply", options=source, rejected="question")
+
+    def test_stage_reply_rejects_bad_input_and_preserves_existing_files(self):
+        source = ("--from-file", self.reply)
+        valid = dict(ticket=self.ticket, reply="private-value")
+        other = ("0" if self.ticket[0] != "0" else "1") + self.ticket[1:]
+        for data in (
+            b"{",
+            b'{"reply":"ignored",' + json.dumps(valid).encode()[1:],
+            json.dumps(dict(valid, ticket=other)).encode(),
+            json.dumps(dict(valid, extra=True)).encode(),
+            json.dumps(dict(valid, reply=" ")).encode(),
+        ):
+            self.reply.write_bytes(data)
+            self.command("stage-reply", options=source, rejected="incoming")
+            self.assertEqual(self.reply.read_bytes(), data)
+            self.assertEqual(list(self.box.iterdir()), [self.box / "question.json"])
+
+        target = self.box / "reply.json"
+        self.reply.write_text(json.dumps(valid), encoding="utf8")
+        for data in (b"{", json.dumps(dict(valid, reply="First reply")).encode()):
+            target.write_bytes(data)
+            self.command("stage-reply", options=source, rejected="publish")
+            self.assertEqual(target.read_bytes(), data)
+            self.assertEqual(
+                set(self.box.iterdir()), {self.box / "question.json", target}
+            )
+
+    def test_stage_reply_refuses_symlinked_source(self):
+        self.command("pack", self.answer(self.local_id, "private-value"))
+        alias = self.peer / "alias.json"
+        try:
+            alias.symlink_to(self.reply)
+        except (OSError, NotImplementedError):
+            self.skipTest("File symlinks are unavailable")
+        self.command("stage-reply", options=("--from-file", alias), rejected="incoming")
+        self.assertFalse((self.box / "reply.json").exists())
+
+    def test_stage_reply_keeps_a_competing_publication(self):
+        self.command("pack", self.answer(self.local_id, "private-value"))
+        target = self.box / "reply.json"
+        winner = dict(ticket=self.ticket, reply="Other answer")
+        link = file_peer.os.link
+
+        def compete(source, destination):
+            self.assertEqual(read_file(Path(source)), read_file(self.reply))
+            self.assertEqual(destination, target)
+            with target.open("x", encoding="utf8") as stream:
+                json.dump(winner, stream)
+            link(source, destination)
+
+        argv = [
+            "file_peer.py",
+            "--db",
+            str(self.address[0]),
+            "stage-reply",
+            "launch",
+            "planner",
+            "reviewer",
+            str(self.box),
+            "--from-file",
+            str(self.reply),
+        ]
+        with (
+            patch("sys.argv", argv),
+            patch("file_peer.os.link", side_effect=compete),
+            redirect_stdout(StringIO()) as output,
+            self.assertRaises(SystemExit) as stopped,
+        ):
+            file_peer.main()
+        self.assertEqual(json.loads(str(stopped.exception))["stage"], "publish")
+        self.assertFalse(output.getvalue())
+        self.assertEqual(read_file(target), winner)
+        self.assertEqual(set(self.box.iterdir()), {self.box / "question.json", target})
+
     def test_independent_ids_and_retries_return_one_answer_to_the_original(self):
         mid, local = self.address[-1], self.local_id
         inbox = self.receiver("inbox", "desk", "--as", "editor", "--only", str(local))
@@ -415,11 +507,23 @@ class FilePeerTest(unittest.TestCase):
             self.command("pack", rid), dict(packed, status="already_prepared")
         )
         self.assertEqual((self.peer / "demo.db").read_bytes(), before)
-        shutil.copyfile(self.reply, self.box / "reply.json")
+        incoming = self.address[0].parent / "review 复核.json"
+        shutil.copyfile(self.reply, incoming)
+        source = ("--from-file", incoming)
+        target = self.box / "reply.json"
+        before = self.address[0].read_bytes()
+        staged = self.command("stage-reply", options=source)
+        self.assertEqual(staged, dict(reply_to=mid, status="prepared"))
+        self.assertFalse(incoming.samefile(target))
+        again = dict(staged, status="already_prepared")
+        self.assertEqual(self.command("stage-reply", options=source), again)
+        self.assertEqual(self.address[0].read_bytes(), before)
+        self.assertEqual(incoming.read_bytes(), self.reply.read_bytes())
         collect = (*self.address, self.box, "collect")
         first = exchange(*collect, if_unanswered=True)
         self.assertFalse(first["duplicate"])
         self.assertNotEqual(first["id"], rid)
+        self.assertEqual(self.command("stage-reply", options=source), again)
         self.assertEqual(
             exchange(*collect, if_unanswered=True), dict(first, duplicate=True)
         )
@@ -428,6 +532,15 @@ class FilePeerTest(unittest.TestCase):
             id=first["id"], source="reviewer", to=["planner"], text=answer, reply_to=mid
         )
         self.assertEqual(result["messages"], [returned])
+        target.unlink()
+        changed = dict(read_file(incoming), reply="private-value")
+        incoming.write_text(json.dumps(changed), encoding="utf8")
+        self.command("stage-reply", options=source, rejected="incoming")
+        self.assertFalse(target.exists())
+        self.assertEqual(
+            self.command("stage-reply", options=("--from-file", self.reply)), staged
+        )
+        self.assertEqual(read_file(target), read_file(self.reply))
 
     def test_pack_requires_the_selected_parent_and_its_local_reviewer(self):
         correct = self.answer(self.local_id, "Assigned answer")

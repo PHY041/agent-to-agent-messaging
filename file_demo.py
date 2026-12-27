@@ -324,7 +324,14 @@ def run_peer_demo(*, shared=False):
                     status=state,
                 )
             if not shared:
-                _transfer(incoming, original, "reply.json")
+                # Simulate a download outside the export. A checks the file
+                # before making it visible to a collector, including on retry.
+                stage = "stage-reply"
+                _transfer(incoming, a, "reply.json")
+                command = _peer_command(a, "stage-reply", original, None)
+                command.extend(["--from-file", str(a / "reply.json")])
+                for state in ("prepared", "already_prepared"):
+                    _expect(_run(a, command), reply_to=mid, status=state)
 
             stage = "collect"
             saved = (

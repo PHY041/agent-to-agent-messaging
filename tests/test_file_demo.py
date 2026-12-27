@@ -141,11 +141,28 @@ class FileDemoTest(unittest.TestCase):
             file_demo.run_shared_demo()
         copy.assert_not_called()
         actions = [(action, waiting) for action, waiting, _ in events]
+        self.assertNotIn(("stage-reply", False), actions)
         for read, publish in (("collect", "pack"), ("verify", "receipt")):
             self.assertLess(
                 actions.index((read, True)), actions.index((publish, False))
             )
         self.assertTrue(all(child.returncode == 0 for _, _, child in events))
+
+    def test_copied_reply_retry_must_match_the_original_sender_question(self):
+        run = file_demo._run
+        attempts = []
+
+        def changed(root, cmd, **kwargs):
+            result = run(root, cmd, **kwargs)
+            if "stage-reply" in cmd:
+                attempts.append(result["status"])
+                if len(attempts) == 2:
+                    return dict(result, reply_to=2)
+            return result
+
+        with patch("file_demo._run", changed):
+            self.assert_failed("stage-reply", file_demo.run_peer_demo)
+        self.assertEqual(attempts, ["prepared", "already_prepared"])
 
     def test_shared_folder_stops_waiting_if_pack_fails(self):
         events = []
