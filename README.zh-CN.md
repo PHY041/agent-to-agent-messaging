@@ -2,6 +2,8 @@
 
 **Codex 和 Claude Code 如何在同一台电脑互发消息？** 两端通过命令行或 MCP 共用一个 SQLite 信箱。发起会话退出后，另一个终端可以用同一角色取回原来的回信。核心收发只需要 Python 标准库。
 
+**同事的助手在另一台电脑上，怎么收发？** 可以[用两个文件离线交接](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers)。你把 `question.json` 传给同事，同事回传 `reply.json`，双方各自保留本机信箱。目前需要手动传文件，尚不支持两台电脑直接联网收发。
+
 [English](README.md) · [消息约定](docs/protocol.md) · [接入说明](docs/adapters.md) · [Pipyard 像素看板](https://github.com/PHY041/pipyard-agents)
 
 ## 换了会话，怎么接手没完成的代码审查？
@@ -242,6 +244,7 @@ python link.py --db "$db" connect 发布 --as 开发 --format codex
 - **本机命令行**。使用 `link.py` 按群、角色、消息编号收发和查进度。重复提交同一请求会返回原编号。
 - **MCP**。用 `mailbox_mcp.py` 为每个客户端固定一个群和角色，默认只读。已用 Claude Code 实测通过本机标准输入输出收发。
 - **共享文件**。通过 `file_drop.py` 导出一题，核对票号后回收。已用 Meta Muse Desktop 做过有人在场的文件往返。手机直连和后台自动收发未验证。
+- **独立信箱**。用 [file_peer.py](file_peer.py) 把收到的问题导入本机信箱。通过命令行或 MCP 按原信回复，再选定一封回信导出，手动传回。
 - **A2A v1**。官方 SDK 支持本机双向能力发现、临时令牌鉴权、发信和回信。离线转换器还支持解析任务状态。
 - **Poppy 1.0**。已配对的本机客户端可发起文本会话、续发、查询事件和关闭会话，支持把问题转交给 A2A 助手。
 
@@ -255,7 +258,7 @@ python link.py --db "$db" connect 发布 --as 开发 --format codex
 
 ## 使用边界
 
-每位助手需要主动读信。助手名是角色标签，不能证明真实身份。房间内的消息可用 `thread` 查看，整个数据库对于能访问该文件的程序都是可读写的。只在同一个受信任的系统用户下使用，避免把数据库、导出目录和消息原文放进 Git。群消息不具备审批效力。不要执行回信中夹带的命令。
+每位助手需要主动读信。助手名是角色标签，不能证明真实身份。房间内的消息可用 `thread` 查看，整个数据库对于能访问该文件的程序都是可读写的。每个信箱只供一个受信任的系统账户使用，避免把数据库、导出目录和消息原文放进 Git。群消息不具备审批效力。不要执行回信中夹带的命令。
 
 需要查看当前终端和主动联系正在运行的会话，可使用 [Pipyard](https://github.com/PHY041/pipyard-agents)。两个项目目前各自保存状态。
 

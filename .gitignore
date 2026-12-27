@@ -24,6 +24,7 @@ reply.json
 muse.json
 events.json
 .poppy-*.tmp
+.file-peer-*.tmp
 muse-[12].json
 events-[12].json
 receipt.json

@@ -432,6 +432,65 @@ The planner exports question 1 for the reviewer. The demo copies the ticket from
 
 `reply_to` matches `message_id` and the planner received one answer. Add `--explain` for English or `--explain zh` for Chinese. If stderr reports `file_demo_failed`, read `stage` to see where the check stopped.
 
+## How do I exchange a review between two computers?
+
+Keep a private SQLite mailbox on each computer. Manually transfer **only** `question.json` from A to B and `reply.json` back. Use a trusted channel and verify the other person separately. Both files contain plaintext. The ticket matches the reply to a question and provides no proof of identity. Inspect each file before importing it. Keep the databases, export folders and client settings local.
+
+On each side, run these commands from the repository root with Python 3.10+ in a POSIX shell. Keep each shell open and stop on any error. On B, use a private local folder on a filesystem that supports hard links so `pack` can publish a complete file without overwriting an existing reply.
+
+To rehearse on one computer, use one shell and the two optional copy commands below. This test uses synthetic data and two local mailboxes. It opens no listener and tests no network transport.
+
+**A · Export a question.** The fresh mailbox assigns ID 1.
+
+```sh
+root_a="$(mktemp -d)"
+a="$root_a/mail.db"
+python3 link.py --db "$a" create review lead reviewer
+printf '%s\n' 'Can we publish the draft?' |
+  python3 link.py --db "$a" send review --from lead --to reviewer --key draft
+folder_a="$(python3 file_drop.py --db "$a" export review reviewer 1 "$root_a" --if-unanswered |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["folder"])')"
+echo "$folder_a/question.json"
+```
+
+**B · Prepare the receiving side.** A separate note takes ID 1 to show why IDs belong to a single mailbox.
+
+```sh
+b="$(mktemp -d)/mail.db"
+folder_b="$(mktemp -d)"
+python3 link.py --db "$b" create review lead reviewer
+printf '%s\n' 'Local note' |
+  python3 link.py --db "$b" send review --from reviewer --to lead --key note
+echo "$folder_b"
+```
+
+Copy A's `question.json` into B's fresh folder. For a single-computer rehearsal, run `cp "$folder_a/question.json" "$folder_b/"`.
+
+**B · Receive and answer.** Keep the order `lead reviewer` for both [file_peer.py](../file_peer.py) commands. These local role names describe who asked and who reviews. Use the ID from `receive` for the question (2 here) and the ID from `reply` for `--reply-id` (3 here).
+
+```sh
+python3 file_peer.py --db "$b" receive review lead reviewer "$folder_b"
+python3 link.py --db "$b" inbox review --as reviewer --only 2
+printf '%s\n' 'Please verify the totals.' |
+  python3 link.py --db "$b" reply review 2 --as reviewer --key totals --if-unanswered
+python3 file_peer.py --db "$b" pack review lead reviewer "$folder_b" --reply-id 3
+```
+
+A local [MCP reviewer](#generate-client-settings) with reply access can perform the inbox and reply steps instead. Check that `pack` reports `id=3` and `reply_to=2`. The reply is ready on B. Copy only `reply.json` back into A's **original** export folder. For the local rehearsal, run `cp "$folder_b/reply.json" "$folder_a/"`.
+
+**A · Collect and verify.** Use A's original question ID and folder.
+
+```sh
+python3 file_drop.py --db "$a" collect review reviewer 1 "$folder_a" --if-unanswered
+python3 link.py --db "$a" inbox review --as lead --replies-to-key draft
+```
+
+Expect one reply on A with `id=2`, `reply_to=1` and the text “Please verify the totals.” B's local note stays on B. Receipts stay local too. Even after A acknowledges reply 2, B can still see `pending` for reply 3. Confirm delivery on A before requesting another answer.
+
+Repeating `receive` or `collect` with the same files and addresses returns the original local ID with `duplicate=true`. Repeating a matching `pack` reports `already_prepared`. If collection is uncertain, [check A's receipt](#did-the-mailbox-save-my-file-reply).
+
+If B gets `file_peer_failed` on stderr, check `stage` and `hint`. For `question` or `receive`, verify B's local roles, room and original `question.json`. For `selection`, [find the reviewer's direct reply](#how-do-i-find-my-own-replies-after-a-restart) to the imported question. For `publish`, check folder permissions and hard-link support, then inspect any existing `reply.json` before retrying.
+
 ## File-capable assistants
 
 Use a fresh, private parent directory on the same computer. In the new `launch` room created above, send one question and export its text plus a random correlation ticket. Replace `1` with the returned ID if the database already contains mail. Give `file_drop.py` one `--db` path. Repeating that option stops `export`, `collect` and `status` with exit status 2 before accessing either mailbox.
