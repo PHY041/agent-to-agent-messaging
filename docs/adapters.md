@@ -38,6 +38,7 @@ Use the same interpreter for the following commands and for `connect`. Substitut
 | `python link.py check --reply-only` | The client also acknowledges and replies. A fresh process recovers the same reply ID, then tries another key with [`if_unanswered`](#what-if-two-clients-answer-for-the-same-role). The sender receives one reply. |
 | `python link.py check --write` | The sender sends and retries a question, then reconnects with read-only access. Look for `verified` under `reply_lookup`, `reply_filter`, `reply_key_filter` and `status_keys`. [See what each result verifies](#how-do-i-recover-a-reply-after-acknowledging-it). |
 | `python link.py check --write --batch` | [Recover two replies after a restart](#recover-two-out-of-order-replies), retry a reply and both receipts, and check that an intervening note remains pending. |
+| `python link.py check --reply-only --file` | [Check a file reply against MCP](#check-a-file-reply-against-mcp). Each route goes first once. Both retries recover the original reply IDs. |
 
 The first three commands test handoff reads and waits in a temporary room. Each check independently confirms that reading left the stored receipts unchanged.
 
@@ -48,11 +49,11 @@ The first three commands test handoff reads and waits in a temporary room. Each 
 | `independent_mcp.recipient_wait` | [Waiting for one recipient](#how-do-i-wait-for-a-direct-reply-over-mcp) by question ID and retry key returned only that recipient's reply. |
 | `independent_mcp.pending_recipient_wait` | Both waits skipped handled replies from that recipient and a pending reply from someone else. |
 
-These three commands report `advertised` for the optional `inbox` arguments `replies_to` (integer) and `replies_to_key` (string). All four commands check that `status` lists an optional `keys` array of 1–100 distinct strings of 1–128 characters.
+These three commands report `advertised` for the optional `inbox` arguments `replies_to` (integer) and `replies_to_key` (string). The first four commands check that `status` lists an optional `keys` array of 1–100 distinct strings of 1–128 characters.
 
-Checks without `--batch` also ask the reader to look up another sender's key and an unused key. Both must return indexed misses. This catches a server that lists `keys` but invokes an older CLI. Read-only and reply-only checks report `independent_mcp.status_keys` as `advertised` because two misses cannot establish that an answer can be recovered. Both write checks [recover answers by key](#how-can-i-recover-several-replies-with-only-retry-keys) before reporting `status_keys` as `verified`.
+The first three commands also ask the reader to look up another sender's key and an unused key. Both must return indexed misses. This catches a server that lists `keys` but invokes an older CLI. Read-only and reply-only checks report `independent_mcp.status_keys` as `advertised` because two misses cannot establish that an answer can be recovered. Both write checks [recover answers by key](#how-can-i-recover-several-replies-with-only-retry-keys) before reporting `status_keys` as `verified`.
 
-On macOS, **only if you trust the local DSH installation**, add `--dsh acp` (or `--dsh`) to a check without `--batch` to test the ACP `mcpServers` route. Use `--dsh patch` to check the YAML route. Both use the fixed launcher inside `/Applications/DeepSeek Harness.app`. PATH matches and per-user bundles are never launched. This check assumes a trusted local installation and does not verify the vendor signature.
+On macOS, **only if you trust the local DSH installation**, add `--dsh acp` (or `--dsh`) to any of the first three commands to test the ACP `mcpServers` route. Use `--dsh patch` to check the YAML route. Both use the fixed launcher inside `/Applications/DeepSeek Harness.app`. PATH matches and per-user bundles are never launched. This check assumes a trusted local installation and does not verify the vendor signature.
 
 The check starts the ACP profile with a new HOME, DSH_HOME, blank workspace, separate empty database and telemetry disabled. It requires an empty session list, creates one session and closes it. A stdio relay records just the tool names returned to DSH. No prompt, permission grant or session resume is sent. These checks were exercised with DSH 0.2.1-rc.2. They do not configure the Electron desktop profile.
 
@@ -255,7 +256,23 @@ If a guarded MCP reply returns `reply_not_started`, this attempt could not start
 
 Enable this option on every competing writer. Other recipients can still answer. For an intentional follow-up, omit the option and use a new key. This protects mailbox writes only. Both assistants might have already performed the work.
 
-Run `python link.py check --reply-only` or `python link.py check --write` to verify the MCP behavior. Both report `independent_mcp.if_unanswered` as `verified` after a retry, a rejected second key and an independent inbox check. To try the file and MCP routes in both orders, run `python -B -m unittest tests.test_mcp.StdioTest.test_file_and_mcp_guard_the_same_original_in_both_orders`. It uses synthetic messages and the [MCP dependencies](../requirements-mcp.txt).
+Run `python link.py check --reply-only` or `python link.py check --write` to verify the MCP behavior. Both report `independent_mcp.if_unanswered` as `verified` after a retry, a rejected second key and an independent inbox check. The [file demo](#try-a-file-handoff-in-one-command) uses only the standard library and checks a retry of the same file.
+
+### Check a file reply against MCP
+
+Use the [Python 3.11 MCP environment](#test-without-a-model). Run this command on its own, without `--db`, `--write`, `--batch` or `--dsh`.
+
+```sh
+python link.py check --reply-only --file
+```
+
+One reviewer receives two synthetic questions in a temporary mailbox. The file collector answers the first question before MCP. MCP answers the second before the file collector. Both use the guard with different keys. The second writer must return `reply_already_recorded` each time. The check retries both successful replies and compares the sender's inbox with the [file receipts](#did-the-mailbox-save-my-file-reply). It starts no assistant, model or network listener.
+
+```json
+{"scope":"temporary","access":"reply-only","file_mcp":{"questions":2,"file_first":"verified","mcp_first":"verified","recovered":2,"duplicate_replies":0}}
+```
+
+On `file_check_failed` or `file_check_timeout`, read `stage` on stderr. At `mcp_guard`, check the later MCP reply. At `file_guard`, check the later file collection. At `retry_reply`, compare the returned IDs with the first replies. At `verify_storage`, check for missing, extra or misdirected answers. To reproduce both orders in the test suite, run `python -B -m unittest tests.test_mcp.StdioTest.test_file_and_mcp_guard_the_same_original_in_both_orders`.
 
 ### How do I find my own replies after a restart?
 

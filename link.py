@@ -182,6 +182,12 @@ def cli():
     )
     scenario = check.add_mutually_exclusive_group()
     scenario.add_argument(
+        "--file",
+        action="store_true",
+        help="With --reply-only, verify that file collection and MCP reject "
+        "a second answer in either order.",
+    )
+    scenario.add_argument(
         "--batch",
         action="store_true",
         help="With --write, recover out-of-order replies and retry after discarding tool results.",
@@ -1188,10 +1194,14 @@ def main(argv=None):
                 parser.error("The on-device DSH exchange requires --reply-only")
             if args.batch and args.access != "write":
                 parser.error("The temporary batch check requires --write")
+            if args.file and args.access != "reply-only":
+                parser.error("The temporary file and MCP check requires --reply-only")
             try:
-                result = run_check(args.access, args.dsh, batch=args.batch)
+                result = run_check(
+                    args.access, args.dsh, batch=args.batch, file=args.file
+                )
             except MissingMcpSdk as exc:
-                raise CliError(exc.report(batch=args.batch)) from exc
+                raise CliError(exc.report(batch=args.batch, file=args.file)) from exc
             except CheckFailed as exc:
                 raise CliError(exc.report) from exc
         print(json.dumps(result, ensure_ascii=False))

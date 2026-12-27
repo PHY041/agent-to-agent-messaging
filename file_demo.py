@@ -1,14 +1,16 @@
 """Verify a file reply after losing the collector's output, without a model."""
 
+import asyncio
 import json
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from file_drop import read_file
+from connection import server
+from file_drop import CollectionError, read_file
 from link import require
-from mail_check import isolated_env, isolated_mailbox
+from mail_check import _same_json, call, isolated_env, isolated_mailbox
 
 
 class FileDemoFailed(ValueError):
@@ -56,6 +58,26 @@ def _adapter(root, action, mid, folder=None, *, discard=False):
         return json.loads(child.stdout)
 
 
+def _export(root, mid):
+    exported = _adapter(root, "export", mid, root)
+    folder = Path(exported["folder"])
+    require(
+        exported["status"] == "prepared"
+        and folder.parent == root
+        and folder.resolve(strict=True) == folder
+        and not folder.is_symlink(),
+        "Invalid export",
+    )
+    return folder
+
+
+def _write_reply(folder, question, answer):
+    note = read_file(folder / "question.json")
+    require(note["question"] == question, "Wrong question")
+    with (folder / "reply.json").open("x", encoding="utf8") as stream:
+        json.dump(dict(ticket=note["ticket"], reply=answer), stream)
+
+
 def run_file_demo():
     """Write only a synthetic answer. Use the public CLIs for all mailbox work."""
     stage = "setup"
@@ -81,20 +103,9 @@ def run_file_demo():
             require(type(mid) is int and mid > 0, "Invalid question ID")
 
             stage = "export"
-            exported = _adapter(root, "export", mid, root)
-            folder = Path(exported["folder"])
-            require(
-                exported["status"] == "prepared"
-                and folder.parent == root
-                and folder.resolve(strict=True) == folder
-                and not folder.is_symlink(),
-                "Invalid export",
-            )
+            folder = _export(root, mid)
             stage = "reply"
-            note = read_file(folder / "question.json")
-            require(note["question"] == question, "Wrong question")
-            with (folder / "reply.json").open("x", encoding="utf8") as stream:
-                json.dump(dict(ticket=note["ticket"], reply=answer), stream)
+            _write_reply(folder, question, answer)
 
             stage = "collect"
             _adapter(root, "collect", mid, folder, discard=True)
@@ -169,4 +180,103 @@ def explain_file_demo(report, language):
         f"Retry returned #{rid} again.\n"
         f"The planner verified that reply #{rid} answers #{mid}. "
         f"The inbox contains {count} duplicate replies."
+    )
+
+
+def _expect_file_refusal(root, mid, folder):
+    # A broken command, partial output or an unrelated failure does not
+    # establish that the collector recognized the competing answer.
+    expected = CollectionError("reply_already_recorded").report
+    try:
+        _adapter(root, "collect", mid, folder)
+    except subprocess.CalledProcessError as exc:
+        if (
+            exc.returncode == 1
+            and exc.stdout == b""
+            and exc.stderr.splitlines() == [json.dumps(expected).encode()]
+        ):
+            return
+    raise ValueError("Expected a refusal from the file collector")
+
+
+async def file_round_trip(root, progress):
+    """Try both delivery orders with the same role and distinct retry keys."""
+    mail = isolated_mailbox(root)
+    await asyncio.to_thread(mail, "create", "demo", "planner", "reviewer")
+    config = server(root / "demo.db", "demo", "reviewer", "reply-only")
+    expected = []
+    async with progress.session(root, config, "prepare_file") as reviewer:
+        for first in ("file", "mcp"):
+            progress.stage = "prepare_file"
+            question = f"Review the {first} example?"
+            answer = f"Reviewed the {first} example."
+            sent = await asyncio.to_thread(
+                mail,
+                "send",
+                "demo",
+                "--from",
+                "planner",
+                "--to",
+                "reviewer",
+                "--key",
+                first,
+                body=question,
+            )
+            mid = sent["id"]
+            folder = await asyncio.to_thread(_export, root, mid)
+            _write_reply(folder, question, answer)
+            args = dict(
+                message_id=mid, text=answer, key=f"review-{mid}", if_unanswered=True
+            )
+
+            progress.stage = first + "_first"
+            if first == "file":
+                saved = await asyncio.to_thread(_adapter, root, "collect", mid, folder)
+            else:
+                saved = await call(reviewer, "reply", **args)
+            rid = saved["id"]
+            require(
+                type(rid) is int and rid > mid and saved["duplicate"] is False,
+                "Expected a new reply",
+            )
+            if first == "file":
+                progress.stage = "mcp_guard"
+                late = await reviewer.call_tool("reply", args)
+                require(
+                    late.isError is True
+                    and late.structuredContent
+                    == CollectionError("reply_already_recorded").report,
+                    "Expected a refusal from MCP",
+                )
+                progress.stage = "retry_reply"
+                replay = await asyncio.to_thread(_adapter, root, "collect", mid, folder)
+            else:
+                progress.stage = "file_guard"
+                await asyncio.to_thread(_expect_file_refusal, root, mid, folder)
+                progress.stage = "retry_reply"
+                replay = await call(reviewer, "reply", **args)
+            require(_same_json(replay, dict(id=rid, duplicate=True)), "Wrong retry")
+
+            progress.stage = "verify_storage"
+            receipt = await asyncio.to_thread(_adapter, root, "status", mid)
+            wanted = dict(
+                message_id=mid,
+                delivery="answered",
+                reply_ids=[rid],
+                file_key_reply_id=rid if first == "file" else None,
+            )
+            require(_same_json(receipt, wanted), "Wrong receipt")
+            expected.append(
+                dict(
+                    id=rid, source="reviewer", to=["planner"], reply_to=mid, text=answer
+                )
+            )
+    page = await asyncio.to_thread(mail, "inbox", "demo", "--as", "planner")
+    require(_same_json(page, dict(room="demo", messages=expected)), "Wrong inbox")
+    return dict(
+        questions=len(expected),
+        file_first="verified",
+        mcp_first="verified",
+        recovered=len(expected),
+        duplicate_replies=len(page["messages"]) - len(expected),
     )

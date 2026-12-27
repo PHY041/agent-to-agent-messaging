@@ -1,6 +1,7 @@
 """Disposable mailbox checks. Only the explicit DSH exchange uses local inference."""
 
 import asyncio
+import builtins
 from contextlib import asynccontextmanager
 from functools import partial
 from importlib.util import find_spec
@@ -23,18 +24,21 @@ class MissingMcpSdk(ValueError):
         super().__init__("Use a Python environment with the optional MCP SDK installed")
         self.access = access
 
-    def report(self, *, batch=False) -> dict:
+    def report(self, *, batch=False, file=False) -> dict:
         windows = os.name == "nt"
         launcher = "py -3.11" if windows else "python3.11"
         python = "./.venv/Scripts/python.exe" if windows else "./.venv/bin/python"
         retry = [python, "link.py", "check", *ACCESS_FLAGS[self.access]]
         if batch:
             retry.append("--batch")
+        if file:
+            retry.append("--file")
+        demo = "py -3 link.py demo" if windows else "python3 link.py demo"
         return {
             "error": str(self),
             "code": "missing_mcp_sdk",
             "check": "not_run",
-            "mailbox_demo": "py -3 link.py demo" if windows else "python3 link.py demo",
+            "mailbox_demo": demo + (" --file" if file else ""),
             "hint": "From the repository root, use a fresh .venv or switch to an existing MCP environment.",
             "setup": [
                 f"{launcher} -m venv .venv",
@@ -916,6 +920,23 @@ class BatchCheckFailed(CheckFailed):
     }
 
 
+class FileCheckFailed(CheckFailed):
+    label = "Temporary file and MCP check"
+    prefix = "file_check"
+    hints = {
+        "create_mailbox": CheckFailed.read["create_mailbox"],
+        "open_session": CheckFailed.read["open_session"],
+        "prepare_file": "Run python link.py demo --file to check the temporary file handoff.",
+        "file_first": "Check the first guarded file collection with python link.py demo --file.",
+        "mcp_guard": "After file collection, MCP reply with if_unanswered must return reply_already_recorded.",
+        "mcp_first": "Check the first MCP reply with python link.py check --reply-only.",
+        "file_guard": "After an MCP answer, collect --if-unanswered must return reply_already_recorded.",
+        "retry_reply": "Check that both winning routes return the original reply ID on retry.",
+        "verify_storage": "Compare the sender's direct replies and the file receipts for both questions.",
+        "cleanup": CheckFailed.read["cleanup"],
+    }
+
+
 class _CheckProgress:
     # Keep the stage outside the SDK's task groups. They can wrap failures,
     # and the outer timeout can cancel the check before it returns.
@@ -1096,33 +1117,54 @@ async def batch_round_trip(root, progress):
     )
 
 
-def _run_mcp_check(access, batch):
+def _check_timed_out(exc):
+    # Python 3.11+ SDK task groups may wrap a child process timeout more
+    # than once. Do not hide any non-timeout failure in a mixed group.
+    if isinstance(exc, getattr(builtins, "BaseExceptionGroup", ())):
+        return all(_check_timed_out(child) for child in exc.exceptions)
+    return isinstance(exc, (asyncio.TimeoutError, subprocess.TimeoutExpired))
+
+
+def _run_mcp_check(access, batch, file=False):
     progress = _CheckProgress()
+    failure = CheckFailed
     try:
         with tempfile.TemporaryDirectory(prefix="mail-check-") as folder:
             root = Path(folder).resolve()
-            check = (
-                batch_round_trip(root, progress)
-                if batch
-                else round_trip(root, access, progress)
-            )
+            if file:
+                from file_demo import file_round_trip
+
+                check = file_round_trip(root, progress)
+            elif batch:
+                check = batch_round_trip(root, progress)
+            else:
+                check = round_trip(root, access, progress)
             result = asyncio.run(asyncio.wait_for(check, 45))
             progress.stage = "cleanup"
     except Exception as exc:
-        timed_out = isinstance(exc, (asyncio.TimeoutError, subprocess.TimeoutExpired))
-        failure = BatchCheckFailed if batch else CheckFailed
+        timed_out = _check_timed_out(exc)
+        if file:
+            failure = FileCheckFailed
+        elif batch:
+            failure = BatchCheckFailed
         raise failure(progress.stage, timed_out=timed_out) from None
     return result
 
 
-def run_check(access: str, dsh: str | None, *, batch=False) -> dict:
+def run_check(access: str, dsh: str | None, *, batch=False, file=False) -> dict:
+    require(
+        not file or (access == "reply-only" and not batch and dsh is None),
+        "The file check requires --reply-only without --batch or --dsh",
+    )
     require(
         not batch or (access == "write" and dsh is None),
         "The batch check requires --write without --dsh",
     )
     if find_spec("mcp") is None:
         raise MissingMcpSdk(access)
-    result = _run_mcp_check(access, batch)
+    result = _run_mcp_check(access, batch, file)
+    if file:
+        return dict(scope="temporary", access=access, file_mcp=result)
     if batch:
         return dict(scope="temporary", access=access, batch_mcp=result)
     report = dict(scope="temporary", access=access, independent_mcp=result)

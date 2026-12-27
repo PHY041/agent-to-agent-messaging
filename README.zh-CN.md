@@ -53,7 +53,7 @@ python link.py check --reply-only
 
 **接手时能跳过同一角色在别处已处理的消息吗？** 运行 `python link.py check`。查看 `independent_mcp` 下的 [`unanswered`（原信）](docs/adapters.md#how-do-i-recheck-questions-after-a-handoff)和 [`pending_replies`（回信）](docs/adapters.md#how-do-i-recheck-replies-after-a-handoff)。两项均为 `verified`，说明取信时能跳过已答原信、已确认或已跟进回信的正文，读取前后回执不变。
 
-**MCP 和文件助手同时替同一个角色回信，会发两遍吗？** 在 MCP 的 `reply` 里加 [`"if_unanswered": true`](docs/adapters.md#what-if-two-clients-answer-for-the-same-role)，文件端用 `collect --if-unanswered`。双方都启用后，同一角色对同一封原信只写入第一封答复。同键同内容重试仍能找回原编号。运行 `python link.py check --reply-only`，看到 `independent_mcp.if_unanswered` 为 `verified` 就说明临时信箱通过了 MCP 检查。
+**MCP 和文件助手替同一个角色回信，会发两遍吗？** 在 MCP 的 `reply` 里加 [`"if_unanswered": true`](docs/adapters.md#what-if-two-clients-answer-for-the-same-role)，文件端用 `collect --if-unanswered`。双方都启用后，同一角色对同一封原信只写入第一封答复。运行 `python link.py check --reply-only --file`，[分别让文件端和 MCP 先答](docs/adapters.md#check-a-file-reply-against-mcp)。在 `file_mcp` 下，两次重试应找回原编号（`recovered` 为 2），重复回信数 `duplicate_replies` 应为 0。省略 `--file` 则仅检查 MCP。
 
 **换了会话，怎么知道我的角色已经回复了哪些问题？** 用原信编号调用 [MCP `status`](docs/adapters.md#how-do-i-find-my-own-replies-after-a-restart)。单封用 `{"message_id":1,"own_replies":true}`，[批量查询](docs/protocol.md#which-questions-did-my-role-answer)用 `{"message_ids":[2,1],"own_replies":true}`，一次最多查 100 封。只读会话也能按指定顺序找回本角色的收件状态和直接回信编号，包括对方已确认的回信。无需重试键，结果不含正文或其他收件人的记录。
 
