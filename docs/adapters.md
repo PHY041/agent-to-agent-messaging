@@ -243,7 +243,7 @@ If `check` or `connect --verify` stops at [`pending_replies_schema` or `pending_
 
 ### What if two clients answer for the same role?
 
-Suppose a file assistant and an MCP client both handle question 1 as the reviewer in the same mailbox. Run [`collect --wait 30`](#when-should-a-job-check-for-a-reply-again) on the file side. Give the MCP client `--reply-only` or `--write` and call `reply` with the following arguments.
+Suppose a file assistant and an MCP client both handle question 1 as the reviewer in the same mailbox. On the file side, use [`collect --if-unanswered`](#file-capable-assistants) for a single check or [`collect --wait 30`](#when-should-a-job-check-for-a-reply-again) to wait for the file. Give the MCP client `--reply-only` or `--write` and call `reply` with the following arguments.
 
 ```json
 {"message_id":1,"text":"Ready.","key":"review-1","if_unanswered":true}
@@ -401,13 +401,15 @@ Use the returned folder. Ask the authorized assistant to read just `question.jso
 {"ticket":"copy the exact supplied ticket","reply":"One check is pending."}
 ```
 
-Inspect the response, then collect it into the sender's mailbox.
+Inspect `reply.json`, then check once and collect it only if the reviewer has yet to answer question 1.
 
 ```sh
-python3 file_drop.py --db "$db" collect launch reviewer 1 /exact/returned/folder
+python3 file_drop.py --db "$db" collect launch reviewer 1 /exact/returned/folder --if-unanswered
 ```
 
-The adapter checks the original database, message, role, directory, question and ticket, and refuses symbolic links for either file. Collection uses one file key for this role and message. Replaying the same answer returns the same ID. Keep the folder until you are finished. Use a new message for a new question.
+The mailbox checks the reviewer's receipt and writes the reply in [one transaction](protocol.md#delivery-and-retries). If another route answered first for this role, collection stops with `reply_already_recorded`. Other recipients can still answer. If the file is missing and the reviewer has yet to answer, the command returns `reply_pending` without waiting.
+
+The adapter checks the original database, message, role, directory, question and ticket, and refuses symbolic links for either file. Collection uses one file key for this role and message. Replaying the same file reply returns the original `id` with `duplicate=true`. Keep the folder until you are finished. Use a new message for a new question.
 
 An observed Meta Muse Desktop exchange required an explicit prompt and approval for one file write. File access depends on the account, desktop pairing and local permissions. No official Muse API, phone behavior or automatic delivery is implied. A ticket is visible to whoever can read the file. Only use a directory controlled by one trusted user.
 
@@ -432,7 +434,7 @@ By default, `collect` checks once. To collect an expected reply as soon as the f
 
 `--wait` accepts 1–240 whole seconds. The clock starts after the initial export checks. The collector releases the mailbox between checks and verifies the original handoff and recipient each time. Startup and a delivery already in progress can add time. The command exits after one handoff and never starts the assistant or a background service.
 
-Waiting also enables [`reply --if-unanswered`](protocol.md#delivery-and-retries), even when the file is already present. This prevents the collector from adding a second answer after another route replied for this role. The default single check still allows a separate file answer after a manual reply. Use one route per recipient when possible.
+`--wait` already enables `--if-unanswered`, even when the file is present. You can pass both flags together. Plain `collect` still allows a separate file answer after a manual reply. If several clients can answer for the same role, [enable the check on every writer](#what-if-two-clients-answer-for-the-same-role).
 
 On success, `collect` exits with status 0 and prints the reply's `id` and `duplicate` flag. An identical file replay returns the same ID. On a collection failure, stdout stays empty. Read the JSON `code` on stderr when the exit status is 1.
 

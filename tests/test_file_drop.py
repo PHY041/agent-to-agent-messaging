@@ -253,6 +253,50 @@ class FileDropTest(unittest.TestCase):
                     self.collect(wait=wait)
             calls.assert_not_called()
 
+    def test_if_unanswered_requires_collect_and_a_boolean_before_mailbox_access(self):
+        result = self.cli("export", "--if-unanswered")
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(result.stdout)
+        with patch("file_drop.mailbox") as calls:
+            for flag in (None, 0, 1, "false"):
+                with self.subTest(flag=flag), self.assertRaises(ValueError):
+                    self.collect(if_unanswered=flag)
+            with self.assertRaises(ValueError):
+                exchange(
+                    self.db,
+                    "desk",
+                    "writer",
+                    self.mid,
+                    self.root,
+                    "export",
+                    if_unanswered=True,
+                )
+            calls.assert_not_called()
+
+    def test_guarded_collect_checks_once_and_replays_only_a_matching_file(self):
+        staged = self.reply.rename(self.root / "staged.json")
+        with (
+            patch("file_drop.sleep", side_effect=AssertionError),
+            self.assertRaises(CollectionError) as caught,
+        ):
+            self.collect(if_unanswered=True)
+        self.assertEqual(caught.exception.report["code"], "reply_pending")
+        self.assert_collect_error("reply_pending", "--if-unanswered")
+        self.reply.write_bytes(b"{")
+        self.assert_collect_error("reply_invalid", "--if-unanswered")
+        staged.replace(self.reply)
+
+        for extra, duplicate in (([], False), ([], True), (["--wait", "1"], True)):
+            result = self.cli("collect", "--if-unanswered", *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                json.loads(result.stdout), dict(id=self.mid + 1, duplicate=duplicate)
+            )
+        self.write(dict(self.answer, reply="Changed"))
+        self.assert_collect_error("collection_unconfirmed", "--if-unanswered")
+        self.reply.unlink()
+        self.assert_collect_error("reply_already_recorded", "--if-unanswered")
+
     def test_wait_for_delayed_reply_releases_locks_and_reads_inbox_once(self):
         staged = self.reply.rename(self.root / "staged.json")
         pauses = []
@@ -447,7 +491,7 @@ class FileDropTest(unittest.TestCase):
             self.assertNotIsInstance(error.exception, CollectionError)
             self.assertNotIn("private", str(error.exception))
 
-    def test_wait_with_an_existing_file_checks_for_another_reply_at_commit(self):
+    def assert_guarded_at_commit(self, **collect_options):
         def race(db, action, *args, **options):
             if action == "reply":
                 mailbox(
@@ -467,14 +511,26 @@ class FileDropTest(unittest.TestCase):
             patch("file_drop.mailbox", new=race),
             self.assertRaises(CollectionError) as caught,
         ):
-            self.collect(wait=3)
+            self.collect(**collect_options)
         self.assertEqual(caught.exception.report["code"], "reply_already_recorded")
-        self.assert_collect_error("reply_already_recorded", "--wait", "1")
         answers = mailbox(
             self.db, "inbox", "desk", "--as", "lead", "--replies-to-key", "first"
         )
         self.assertEqual(
             [m["text"] for m in answers["messages"]], [self.answer["reply"]]
+        )
+
+    def test_wait_with_an_existing_file_checks_for_another_reply_at_commit(self):
+        self.assert_guarded_at_commit(wait=3)
+        self.assert_collect_error("reply_already_recorded", "--wait", "1")
+
+    def test_immediate_guard_stops_a_second_answer_but_plain_collect_allows_it(self):
+        self.assert_guarded_at_commit(if_unanswered=True)
+        self.assert_collect_error("reply_already_recorded", "--if-unanswered")
+        plain = self.cli("collect")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertEqual(
+            json.loads(plain.stdout), dict(id=self.mid + 2, duplicate=False)
         )
 
     def test_cli_waits_only_for_an_unanswered_role_with_an_intact_export(self):
@@ -499,7 +555,7 @@ class FileDropTest(unittest.TestCase):
         self.assert_collect_error("export_question_unavailable")
         saved.rename(question)
         staged.rename(self.reply)
-        first = json.loads(self.cli("collect").stdout)
+        first = json.loads(self.cli("collect", "--if-unanswered").stdout)
         self.assertFalse(first["duplicate"])
         self.assertEqual(
             json.loads(self.cli("collect").stdout), dict(first, duplicate=True)
