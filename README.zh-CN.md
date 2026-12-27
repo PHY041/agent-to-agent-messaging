@@ -4,7 +4,12 @@
 
 **同事的助手在另一台电脑上，怎么收发？** 可以[离线交接](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers)。你发 `question.json`，同事回传 `reply.json`。签收后，你还可以[发回收据供同事核对](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt)。双方各自保留本机信箱，需要手动传文件，尚不支持两台电脑直接联网收发。
 
-在本机运行 `python3 link.py demo --file-peer --explain zh`，用[两个临时信箱](docs/adapters.md#how-can-i-test-two-mailboxes-on-one-computer)试一次。同一封回信在你这里是 2 号，在同事那里是 3 号。重启后，同事运行 `verify` 时省略 `--reply-id` 即可[核对收据并找回本机编号](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt)。如果收据还没传到本机，加上 `--wait 30` 可等待最多 30 秒。
+在同一台电脑上，用两个独立信箱演练交接。
+
+- `python3 link.py demo --file-peer --explain zh` 在两个私有目录之间[复制文件](docs/adapters.md#how-can-i-test-two-mailboxes-on-one-computer)。
+- `python3 link.py demo --shared-folder --explain zh` 让双方[共用一个临时目录](docs/adapters.md#can-two-local-mailboxes-exchange-files-without-copying-them)，提问方等回信，复核方等收据，无需复制文件。
+
+重启后，复核方运行 `verify --wait 30` 时省略 `--reply-id`，可等待收据最多 30 秒并[找回本机回信编号](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt)。
 
 [English](README.md) · [消息约定](docs/protocol.md) · [接入说明](docs/adapters.md) · [Pipyard 像素看板](https://github.com/PHY041/pipyard-agents)
 

@@ -182,6 +182,12 @@ def cli():
         help="Exchange a question, reply and receipt between two temporary "
         "mailboxes on this computer. No network or SDK needed.",
     )
+    example.add_argument(
+        "--shared-folder",
+        action="store_true",
+        help="Use one private temporary folder on this computer. Both sides "
+        "wait for files while keeping their own mailboxes. Takes no path.",
+    )
     commands.add_parser(
         "discover", help="Find installation markers without launching clients"
     )
@@ -1270,11 +1276,15 @@ def main(argv=None):
     if args.action in ("demo", "discover", "check"):
         if args.db is not None:
             parser.error(f"{args.action} does not accept --db")
-        if args.action == "demo" and (args.file or args.file_peer):
+        if args.action == "demo" and (
+            args.file or args.file_peer or args.shared_folder
+        ):
             try:
                 from file_demo import FileDemoFailed, explain_file_demo
 
-                if args.file_peer:
+                if args.shared_folder:
+                    from file_demo import run_shared_demo as run_example
+                elif args.file_peer:
                     from file_demo import run_peer_demo as run_example
                 else:
                     from file_demo import run_file_demo as run_example

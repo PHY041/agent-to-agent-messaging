@@ -1,8 +1,10 @@
 """Rehearse local file handoffs in disposable mailboxes without a model."""
 
 import asyncio
+from contextlib import ExitStack, contextmanager
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -58,8 +60,7 @@ def _run(root, cmd, *, discard=False):
         return read_object(BytesIO(child.stdout))
 
 
-def _adapter(root, action, mid, folder=None, *, discard=False):
-    """Run each file operation in a fresh process with an isolated profile."""
+def _adapter_command(root, action, mid, folder):
     cmd = [
         sys.executable,
         "-I",
@@ -75,10 +76,16 @@ def _adapter(root, action, mid, folder=None, *, discard=False):
     ]
     if folder is not None:
         cmd.extend([str(folder), "--if-unanswered"])
+    return cmd
+
+
+def _adapter(root, action, mid, folder=None, *, discard=False):
+    """Run each file operation in a fresh process with an isolated profile."""
+    cmd = _adapter_command(root, action, mid, folder)
     return _run(root, cmd, discard=discard)
 
 
-def _peer(root, action, folder, rid=None):
+def _peer_command(root, action, folder, rid):
     # file_peer imports its siblings. Keep the checkout on sys.path and
     # use the same clean environment as the standalone file_drop process.
     cmd = [
@@ -98,15 +105,45 @@ def _peer(root, action, folder, rid=None):
     ]
     if rid is not None:
         cmd.extend(["--reply-id", str(rid)])
-    return _run(root, cmd)
+    return cmd
 
 
-def _export(root, mid):
-    exported = _adapter(root, "export", mid, root)
+def _peer(root, action, folder, rid=None):
+    return _run(root, _peer_command(root, action, folder, rid))
+
+
+@contextmanager
+def _waiting(root, cmd):
+    """Launch the reader before publication and reap it on every exit path."""
+    with subprocess.Popen(
+        [*cmd, "--wait", "10"],
+        cwd=root,
+        env=isolated_env(root),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as child:
+        try:
+            yield child
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def _wait_result(child):
+    output, error = child.communicate(timeout=15)
+    require(child.returncode == 0 and not error, "File wait failed")
+    return read_object(BytesIO(output))
+
+
+def _export(root, mid, *, parent=None):
+    if parent is None:
+        parent = root
+    exported = _adapter(root, "export", mid, parent)
     folder = Path(exported["folder"])
     require(
         exported["status"] == "prepared"
-        and folder.parent == root
+        and folder.parent == parent
         and folder.resolve(strict=True) == folder
         and not folder.is_symlink(),
         "Invalid export",
@@ -208,12 +245,18 @@ def _transfer(source, target, filename):
         out.write(path.read_bytes())
 
 
-def run_peer_demo():
+def run_shared_demo():
+    """Share only the exchange folder. The two databases stay private."""
+    return run_peer_demo(shared=True)
+
+
+def run_peer_demo(*, shared=False):
     """Exercise both public file adapters with distinct local message IDs."""
     stage = "setup"
     try:
-        with TemporaryDirectory() as first, TemporaryDirectory() as second:
-            a, b = Path(first).resolve(), Path(second).resolve()
+        with ExitStack() as resources:
+            a = Path(resources.enter_context(TemporaryDirectory())).resolve()
+            b = Path(resources.enter_context(TemporaryDirectory())).resolve()
             sender, reviewer = isolated_mailbox(a), isolated_mailbox(b)
             for mail in (sender, reviewer):
                 mail("create", "demo", "planner", "reviewer")
@@ -224,15 +267,28 @@ def run_peer_demo():
             sent = _send(sender, "planner", "reviewer", "draft", question)
             mid = _expect(sent, id=1, duplicate=False)["id"]
             stage = "export"
-            original = _export(a, mid)
-            copied = b / "exchange"
-            copied.mkdir(mode=0o700)
-            _transfer(original, copied, "question.json")
+            if shared:
+                parent = Path(resources.enter_context(TemporaryDirectory())).resolve()
+                original = _export(a, mid, parent=parent)
+                if os.name == "posix":
+                    require(
+                        original.stat().st_mode & 0o077 == 0,
+                        "Expected a private folder",
+                    )
+                incoming = original
+                stage = "collect"
+                command = _adapter_command(a, "collect", mid, original)
+                collector = resources.enter_context(_waiting(a, command))
+            else:
+                original = _export(a, mid)
+                incoming = b / "exchange"
+                incoming.mkdir(mode=0o700)
+                _transfer(original, incoming, "question.json")
 
             stage = "receive"
-            received = _peer(b, "receive", copied)
+            received = _peer(b, "receive", incoming)
             local = _expect(received, id=2, duplicate=False)["id"]
-            _expect(_peer(b, "receive", copied), id=local, duplicate=True)
+            _expect(_peer(b, "receive", incoming), id=local, duplicate=True)
             prompt = dict(
                 id=local,
                 source="planner",
@@ -262,14 +318,26 @@ def run_peer_demo():
             stage = "pack"
             for state in ("prepared", "already_prepared"):
                 _expect(
-                    _peer(b, "pack", copied, rid), id=rid, reply_to=local, status=state
+                    _peer(b, "pack", incoming, rid),
+                    id=rid,
+                    reply_to=local,
+                    status=state,
                 )
-            _transfer(copied, original, "reply.json")
+            if not shared:
+                _transfer(incoming, original, "reply.json")
 
             stage = "collect"
-            saved = _adapter(a, "collect", mid, original)
+            saved = (
+                _wait_result(collector)
+                if shared
+                else _adapter(a, "collect", mid, original)
+            )
             collected = _expect(saved, id=2, duplicate=False)["id"]
             _expect(_adapter(a, "collect", mid, original), id=collected, duplicate=True)
+            if shared:
+                stage = "verify"
+                command = _peer_command(b, "verify", incoming, rid)
+                verifier = resources.enter_context(_waiting(b, command))
             stage = "inbox"
             delivered = dict(
                 id=collected,
@@ -293,15 +361,18 @@ def run_peer_demo():
                     status=state,
                     receipt="handled",
                 )
-            _transfer(original, copied, "handoff-receipt.json")
+            if not shared:
+                _transfer(original, incoming, "handoff-receipt.json")
             stage = "verify"
-            checked = _peer(b, "verify", copied, rid)
+            checked = (
+                _wait_result(verifier) if shared else _peer(b, "verify", incoming, rid)
+            )
             _expect(
                 checked, id=rid, reply_to=local, status="matched", receipt="handled"
             )
             # Start another process with only the three files and mailbox.
             stage = "recover"
-            recovered = _peer(b, "verify", copied)
+            recovered = _peer(b, "verify", incoming)
             require(_same_json(recovered, checked), "Wrong recovered reply")
             # Verification reports a remote acknowledgment. Local delivery
             # on B must still show exactly one pending reply to B's question.
@@ -315,8 +386,16 @@ def run_peer_demo():
                 role="reviewer",
                 replies=[pending],
             )
+            if shared:
+                stage = "exchange"
+                require(
+                    list(parent.iterdir()) == [original]
+                    and {p.name for p in original.iterdir()}
+                    == {"question.json", "reply.json", "handoff-receipt.json"},
+                    "Unexpected exchange files",
+                )
             stage = "cleanup"
-        return dict(
+        report = dict(
             scope="temporary",
             sender=dict(question=mid, reply=collected),
             reviewer=dict(question=local, reply=rid),
@@ -324,6 +403,9 @@ def run_peer_demo():
             retry="deduplicated",
             duplicate_replies=len(inbox["messages"]) - 1,
         )
+        if shared:
+            report.update(exchange="shared_folder", waits=["collect", "verify"])
+        return report
     except _DEMO_ERRORS:
         raise FileDemoFailed(stage, peer=True) from None
 
@@ -332,16 +414,27 @@ def explain_file_demo(report, language):
     if "reviewer" in report:
         a, b = report["sender"], report["reviewer"]
         count = report["duplicate_replies"]
+        shared = report.get("exchange") == "shared_folder"
         if language == "zh":
+            intro = (
+                "本机两个临时信箱共用一个交接目录，分别等待回信和收据。"
+                if shared
+                else "本机两个临时信箱通过复制文件交接。"
+            )
             return (
-                "本机两个临时信箱通过复制文件交接。\n"
+                f"{intro}\n"
                 f"提问方的问题 #{a['question']} 在复核方是 #{b['question']}。"
                 f"复核方的回信 #{b['reply']} 在提问方是 #{a['reply']}。\n"
                 f"提问方已签收。复核方核对收据时省略编号，也找回了回信 #{b['reply']}。"
                 f"重试后重复回信 {count} 封。"
             )
+        intro = (
+            "Two temporary mailboxes on this computer waited for the reply and receipt in one shared folder."
+            if shared
+            else "Files were copied between two temporary mailboxes on this computer."
+        )
         return (
-            "Files were copied between two temporary mailboxes on this computer.\n"
+            f"{intro}\n"
             f"The sender's question #{a['question']} became #{b['question']} for the reviewer. "
             f"The reviewer's reply #{b['reply']} became #{a['reply']} for the sender.\n"
             f"After acknowledgment, the reviewer checked the receipt again "
