@@ -542,6 +542,16 @@ The ticket identifies the imported question. Exactly one direct reply from this 
 
 `handled` reports that A acknowledged or answered the reply. B's local delivery can still read `pending`. Verification leaves it unchanged. Keep the receipt private. It contains only the ticket, the `handled` marker and a SHA-256 checksum covering the ticket, question and reply. The file is unsigned. A match cannot establish identity or human approval.
 
+**Still waiting for the receipt?** With the original question and reply in B's private folder, run this on B.
+
+```sh
+python3 file_peer.py --db "$b" verify review lead reviewer "$folder_b" --wait 30
+```
+
+Only `verify` accepts `--wait` (1–240 whole seconds). You can also supply `--reply-id 3`. The command checks the local folder without changing the mailbox, contacting A or starting a background service. Transfer the receipt manually. To avoid a partial read, copy it into the folder under a temporary name and rename it to `handoff-receipt.json` once complete.
+
+If the local handoff is valid but the receipt is absent, a single check reports `reason=receipt_pending`. A wait that expires reports `reason=receipt_timeout`. Both exit with status 1 and write JSON to stderr with `code=file_peer_failed` and `stage=verify`. A partial, mismatched or symlinked receipt stops the check immediately. Keep the original folder, files and mailbox in place during the wait. Confirm the transfer before checking again. No reply is resent.
+
 On `file_peer_failed`, check `stage` before retrying.
 
 - `question` — Check the roles, folder and original `question.json`.

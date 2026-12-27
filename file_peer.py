@@ -13,6 +13,7 @@ import re
 import sqlite3
 import sys
 from tempfile import NamedTemporaryFile
+from time import monotonic, sleep
 
 from file_drop import AddressOption, _receipt, read_file
 from link import (
@@ -66,10 +67,10 @@ def _receive(args, question, key):
     )
 
 
-def _selected_reply(args, question, key, *, recovery_text=None):
+def _selected_reply(args, question, key, *, recovery_text=None, timeout=5.0):
     # Local IDs can overlap across mailboxes. Bind the selected answer to
     # the imported question, including its exact text and both local roles.
-    with read_snapshot(args.db) as db:
+    with read_snapshot(args.db, timeout=timeout) as db:
         questions = db.execute(
             """SELECT id FROM messages WHERE room=? AND source=? AND token=?
                AND body=? AND reply_to IS NULL LIMIT 2""",
@@ -161,8 +162,8 @@ def _check_files(folder, question, answer):
     require(read_file(folder / "reply.json") == answer, "Reply changed")
 
 
-def _recovery_text(folder, question):
-    """Check the transferred files before looking up a local ID by content."""
+def _packed_answer(folder, question):
+    """Bind a verification to the answer on disk before the first lookup."""
     answer = read_file(folder / "reply.json")
     require(
         set(answer) == {"ticket", "reply"}
@@ -170,9 +171,33 @@ def _recovery_text(folder, question):
         and _note(answer["reply"]),
         "Invalid reply",
     )
-    receipt = read_file(folder / RECEIPT_FILE)
-    require(receipt == _receipt_data(question, answer), "Receipt mismatch")
-    return answer["reply"]
+    return answer
+
+
+def _receipt_present(path, expected):
+    # Only a missing directory entry can start or continue a wait. A dangling
+    # link, partial file or disappearance after the probe must stop the check.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    require(read_file(path) == expected, "Receipt mismatch")
+    return True
+
+
+class _ReceiptMissing(Exception):
+    """Distinguish an absent receipt from an invalid or unreadable handoff."""
+
+
+def _remaining(deadline):
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise _ReceiptMissing("receipt_timeout")
+    return seconds
+
+
+def _same_entry(path, original):
+    require(os.path.samestat(original, path.lstat()), "Handoff location changed")
 
 
 def _publish(folder, question, answer, *, receipt=None):
@@ -211,6 +236,12 @@ def _reply_id(value):
     return int(value)
 
 
+def _wait_seconds(value):
+    if not re.fullmatch("[0-9]{1,3}", value) or not 1 <= int(value) <= 240:
+        raise argparse.ArgumentTypeError("use 1 to 240 whole seconds")
+    return int(value)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--db", required=True, type=Path, action=AddressOption)
@@ -234,7 +265,17 @@ def main():
         help="Local reply ID. Required for pack and receipt. Omit for verify "
         "to recover a unique match from the original files and receipt.",
     )
+    parser.add_argument(
+        "--wait",
+        metavar="SECONDS",
+        type=_wait_seconds,
+        action=AddressOption,
+        help="With verify, wait 1 to 240 seconds for a missing receipt in "
+        "the local folder. By default, check once. No files are sent.",
+    )
     args = parser.parse_args()
+    if args.wait is not None and args.action != "verify":
+        parser.error("only verify accepts --wait")
     if args.action == "receive" and args.reply_id is not None:
         parser.error("omit --reply-id for receive")
     if args.action in ("pack", "receipt") and args.reply_id is None:
@@ -260,31 +301,64 @@ def main():
             result = dict(
                 id=args.reply_id, reply_to=parent, status=status, receipt="handled"
             )
-        else:
-            recovery_text = None
-            if args.action == "verify" and args.reply_id is None:
-                stage = "verify"
-                recovery_text = _recovery_text(args.directory, question)
+        elif args.action == "pack":
             stage = "selection"
-            parent, rid, answer = _selected_reply(
-                args, question, key, recovery_text=recovery_text
-            )
-            if args.action == "verify":
+            parent, rid, answer = _selected_reply(args, question, key)
+            stage = "publish"
+            status = _publish(args.directory, question, answer)
+            result = dict(id=rid, reply_to=parent, status=status)
+        else:
+            stage = "verify"
+            deadline = monotonic() + args.wait if args.wait is not None else None
+            folder = args.directory.lstat()
+            answer = _packed_answer(args.directory, question)
+            expected = _receipt_data(question, answer)
+            path = args.directory / RECEIPT_FILE
+            stage = "selection"
+            mailbox = args.db.lstat()
+            binding = None
+            while True:
                 stage = "verify"
-                # Recheck all three files after the mailbox lookup.
-                data = read_file(args.directory / RECEIPT_FILE)
-                _check_files(args.directory, question, answer)
-                require(data == _receipt_data(question, answer), "Receipt mismatch")
-                result = dict(
-                    id=rid,
-                    reply_to=parent,
-                    status="matched",
-                    receipt="handled",
+                if deadline is not None:
+                    _remaining(deadline)
+                _same_entry(args.directory, folder)
+                present = _receipt_present(path, expected)
+                # Each probe uses a fresh snapshot. Never hold a database
+                # transaction while sleeping or switch IDs during a wait.
+                stage = "selection"
+                _same_entry(args.db, mailbox)
+                timeout = 5.0 if deadline is None else min(5.0, _remaining(deadline))
+                parent, rid, local = _selected_reply(
+                    args, question, key, recovery_text=answer["reply"], timeout=timeout
                 )
-            else:
-                stage = "publish"
-                status = _publish(args.directory, question, answer)
-                result = dict(id=rid, reply_to=parent, status=status)
+                _same_entry(args.db, mailbox)
+                require(binding in (None, (parent, rid)), "Local selection changed")
+                binding = (parent, rid)
+                stage = "verify"
+                require(local == answer, "Wrong local reply")
+                _same_entry(args.directory, folder)
+                _check_files(args.directory, question, answer)
+                if present:
+                    require(read_file(path) == expected, "Receipt changed")
+                    if deadline is not None:
+                        _remaining(deadline)
+                    break
+                if deadline is None:
+                    raise _ReceiptMissing("receipt_pending")
+                sleep(min(0.15, _remaining(deadline)))
+            result = dict(id=rid, reply_to=parent, status="matched", receipt="handled")
+    except _ReceiptMissing as exc:
+        reason = str(exc)
+        hint = (
+            "The receipt has not arrived. Add --wait SECONDS to check this folder."
+            if reason == "receipt_pending"
+            else "The wait ended. Confirm the transfer with the sender before retrying."
+        )
+        sys.exit(
+            json.dumps(
+                dict(code="file_peer_failed", stage="verify", reason=reason, hint=hint)
+            )
+        )
     except (OSError, ValueError, TypeError, sqlite3.Error, RecursionError):
         hints = {
             "question": "Check the local roles, folder and original question.json.",

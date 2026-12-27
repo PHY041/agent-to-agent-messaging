@@ -1,5 +1,7 @@
 """Transfer questions, replies and optional receipts between private mailboxes."""
 
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import shutil
@@ -7,7 +9,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import file_peer
 from file_drop import exchange, read_file
 from mail_check import isolated_env, isolated_mailbox
 
@@ -47,7 +51,9 @@ class FilePeerTest(unittest.TestCase):
         self.assertEqual(received, dict(id=self.local_id, duplicate=False))
         self.assertNotEqual(self.local_id, mid)
 
-    def command(self, action, rid=None, reviewer="editor", *, rejected=None):
+    def command(
+        self, action, rid=None, reviewer="editor", *, options=(), rejected=None
+    ):
         script = Path(__file__).resolve().parents[1] / "file_peer.py"
         cmd = [sys.executable, "-B", "-S", "-X", "utf8", script]
         if action == "receipt":
@@ -60,6 +66,7 @@ class FilePeerTest(unittest.TestCase):
             cmd.extend([action, "desk", "lead", reviewer, self.folder])
         if rid is not None:
             cmd.extend(["--reply-id", str(rid)])
+        cmd.extend(options)
         child = subprocess.run(
             cmd,
             cwd=home,
@@ -69,6 +76,10 @@ class FilePeerTest(unittest.TestCase):
             encoding="utf8",
             timeout=20,
         )
+        if rejected == "usage":
+            self.assertEqual(child.returncode, 2, child.stderr)
+            self.assertFalse(child.stdout)
+            return
         if rejected:
             self.assertEqual(child.returncode, 1, child.stderr)
             self.assertFalse(child.stdout)
@@ -77,7 +88,7 @@ class FilePeerTest(unittest.TestCase):
             self.assertEqual(error["stage"], rejected)
             for private in (self.ticket, str(home), "private-value", "Traceback"):
                 self.assertNotIn(private, child.stderr)
-            return
+            return error
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertFalse(child.stderr)
         return json.loads(child.stdout)
@@ -118,8 +129,9 @@ class FilePeerTest(unittest.TestCase):
         self.assertEqual(
             self.command("receipt", saved), dict(prepared, status="already_prepared")
         )
-        self.command("verify", local, rejected="verify")
-        self.command("verify", rejected="verify")
+        for rid in (local, None):
+            pending = self.command("verify", rid, rejected="verify")
+            self.assertEqual(pending["reason"], "receipt_pending")
         shutil.copyfile(self.receipt, self.returned)
         expected = dict(
             id=local, reply_to=self.local_id, status="matched", receipt="handled"
@@ -128,6 +140,89 @@ class FilePeerTest(unittest.TestCase):
         self.assertEqual(self.command("verify", local), expected)
         self.assertEqual(self.command("verify"), expected)
         self.assertEqual([path.read_bytes() for path in databases], before)
+
+    def test_verify_wait_expires_without_resending_and_rejects_incomplete_files(self):
+        saved, local = self.collect_answer()
+        paths = (self.peer / "demo.db", self.note, self.reply)
+        before = [path.read_bytes() for path in paths]
+        wait = ("--wait", "1")
+        error = self.command("verify", options=wait, rejected="verify")
+        self.assertEqual(error["reason"], "receipt_timeout")
+        self.assertFalse(self.returned.exists())
+        self.returned.write_bytes(b"{")
+        invalid = self.command("verify", local, options=wait, rejected="verify")
+        self.assertNotIn(invalid.get("reason"), ("receipt_pending", "receipt_timeout"))
+        self.assertEqual(self.returned.read_bytes(), b"{")
+        self.sender("ack", "launch", str(saved), "--as", "planner")
+        self.command("receipt", saved)
+        shutil.copyfile(self.receipt, self.returned)
+        result = self.command("verify", local, options=("--wait", "240"))
+        self.assertEqual(result, self.command("verify"))
+        self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def wait_during(self, on_sleep):
+        argv = [
+            "file_peer.py",
+            "--db",
+            str(self.peer / "demo.db"),
+            "verify",
+            "desk",
+            "lead",
+            "editor",
+            str(self.folder),
+            "--wait",
+            "10",
+        ]
+        with (
+            patch.object(sys, "argv", argv),
+            patch("file_peer.sleep", side_effect=on_sleep),
+            redirect_stdout(StringIO()) as out,
+        ):
+            file_peer.main()
+        return json.loads(out.getvalue())
+
+    def test_verify_recovers_local_id_when_receipt_arrives_during_wait(self):
+        saved, local = self.collect_answer()
+        self.sender("ack", "launch", str(saved), "--as", "planner")
+        self.command("receipt", saved)
+        staged = self.folder / "staged.json"
+        shutil.copyfile(self.receipt, staged)
+        result = self.wait_during(lambda _: staged.rename(self.returned))
+        self.assertEqual(result, self.command("verify", local))
+
+    def test_wait_rejects_a_replacement_mailbox_even_with_identical_ids(self):
+        saved, _ = self.collect_answer()
+        self.sender("ack", "launch", str(saved), "--as", "planner")
+        self.command("receipt", saved)
+
+        def replace(_):
+            db = self.peer / "demo.db"
+            original = db.rename(self.peer / "original.db")
+            shutil.copyfile(original, db)
+            shutil.copyfile(self.receipt, self.returned)
+
+        with self.assertRaises(SystemExit) as failure:
+            self.wait_during(replace)
+        error = json.loads(failure.exception.code)
+        self.assertEqual(error["stage"], "selection")
+        self.assertNotIn("reason", error)
+
+    def test_wait_releases_the_mailbox_and_rechecks_for_identical_replies(self):
+        self.collect_answer()
+
+        def add_duplicate(_):
+            self.draft("another", read_file(self.reply)["reply"])
+
+        with self.assertRaises(SystemExit) as failure:
+            self.wait_during(add_duplicate)
+        self.assertEqual(json.loads(failure.exception.code)["stage"], "selection")
+
+    def test_wait_is_single_bounded_and_only_for_verify(self):
+        for action, rid in (("receive", None), ("pack", 3), ("receipt", 2)):
+            self.command(action, rid, options=("--wait", "1"), rejected="usage")
+        for value in ("0", "-1", "241", "1.5"):
+            self.command("verify", options=("--wait", value), rejected="usage")
+        self.command("verify", options=("--wait", "1") * 2, rejected="usage")
 
     def test_answered_reply_allows_receipt_but_never_replaces_a_conflict(self):
         saved, local = self.collect_answer()
