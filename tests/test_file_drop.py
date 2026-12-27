@@ -10,7 +10,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from file_drop import CollectionError, ExportUnavailable, exchange, mailbox, read_file
+from file_drop import (
+    CollectionError,
+    ExportUnavailable,
+    exchange,
+    mailbox,
+    read_file,
+    read_one,
+)
 from mail_check import isolated_env
 
 
@@ -129,7 +136,7 @@ class FileDropTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.retry_export()
 
-    def cli(self, action, *options):
+    def cli(self, action, *options, mid=None):
         script = Path(__file__).resolve().parents[1] / "file_drop.py"
         command = [
             sys.executable,
@@ -142,7 +149,7 @@ class FileDropTest(unittest.TestCase):
             action,
             "desk",
             "writer",
-            str(self.mid),
+            str(self.mid if mid is None else mid),
             str(self.root if action == "export" else self.box),
             *options,
         ]
@@ -253,25 +260,104 @@ class FileDropTest(unittest.TestCase):
                     self.collect(wait=wait)
             calls.assert_not_called()
 
-    def test_if_unanswered_requires_collect_and_a_boolean_before_mailbox_access(self):
-        result = self.cli("export", "--if-unanswered")
-        self.assertEqual(result.returncode, 2)
-        self.assertFalse(result.stdout)
+    def test_if_unanswered_requires_a_boolean_before_mailbox_access(self):
         with patch("file_drop.mailbox") as calls:
-            for flag in (None, 0, 1, "false"):
-                with self.subTest(flag=flag), self.assertRaises(ValueError):
-                    self.collect(if_unanswered=flag)
-            with self.assertRaises(ValueError):
-                exchange(
-                    self.db,
-                    "desk",
-                    "writer",
-                    self.mid,
-                    self.root,
-                    "export",
-                    if_unanswered=True,
-                )
+            for action, folder in (("export", self.root), ("collect", self.box)):
+                args = (self.db, "desk", "writer", self.mid, folder, action)
+                for flag in (None, 0, 1, "false"):
+                    with (
+                        self.subTest(action=action, flag=flag),
+                        self.assertRaises(ValueError),
+                    ):
+                        exchange(*args, if_unanswered=flag)
             calls.assert_not_called()
+
+    def assert_no_new_export(self, mid, code):
+        before = self.db.read_bytes()
+        entries = set(self.root.iterdir())
+        result = self.cli("export", "--if-unanswered", mid=mid)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(result.stdout)
+        self.assertEqual(json.loads(result.stderr), CollectionError(code).report)
+        self.assertEqual(set(self.root.iterdir()), entries)
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_guarded_new_export_skips_a_manual_answer_but_plain_export_allows_it(self):
+        mid = self.send("second")
+        args = ("reply", "desk", str(mid), "--as", "writer", "--key", "manual")
+        mailbox(self.db, *args, body=self.answer["reply"])
+        self.assert_no_new_export(mid, "reply_already_recorded")
+        plain = self.cli("export", mid=mid)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertEqual(json.loads(plain.stdout)["status"], "prepared")
+
+    def test_guarded_export_checks_only_this_recipient_and_question(self):
+        self.collect()
+        args = (self.db, "desk", "reviewer", self.mid, self.root, "export")
+        other = exchange(*args, if_unanswered=True)
+        self.assertEqual(other["status"], "prepared")
+        mid = self.send("second")
+        mailbox(self.db, "ack", "desk", str(mid), "--as", "writer")
+        result = self.cli("export", "--if-unanswered", mid=mid)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "prepared")
+        states = mailbox(self.db, "status", "desk", str(mid))["recipients"]
+        self.assertEqual(states, {"writer": "acknowledged", "reviewer": "pending"})
+
+    def test_guarded_export_still_verifies_an_existing_handoff_after_answer(self):
+        self.collect()
+        result = self.cli("export", "--if-unanswered")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = dict(folder=str(self.box), status="already_prepared")
+        self.assertEqual(json.loads(result.stdout), expected)
+        (self.box / "question.json").write_bytes(b"{}")
+        failed = self.cli("export", "--if-unanswered")
+        self.assertEqual(failed.returncode, 1)
+        self.assertFalse(failed.stdout)
+        self.assertEqual(
+            json.loads(failed.stderr)["code"], "export_question_unavailable"
+        )
+
+    def test_guarded_export_rejects_an_answered_receipt_without_a_reply(self):
+        mid = self.send("second")
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                "UPDATE deliveries SET status='answered' WHERE message=? AND role='writer'",
+                (mid,),
+            )
+        self.assert_no_new_export(mid, "export_unconfirmed")
+
+    def test_guarded_export_rechecks_after_the_inbox_read(self):
+        def race(local, room, role, mid):
+            message = read_one(local, room, role, mid)
+            local("reply", room, str(mid), "--as", role, "--key=earlier", body="Done")
+            return message
+
+        args = (self.db, "desk", "reviewer", self.mid, self.root, "export")
+        with (
+            patch("file_drop.read_one", new=race),
+            patch("file_drop.tempfile.mkdtemp", side_effect=AssertionError),
+            self.assertRaises(CollectionError) as caught,
+        ):
+            exchange(*args, if_unanswered=True)
+        self.assertEqual(caught.exception.report["code"], "reply_already_recorded")
+
+    def test_rejected_export_binding_does_not_leave_a_second_question(self):
+        mid = self.send("second")
+        args = (self.db, "desk", "writer", mid, self.root, "export")
+        entries = set(self.root.iterdir())
+        before = self.db.read_bytes()
+        with patch("file_drop.secrets.token_hex", return_value=self.answer["ticket"]):
+            for guarded in (True, False):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    exchange(*args, if_unanswered=guarded)
+                self.assertEqual(set(self.root.iterdir()), entries)
+                self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual(self.retry_export()["folder"], str(self.box))
+        result = exchange(*args, if_unanswered=True)
+        self.assertEqual(result["status"], "prepared")
+        added = {p.resolve() for p in set(self.root.iterdir()) - entries}
+        self.assertEqual(added, {Path(result["folder"])})
 
     def test_guarded_collect_checks_once_and_replays_only_a_matching_file(self):
         staged = self.reply.rename(self.root / "staged.json")

@@ -392,10 +392,19 @@ Use a fresh, private parent directory on the same computer. In the new `launch` 
 ```sh
 printf '%s\n' 'Is the summary ready?' |
   python3 link.py --db "$db" send launch --from planner --to reviewer --key summary-1
-python3 file_drop.py --db "$db" export launch reviewer 1 /path/to/private/parent
+python3 file_drop.py --db "$db" export launch reviewer 1 /path/to/private/parent --if-unanswered
 ```
 
-Use the returned folder. Ask the authorized assistant to read just `question.json` and create just `reply.json` as UTF-8 JSON. Keep the original ticket, return one printable line and add no other fields.
+With `--if-unanswered`, a new export checks only this recipient's answer to this question. Both `pending` and `acknowledged` allow a new folder. Plain `export` also allows one after an answer.
+
+If the guarded export exits with status 1 and empty stdout, read the JSON `code` on stderr.
+
+- `reply_already_recorded` means the reviewer already answered. No folder was created. Run `python3 link.py --db "$db" status launch 1 --as reviewer --own-replies` to see reply IDs without an export record.
+- On `export_unconfirmed`, stop and check the original recipient's reply IDs and the private parent directory. A folder alone cannot confirm a successful export. Only hand off the folder returned by a successful command.
+
+Export does not reserve the work. Keep the check on `collect` and [every competing writer](#what-if-two-clients-answer-for-the-same-role). On `already_prepared`, [recover the existing handoff](#how-do-i-retry-a-file-export) before asking for more work.
+
+On `prepared`, use the returned folder. Ask the authorized assistant to read just `question.json` and create just `reply.json` as UTF-8 JSON. Keep the original ticket, return one printable line and add no other fields.
 
 ```json
 {"ticket":"copy the exact supplied ticket","reply":"One check is pending."}
@@ -415,7 +424,7 @@ An observed Meta Muse Desktop exchange required an explicit prompt and approval 
 
 ### How do I retry a file export?
 
-If the terminal closed before you saved the folder name, repeat the original `export` command with the same private **parent** directory. A first export returns `prepared`. A retry returns `already_prepared` and the original folder only after validating its location, the question text and the ticket. A retry never reads or replaces `reply.json`. The result says nothing about whether the assistant has started work.
+If the terminal closed before you saved the folder name, repeat the original `export` command with the same private **parent** directory. A retry validates the folder location, question text and ticket before returning `already_prepared` and the original folder. This works even with `--if-unanswered` after the reviewer has replied. A retry never reads or replaces `reply.json`. The result says nothing about whether the assistant has started work.
 
 If an existing export fails verification, the CLI exits with status 1 and empty stdout. Read the JSON `code` on stderr. Both errors leave the original binding and files untouched.
 

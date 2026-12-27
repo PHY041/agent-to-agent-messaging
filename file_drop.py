@@ -5,7 +5,7 @@ Use a dedicated private folder. Replies are unverified input, never commands.
 
 import argparse
 import json
-from contextlib import closing
+from contextlib import closing, suppress
 from functools import partial
 from pathlib import Path
 import re
@@ -206,6 +206,10 @@ class CollectionError(ValueError):
             "Cannot verify a receipt for this export.",
             "Check the original mailbox, room, recipient and message ID. Do not resend.",
         ),
+        "export_unconfirmed": (
+            "Cannot confirm the guarded export.",
+            "Check the original recipient's reply IDs and private parent directory before retrying.",
+        ),
     }
 
     def __init__(self, code):
@@ -376,13 +380,28 @@ class InvalidWait(InvalidCollectionOption):
     """Invalid wait option, distinct from a failed collection."""
 
 
+def _guard_new_export(conn, room, peer, original):
+    # The inbox read predates BEGIN IMMEDIATE. Recheck the selected envelope
+    # and this recipient's replies while holding the export write lock.
+    row = conn.execute(
+        """SELECT d.status, EXISTS (
+               SELECT 1 FROM messages AS r
+               WHERE r.room=m.room AND r.reply_to=m.id AND r.source=d.role)
+           FROM messages AS m JOIN deliveries AS d ON d.message=m.id
+           WHERE m.id=? AND m.room=? AND d.role=? AND m.source=? AND m.body=?""",
+        (original["id"], room, peer, original["source"], original["text"]),
+    ).fetchone()
+    if row == ("answered", 1):
+        raise CollectionError("reply_already_recorded")
+    if row not in (("pending", 0), ("acknowledged", 0)):
+        raise CollectionError("export_unconfirmed")
+
+
 def exchange(db, room, peer, mid, directory, action, *, wait=None, if_unanswered=False):
     if action not in {"export", "collect"}:
         raise ValueError("Unknown operation")
     if type(if_unanswered) is not bool:
         raise InvalidCollectionOption("if_unanswered must be a boolean")
-    if if_unanswered and action != "collect":
-        raise InvalidCollectionOption("--if-unanswered requires collect")
     if wait is not None and (
         action != "collect" or type(wait) is not int or not 1 <= wait <= 240
     ):
@@ -398,14 +417,23 @@ def exchange(db, room, peer, mid, directory, action, *, wait=None, if_unanswered
             (mid, peer),
         ).fetchone()
         if action == "export" and not binding:
-            box = Path(tempfile.mkdtemp(prefix="pipyard-", dir=directory)).resolve()
+            if if_unanswered:
+                _guard_new_export(conn, room, peer, original)
             question = dict(ticket=secrets.token_hex(12), question=original["text"])
+            box = Path(tempfile.mkdtemp(prefix="pipyard-", dir=directory)).resolve()
+            # A rejected binding must not leave a second question on disk.
+            # Keep the insert uncommitted until the file has been written.
+            try:
+                conn.execute(
+                    "INSERT INTO exports VALUES (?,?,?,?)",
+                    (mid, peer, question["ticket"], str(box)),
+                )
+            except sqlite3.Error:
+                with suppress(OSError):
+                    box.rmdir()  # Only remove an empty directory.
+                raise
             with (box / "question.json").open("x", encoding="utf8") as f:
                 json.dump(question, f, ensure_ascii=False)
-            conn.execute(
-                "INSERT INTO exports VALUES (?,?,?,?)",
-                (mid, peer, question["ticket"], str(box)),
-            )
             return {"folder": str(box), "status": "prepared"}
     if not binding:
         raise ExportUnavailable("folder")
@@ -471,8 +499,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--if-unanswered",
         action="store_true",
-        help="With collect, skip a new reply if this role already answered. "
-        "Identical retries recover the original ID. Also enabled by --wait.",
+        help="Skip a new export or reply if this role already answered. "
+        "Retries can still recover an existing folder or matching reply ID. "
+        "Also enabled by --wait for collect.",
     )
     parser.add_argument(
         "--wait",
@@ -510,4 +539,6 @@ if __name__ == "__main__":
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         if args.action == "collect":
             sys.exit(json.dumps(CollectionError("collection_unconfirmed").report))
+        if args.action == "export" and args.if_unanswered:
+            sys.exit(json.dumps(CollectionError("export_unconfirmed").report))
         sys.exit(str(exc))
