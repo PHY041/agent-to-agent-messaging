@@ -36,6 +36,7 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 | `ack ROOM ID --as ROLE` | Marks that recipient acknowledged. Repeated acknowledgments preserve the current state. |
 | `ack-many ROOM ID [ID ...] --as ROLE` | Acknowledges 1–100 distinct addressed IDs in one transaction. Returns `receipts` in request order, each with the same fields as `ack`. If any ID is invalid, missing, outside the room or addressed only to others, no delivery changes. |
 | `reply ROOM ID --as ROLE --key KEY [--if-unanswered]` | Stores a reply and marks the parent delivery answered in one transaction. Additional replies require fresh keys and omission of the flag. |
+| `sent-replies ROOM --as ROLE [--limit N] [--before ID]` | [Find sent replies without an ID or key](#how-do-i-find-replies-i-sent-without-an-id-or-key). CLI only. Returns reply and parent IDs, recipients and receipts, newest first. |
 | `lookup ROOM --as SENDER --key KEY [--details]` | Finds a sent message or reply by its exact retry key. Returns `id`, `reply_to` and `recipients`. Add `--details` for direct `reply_ids`. No text or key is returned. |
 | `lookup-many ROOM --as SENDER --key KEY [--key KEY ...] [--details]` | Returns one indexed row per key in `statuses`. Use 1–100 distinct keys. [Recover several sent messages](#how-can-i-recover-several-sent-messages-by-key) in one read-only snapshot. |
 | `status ROOM ID [--details] [--as SENDER]` | Returns `id` and a `recipients` object keyed by role. With `--details`, `reply_ids` lists each recipient's direct replies in ID order, excluding unrelated sends and subsequent follow-ups. No bodies are returned. Optional `--as` requires that role to have sent the selected message. [MCP always applies that check for details](adapters.md#how-do-i-recover-a-reply-after-acknowledging-it). |
@@ -130,6 +131,24 @@ python3 link.py --db "$db" status review 1 --as reviewer --own-replies
 ```
 
 The receipt describes your delivery of **question 1**. ID 2 identifies your answer. Multiple direct replies appear in ascending ID order. A pending or acknowledged question has an empty list. The read uses one snapshot and excludes other roles, replies to later messages, bodies and retry keys. It cannot identify which client wrote an answer or show whether anyone acted on it.
+
+### How do I find replies I sent without an ID or key?
+
+After a restart, reopen the same database. In the [lost ID example](#how-can-i-recover-a-lost-message-id), suppose the lead has since acknowledged reply 2 with `python3 link.py --db "$db" ack review 2 --as lead`. The reviewer needs only the room and role to find it.
+
+```sh
+python3 link.py --db "$db" sent-replies review --as reviewer
+```
+
+```json
+{"room":"review","role":"reviewer","replies":[{"id":2,"reply_to":1,"recipient":"lead","status":"acknowledged"}]}
+```
+
+On each page, `status` shows the current receipt for the outgoing reply. Here the lead acknowledged reply 2. Question 1 has a [separate receipt](#which-replies-did-my-role-send). Neither receipt proves the work is complete. To read the parent, pass the `reply_to` ID to `python3 link.py --db "$db" inbox review --as reviewer --only 1`.
+
+Only direct replies sent by this role appear, including replies to replies. The CLI lists the highest reply IDs first. Set `--limit` to 1–100 (default 20). If older replies remain, `next_before` gives the last reply ID on the page. Pass it as `--before` to exclude that ID and continue. The cursor must identify a reply sent by the same role in this room. The final page omits `next_before`.
+
+This read leaves the mailbox unchanged and omits bodies, keys and tickets. Anyone with database access can select a role. A shared role's history cannot identify which client replied.
 
 ### Can I read answers using only the retry key?
 

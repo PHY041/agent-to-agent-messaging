@@ -190,6 +190,8 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **查收回信用哪个编号？** 用[回信编号 2](docs/handoff.md#which-id-opens-the-reply) 查收，原信编号 1 用来查投递状态。运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --only 2` 可读历史回信。如果另一个负责人会话可能已经签收或跟进，在 `--only 2` 前加 [`--pending-replies`](docs/handoff.md#which-replies-still-need-review)。已处理的回信只在 `handled_ids` 中列出编号。
 
+**会话重开后，编号和重试键都丢了，怎么查自己回过哪些信？** 运行 `python3 link.py --db "$db" sent-replies 发布 --as 复核`，[从新到旧查看“复核”发出的回信](docs/protocol.md#how-do-i-find-replies-i-sent-without-an-id-or-key)。上例中，回信 2 的 `reply_to` 指向原信 1，`pending` 表示负责人尚未签收或回复这封回信。
+
 **只记得重试键，怎么确认回信已经保存？** 运行 `python3 link.py --db "$db" lookup 发布 --as 复核 --key 复核回信`，或以“复核”身份给 MCP 的 `status` 传入 `{"key":"复核回信"}`。这个例子会查到回信编号 2、原信编号 1 和负责人的收件状态。[按键找回编号](docs/protocol.md#how-can-i-recover-a-lost-message-id)无需重新生成或发送正文。
 
 **会话重开后，只剩一批发信时的重试键，怎么找回对应的答复？** 以原发件人身份运行 [`lookup-many` 并加上 `--details`](docs/protocol.md#how-can-i-recover-several-sent-messages-by-key)，每个键写一次 `--key`，或给 [MCP `status`](docs/adapters.md#how-can-i-recover-several-replies-with-only-retry-keys) 传入 `{"keys":["check-1","check-2"],"details":true}`。把返回的回信编号交给 `inbox --ids` 或 MCP `inbox`，一次最多读 100 封。在 `lookup`、`send` 或 `reply` 中重复传入 `--key` 会报 [`repeated_selector`](docs/protocol.md#why-did-the-cli-reject-a-repeated-option)。重试时只传一次原来的键。

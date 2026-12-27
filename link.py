@@ -129,6 +129,12 @@ def _selector_id(value):
         raise argparse.ArgumentTypeError("expected a numeric message ID") from None
 
 
+def _page_size(value):
+    if not re.fullmatch(r"[0-9]{1,3}", value) or not 1 <= int(value) <= 100:
+        raise argparse.ArgumentTypeError("expected a page size from 1 to 100")
+    return int(value)
+
+
 def _wait_seconds(value):
     if not re.fullmatch(r"[0-9]{1,3}", value) or not 1 <= int(value) <= 240:
         raise argparse.ArgumentTypeError("expected 1 to 240 whole seconds")
@@ -260,6 +266,30 @@ def cli():
             help="Explain the result in English (en) or Chinese (zh). "
             "Omit this option for JSON.",
         )
+    sent = commands.add_parser(
+        "sent-replies",
+        allow_abbrev=False,
+        help="Find replies you sent without a message ID or retry key",
+        description="List your replies newest first, with their parent IDs and "
+        "the recipient's delivery state. No text or retry keys are read.",
+    )
+    sent.add_argument("room", metavar="ROOM")
+    _add_role(sent, metavar="ROLE")
+    sent.add_argument(
+        "--limit",
+        type=_page_size,
+        action=_SingleSelector,
+        hint="Choose one page size from 1 to 100.",
+        help="Replies per page (1-100, default 20)",
+    )
+    sent.add_argument(
+        "--before",
+        type=_selector_id,
+        action=_SingleSelector,
+        hint="Use the previous page's next_before once.",
+        metavar="ID",
+        help="Show older replies using next_before from the same room and role",
+    )
     for action, help_text in (
         ("lookup", "Recover a sent message or reply by its retry key"),
         (
@@ -319,7 +349,10 @@ def cli():
                 else "Acknowledge 1-100 distinct addressed messages in one transaction",
             )
         if action in ("status", "statuses"):
-            cmd.epilog = "Lost the numeric ID? Use lookup ROOM --as SENDER --key TOKEN."
+            cmd.epilog = (
+                "Lost the numeric ID? Use lookup ROOM --as SENDER --key TOKEN. "
+                "For replies without a saved key, use sent-replies ROOM --as ROLE."
+            )
             view = cmd.add_mutually_exclusive_group()
             view.add_argument(
                 "--details", action="store_true", help="Include reply IDs"
@@ -762,6 +795,74 @@ def _check_page(after, limit):
         require(type(limit) is int and 1 <= limit <= 100, "Use a limit from 1 to 100")
 
 
+def sent_replies(db, room, role, roles, limit, before):
+    """Recover one role's outgoing reply receipts in a single read snapshot."""
+    _check_page(0, limit)
+    if limit is None:
+        limit = 20
+    ceiling = MAX_ID
+    if before is not None:
+        _validate_ids([before])
+        anchor = db.execute(
+            """SELECT 1 FROM messages WHERE room=? AND source=? AND id=?
+               AND reply_to IS NOT NULL""",
+            (room, role, before),
+        ).fetchone()
+        require(anchor, "Use a reply ID sent by this role in this room for --before")
+        ceiling = before - 1
+
+    # Page by the reply ID, not the parent. A recipient can send multiple
+    # replies to one question, even after newer questions have been answered.
+    rows = db.execute(
+        """SELECT r.id, r.reply_to, p.source, d.status FROM messages AS r
+           LEFT JOIN messages AS p ON p.id=r.reply_to AND p.room=r.room
+           LEFT JOIN deliveries AS d ON d.message=p.id AND d.role=r.source
+           WHERE r.room=? AND r.source=? AND r.reply_to IS NOT NULL AND r.id<=?
+           ORDER BY r.id DESC LIMIT ?""",
+        (room, role, ceiling, limit + 1),
+    ).fetchall()
+    result = dict(room=room, role=role, replies=[])
+    if not rows:
+        return result
+    ids = [row[0] for row in rows[:limit]]
+    marks = id_placeholders(ids)
+    receipts = _status_rows(db, room, ids, marks, False)
+    # Check for a follow-up without bringing back a whole discussion.
+    followups = {}
+    for parent, author, first in db.execute(
+        f"""SELECT reply_to, source, min(id) FROM messages
+            WHERE room=? AND reply_to IN ({marks}) GROUP BY reply_to, source""",
+        (room, *ids),
+    ):
+        require(
+            parent not in followups and first > parent, "Inconsistent reply receipt"
+        )
+        followups[parent] = author
+    for (rid, parent, recipient, original_state), receipt in zip(
+        rows[:limit], receipts
+    ):
+        targets = receipt["recipients"]
+        status = targets.get(recipient)
+        require(
+            type(parent) is int
+            and 0 < parent < rid
+            and recipient in roles
+            and recipient != role
+            and original_state == "answered"
+            and len(targets) == 1
+            and status in ("pending", "acknowledged", "answered")
+            and (status == "answered") == (rid in followups)
+            and (rid not in followups or followups[rid] == recipient),
+            "Inconsistent reply receipt",
+        )
+        result["replies"].append(
+            dict(id=rid, reply_to=parent, recipient=recipient, status=status)
+        )
+    if len(rows) > limit:
+        result["next_before"] = ids[-1]
+    return result
+
+
 def _outstanding_ids(db, room, role, ids, *, replies):
     """Recheck the exact handoff selection before fetching any message text."""
     marks = id_placeholders(ids)
@@ -1119,6 +1220,8 @@ def handle(db, args):
         require(args.role in roles, "Unknown role")
     if action == "resume":
         return resume(db, room, args.role, args.limit, args.cursor)
+    if action == "sent-replies":
+        return sent_replies(db, room, args.role, roles, args.limit, args.before)
     if action == "send":
         targets = set(args.to)
         require(
@@ -1339,7 +1442,8 @@ def run_mailbox_command(args):
         if args.replies_to is not None:
             require(1 <= args.replies_to <= MAX_ID, "Invalid parent ID")
     if (
-        getattr(args, "own_replies", False)
+        args.action == "sent-replies"
+        or getattr(args, "own_replies", False)
         or getattr(args, "unanswered", False)
         or (pending and not pending_page)
     ):
