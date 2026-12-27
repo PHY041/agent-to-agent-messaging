@@ -1,4 +1,4 @@
-"""Carry only two JSON files between independent mailboxes and processes."""
+"""Transfer questions, replies and optional receipts between private mailboxes."""
 
 import json
 from pathlib import Path
@@ -36,6 +36,8 @@ class FilePeerTest(unittest.TestCase):
         shutil.copyfile(self.box / "question.json", self.note)
         self.ticket = read_file(self.note)["ticket"]
         self.reply = self.folder / "reply.json"
+        self.receipt = self.box / "handoff-receipt.json"
+        self.returned = self.folder / self.receipt.name
 
         # Same text and local sender, but a different parent with its own ID.
         note = ("send", "desk", "--from", "lead", "--to", "editor", "observer")
@@ -48,14 +50,20 @@ class FilePeerTest(unittest.TestCase):
     def command(self, action, rid=None, reviewer="editor", *, rejected=None):
         script = Path(__file__).resolve().parents[1] / "file_peer.py"
         cmd = [sys.executable, "-B", "-S", "-X", "utf8", script]
-        cmd.extend(["--db", self.peer / "demo.db"])
-        cmd.extend([action, "desk", "lead", reviewer, self.folder])
+        if action == "receipt":
+            home = self.address[0].parent
+            cmd.extend(["--db", self.address[0]])
+            cmd.extend([action, "launch", "planner", "reviewer", self.box])
+        else:
+            home = self.peer
+            cmd.extend(["--db", self.peer / "demo.db"])
+            cmd.extend([action, "desk", "lead", reviewer, self.folder])
         if rid is not None:
             cmd.extend(["--reply-id", str(rid)])
         child = subprocess.run(
             cmd,
-            cwd=self.peer,
-            env=isolated_env(self.peer),
+            cwd=home,
+            env=isolated_env(home),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             encoding="utf8",
@@ -67,7 +75,7 @@ class FilePeerTest(unittest.TestCase):
             error = json.loads(child.stderr)
             self.assertEqual(error["code"], "file_peer_failed")
             self.assertEqual(error["stage"], rejected)
-            for private in (self.ticket, str(self.peer), "private-value", "Traceback"):
+            for private in (self.ticket, str(home), "private-value", "Traceback"):
                 self.assertNotIn(private, child.stderr)
             return
         self.assertEqual(child.returncode, 0, child.stderr)
@@ -77,6 +85,122 @@ class FilePeerTest(unittest.TestCase):
     def answer(self, mid, body, role="editor"):
         args = ("reply", "desk", str(mid), "--as", role, "--key", f"answer-{mid}")
         return self.receiver(*args, "--if-unanswered", body=body)["id"]
+
+    def collect_answer(self):
+        local = self.answer(self.local_id, "Private review 🌱")
+        self.command("pack", local)
+        shutil.copyfile(self.reply, self.box / "reply.json")
+        saved = exchange(*self.address, self.box, "collect", if_unanswered=True)
+        self.assertNotEqual(saved["id"], local)
+        return saved["id"], local
+
+    def test_receipt_requires_handling_and_matches_without_changing_local_state(self):
+        saved, local = self.collect_answer()
+        self.command("receipt", saved, rejected="receipt")
+        self.assertFalse(self.receipt.exists())
+        self.sender("ack", "launch", str(saved), "--as", "planner")
+        databases = (self.address[0], self.peer / "demo.db")
+        before = [path.read_bytes() for path in databases]
+        prepared = dict(
+            id=saved, reply_to=self.address[-1], status="prepared", receipt="handled"
+        )
+        self.assertEqual(self.command("receipt", saved), prepared)
+        data = read_file(self.receipt)
+        self.assertEqual(set(data), {"ticket", "status", "sha256"})
+        self.assertEqual(data["ticket"], self.ticket)
+        self.assertEqual(data["status"], "handled")
+        self.assertRegex(data["sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(
+            self.command("receipt", saved), dict(prepared, status="already_prepared")
+        )
+        self.command("verify", local, rejected="verify")
+        shutil.copyfile(self.receipt, self.returned)
+        expected = dict(
+            id=local, reply_to=self.local_id, status="matched", receipt="handled"
+        )
+        self.assertEqual(self.command("verify", local), expected)
+        self.assertEqual(self.command("verify", local), expected)
+        self.assertEqual([path.read_bytes() for path in databases], before)
+
+    def test_answered_reply_allows_receipt_but_never_replaces_a_conflict(self):
+        saved, local = self.collect_answer()
+        self.sender(
+            "reply",
+            "launch",
+            str(saved),
+            "--as",
+            "planner",
+            "--key",
+            "follow",
+            body="Thank you.",
+        )
+        self.assertEqual(self.command("receipt", saved)["status"], "prepared")
+        shutil.copyfile(self.receipt, self.returned)
+        self.assertEqual(self.command("verify", local)["status"], "matched")
+        self.receipt.write_bytes(b"{")
+        self.command("receipt", saved, rejected="publish")
+        self.assertEqual(self.receipt.read_bytes(), b"{")
+
+    def test_receipt_rejects_another_reply_even_with_same_text_and_parent(self):
+        saved, _ = self.collect_answer()
+        other = self.sender(
+            "reply",
+            "launch",
+            str(self.address[-1]),
+            "--as",
+            "reviewer",
+            "--key",
+            "manual",
+            body=read_file(self.reply)["reply"],
+        )["id"]
+        self.sender("ack-many", "launch", str(saved), str(other), "--as", "planner")
+        self.command("receipt", other, rejected="receipt")
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.command("receipt", saved)["status"], "prepared")
+
+    def test_verify_refuses_to_assign_a_receipt_to_two_identical_answers(self):
+        saved, local = self.collect_answer()
+        self.sender("ack", "launch", str(saved), "--as", "planner")
+        self.command("receipt", saved)
+        shutil.copyfile(self.receipt, self.returned)
+        self.answer(self.other, read_file(self.reply)["reply"])
+        self.assertEqual(self.command("verify", local)["status"], "matched")
+        same = self.receiver(
+            "reply",
+            "desk",
+            str(self.local_id),
+            "--as",
+            "editor",
+            "--key",
+            "another",
+            body=read_file(self.reply)["reply"],
+        )["id"]
+        for rid in (local, same):
+            self.command("verify", rid, rejected="selection")
+
+    def test_verify_checks_the_local_reply_and_both_transferred_files(self):
+        saved, local = self.collect_answer()
+        self.sender("ack", "launch", str(saved), "--as", "planner")
+        self.command("receipt", saved)
+        data = read_file(self.receipt)
+        digest = data["sha256"]
+        changed_digest = ("0" if digest[0] != "0" else "1") + digest[1:]
+        for change in (
+            dict(ticket="other"),
+            dict(status="pending"),
+            dict(sha256=changed_digest),
+            dict(note="private-value"),
+        ):
+            with self.subTest(field=list(change)):
+                self.returned.write_text(
+                    json.dumps(dict(data, **change)), encoding="utf8"
+                )
+                self.command("verify", local, rejected="verify")
+        shutil.copyfile(self.receipt, self.returned)
+        self.command("verify", self.other, rejected="selection")
+        changed = dict(read_file(self.reply), reply="private-value")
+        self.reply.write_text(json.dumps(changed), encoding="utf8")
+        self.command("verify", local, rejected="verify")
 
     def test_independent_ids_and_retries_return_one_answer_to_the_original(self):
         mid, local = self.address[-1], self.local_id

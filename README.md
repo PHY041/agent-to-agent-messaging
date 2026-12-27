@@ -2,7 +2,7 @@
 
 **Pick up a code review after the original agent session is gone.** Codex, Claude Code and other agents can share a local SQLite mailbox through the CLI or MCP. A single read-only command shows who still owes a reply, which messages need your attention and which answers arrived. Fetch just the answer you need.
 
-**Is the reviewer on another computer?** [Hand off one question and its reply offline](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers). You transfer `question.json` and bring back `reply.json`. Each side keeps its own mailbox. This workflow has no direct network connection or automatic delivery.
+**Is the reviewer on another computer?** [Hand off one question and its reply offline](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers). Send `question.json`, collect `reply.json` and optionally [return a receipt to the reviewer](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt). Each side keeps its own mailbox. File transfer is manual, with no direct network connection.
 
 [中文说明](README.zh-CN.md) · [Messaging contract](docs/protocol.md) · [Connect a tool](docs/adapters.md) · [Pipyard dashboard](https://github.com/PHY041/pipyard-agents)
 

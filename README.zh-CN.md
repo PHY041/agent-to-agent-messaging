@@ -2,7 +2,7 @@
 
 **Codex 和 Claude Code 如何在同一台电脑互发消息？** 两端通过命令行或 MCP 共用一个 SQLite 信箱。发起会话退出后，另一个终端可以用同一角色取回原来的回信。核心收发只需要 Python 标准库。
 
-**同事的助手在另一台电脑上，怎么收发？** 可以[用两个文件离线交接](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers)。你把 `question.json` 传给同事，同事回传 `reply.json`，双方各自保留本机信箱。目前需要手动传文件，尚不支持两台电脑直接联网收发。
+**同事的助手在另一台电脑上，怎么收发？** 可以[离线交接](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers)。你发 `question.json`，同事回传 `reply.json`。签收后，你还可以[发回收据供同事核对](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt)。双方各自保留本机信箱，需要手动传文件，尚不支持两台电脑直接联网收发。
 
 [English](README.md) · [消息约定](docs/protocol.md) · [接入说明](docs/adapters.md) · [Pipyard 像素看板](https://github.com/PHY041/pipyard-agents)
 

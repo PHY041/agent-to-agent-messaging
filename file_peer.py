@@ -1,10 +1,11 @@
-"""Receive one copied file_drop question and prepare one selected reply offline.
+"""Exchange one question, a selected reply and an optional receipt offline.
 
 Use a private folder and mailbox. Both roles are local choices. A ticket
 correlates files and does not authenticate the sender. Transfer files separately.
 """
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,8 +14,18 @@ import sqlite3
 import sys
 from tempfile import NamedTemporaryFile
 
-from file_drop import AddressOption, read_file
-from link import name, read_snapshot, recipients, require, run_mailbox_command
+from file_drop import AddressOption, _receipt, read_file
+from link import (
+    _outstanding_ids,
+    name,
+    read_snapshot,
+    recipients,
+    require,
+    run_mailbox_command,
+)
+
+
+RECEIPT_FILE = "handoff-receipt.json"
 
 
 def _note(text):
@@ -82,13 +93,74 @@ def _selected_reply(args, question, key):
             and targets[args.sender] in ("pending", "acknowledged", "answered"),
             "Unexpected receipts",
         )
+        if args.action == "verify":
+            # Only content and ticket cross the boundary. Do not attribute a
+            # receipt to either local ID if this role sent the same answer twice.
+            another = db.execute(
+                """SELECT 1 FROM messages WHERE room=? AND reply_to=? AND source=?
+                   AND id<>? AND body=? LIMIT 1""",
+                (args.room, parent, args.reviewer, args.reply_id, text),
+            ).fetchone()
+            require(not another, "Ambiguous local reply")
     return parent, dict(ticket=question["ticket"], reply=text)
 
 
-def _publish(folder, question, answer):
+def _handled_reply(args, question):
+    """Check the export, collected file reply and sender's disposition together."""
+    with read_snapshot(args.db) as db:
+        row = db.execute(
+            """SELECT q.id FROM exports AS e JOIN messages AS q ON q.id=e.message
+               WHERE e.ticket=? AND e.directory=? AND e.role=?
+                 AND q.room=? AND q.source=? AND q.body=?""",
+            (
+                question["ticket"],
+                str(args.directory.resolve(strict=True)),
+                args.reviewer,
+                args.room,
+                args.sender,
+                question["question"],
+            ),
+        ).fetchone()
+        require(row, "Use the original export")
+        parent = row[0]
+        receipt = _receipt(db, args.room, args.reviewer, parent)
+        require(receipt["file_key_reply_id"] == args.reply_id, "Wrong file reply")
+        # Use the inbox's definition of handled. A successful collect alone
+        # leaves the reply pending and must not issue a receipt.
+        pending, _ = _outstanding_ids(
+            db, args.room, args.sender, [args.reply_id], replies=True
+        )
+        require(not pending, "Reply still pending")
+        text = db.execute(
+            "SELECT body FROM messages WHERE id=?", (args.reply_id,)
+        ).fetchone()[0]
+        require(_note(text), "Invalid reply")
+    return parent, dict(ticket=question["ticket"], reply=text)
+
+
+def _receipt_data(question, answer):
+    # Compare content across different local IDs and JSON encodings. This
+    # checksum detects a mix-up, but anyone with both files can produce it.
+    ticket = question["ticket"]
+    payload = json.dumps(
+        ["handoff-v1", ticket, question["question"], answer["reply"]],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(payload.encode("utf8")).hexdigest()
+    return dict(ticket=ticket, status="handled", sha256=digest)
+
+
+def _check_files(folder, question, answer):
+    require(_question(folder) == question, "Question changed")
+    require(read_file(folder / "reply.json") == answer, "Reply changed")
+
+
+def _publish(folder, question, answer, *, receipt=None):
     # A reader must never see a partial file. A competing writer can win,
-    # but even an identical retry must not overwrite the existing reply.
-    target = folder / "reply.json"
+    # but even an identical retry must not overwrite an existing file.
+    target = folder / (RECEIPT_FILE if receipt is not None else "reply.json")
+    data = receipt if receipt is not None else answer
     stream = NamedTemporaryFile(
         dir=folder,
         prefix=".file-peer-",
@@ -99,12 +171,15 @@ def _publish(folder, question, answer):
     )
     try:
         with stream:
-            json.dump(answer, stream, ensure_ascii=False)
-        require(_question(folder) == question, "Question changed")
+            json.dump(data, stream, ensure_ascii=False)
+        if receipt is None:
+            require(_question(folder) == question, "Question changed")
+        else:
+            _check_files(folder, question, answer)
         try:
             os.link(stream.name, target)
         except FileExistsError:
-            require(read_file(target) == answer, "Conflicting reply")
+            require(read_file(target) == data, "Conflicting file")
             return "already_prepared"
         return "prepared"
     finally:
@@ -120,17 +195,30 @@ def _reply_id(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--db", required=True, type=Path, action=AddressOption)
-    parser.add_argument("action", choices=["receive", "pack"])
+    parser.add_argument(
+        "action",
+        choices=["receive", "pack", "receipt", "verify"],
+        help="Receive and pack on the reviewer's computer. After the sender "
+        "acknowledges or answers the collected reply, use receipt there and "
+        "verify on the reviewer's computer.",
+    )
     parser.add_argument("room")
     parser.add_argument("sender", help="Local role representing the original sender")
     parser.add_argument("reviewer", help="Local recipient who answers the question")
     parser.add_argument(
         "directory", type=Path, help="Private folder with question.json"
     )
-    parser.add_argument("--reply-id", type=_reply_id, action=AddressOption)
+    parser.add_argument(
+        "--reply-id",
+        type=_reply_id,
+        action=AddressOption,
+        help="Reply ID in this computer's mailbox for pack, receipt or verify",
+    )
     args = parser.parse_args()
-    if (args.action == "pack") != (args.reply_id is not None):
-        parser.error("only pack requires --reply-id")
+    if args.action == "receive" and args.reply_id is not None:
+        parser.error("omit --reply-id for receive")
+    if args.action != "receive" and args.reply_id is None:
+        parser.error(f"{args.action} requires --reply-id")
 
     stage = "question"
     try:
@@ -142,18 +230,42 @@ def main():
         if args.action == "receive":
             stage = "receive"
             result = _receive(args, question, key)
+        elif args.action == "receipt":
+            stage = "receipt"
+            parent, answer = _handled_reply(args, question)
+            _check_files(args.directory, question, answer)
+            receipt = _receipt_data(question, answer)
+            stage = "publish"
+            status = _publish(args.directory, question, answer, receipt=receipt)
+            result = dict(
+                id=args.reply_id, reply_to=parent, status=status, receipt="handled"
+            )
         else:
             stage = "selection"
             parent, answer = _selected_reply(args, question, key)
-            stage = "publish"
-            status = _publish(args.directory, question, answer)
-            result = dict(id=args.reply_id, reply_to=parent, status=status)
+            if args.action == "verify":
+                stage = "verify"
+                data = read_file(args.directory / RECEIPT_FILE)
+                _check_files(args.directory, question, answer)
+                require(data == _receipt_data(question, answer), "Receipt mismatch")
+                result = dict(
+                    id=args.reply_id,
+                    reply_to=parent,
+                    status="matched",
+                    receipt="handled",
+                )
+            else:
+                stage = "publish"
+                status = _publish(args.directory, question, answer)
+                result = dict(id=args.reply_id, reply_to=parent, status=status)
     except (OSError, ValueError, TypeError, sqlite3.Error, RecursionError):
         hints = {
             "question": "Check the local roles, folder and original question.json.",
             "receive": "Check the local room and inbox before retrying the same import.",
-            "selection": "Choose a local reply to this imported question by this reviewer.",
-            "publish": "Check the private folder and inspect any existing reply.json before retrying.",
+            "selection": "Choose a direct reply by this reviewer to the imported question. Verification cannot distinguish identical replies.",
+            "receipt": "Check the original export and collected reply ID. The sender must have acknowledged or answered it.",
+            "publish": "Check the private folder and inspect any existing output before retrying.",
+            "verify": "Check handoff-receipt.json against the selected reply and both original files. Confirm with the sender before retrying.",
         }
         sys.exit(
             json.dumps(dict(code="file_peer_failed", stage=stage, hint=hints[stage]))
