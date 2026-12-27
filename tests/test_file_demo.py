@@ -124,6 +124,18 @@ class FileDemoTest(unittest.TestCase):
             with self.subTest(missing=missing), patch("file_demo._peer", changed):
                 self.assert_failed("verify", file_demo.run_peer_demo)
 
+    def test_peer_demo_checks_recovery_in_a_new_process_without_an_id(self):
+        peer = file_demo._peer
+
+        def changed(root, action, folder, rid=None):
+            result = peer(root, action, folder, rid)
+            if action == "verify" and rid is None:
+                return dict(result, reply_to=1)
+            return result
+
+        with patch("file_demo._peer", changed):
+            self.assert_failed("recover", file_demo.run_peer_demo)
+
     def test_older_demo_module_cannot_fall_back_to_one_mailbox(self):
         old = SimpleNamespace(
             FileDemoFailed=file_demo.FileDemoFailed,

@@ -86,8 +86,13 @@ class FilePeerTest(unittest.TestCase):
         args = ("reply", "desk", str(mid), "--as", role, "--key", f"answer-{mid}")
         return self.receiver(*args, "--if-unanswered", body=body)["id"]
 
-    def collect_answer(self):
-        local = self.answer(self.local_id, "Private review 🌱")
+    def draft(self, key, body):
+        args = ("reply", "desk", str(self.local_id), "--as", "editor", "--key", key)
+        return self.receiver(*args, body=body)["id"]
+
+    def collect_answer(self, local=None):
+        if local is None:
+            local = self.answer(self.local_id, "Private review 🌱")
         self.command("pack", local)
         shutil.copyfile(self.reply, self.box / "reply.json")
         saved = exchange(*self.address, self.box, "collect", if_unanswered=True)
@@ -114,12 +119,14 @@ class FilePeerTest(unittest.TestCase):
             self.command("receipt", saved), dict(prepared, status="already_prepared")
         )
         self.command("verify", local, rejected="verify")
+        self.command("verify", rejected="verify")
         shutil.copyfile(self.receipt, self.returned)
         expected = dict(
             id=local, reply_to=self.local_id, status="matched", receipt="handled"
         )
         self.assertEqual(self.command("verify", local), expected)
         self.assertEqual(self.command("verify", local), expected)
+        self.assertEqual(self.command("verify"), expected)
         self.assertEqual([path.read_bytes() for path in databases], before)
 
     def test_answered_reply_allows_receipt_but_never_replaces_a_conflict(self):
@@ -158,6 +165,36 @@ class FilePeerTest(unittest.TestCase):
         self.assertFalse(self.receipt.exists())
         self.assertEqual(self.command("receipt", saved)["status"], "prepared")
 
+    def test_verify_recovers_only_the_returned_reply_after_later_drafts(self):
+        self.draft("first", "Earlier draft")
+        saved, local = self.collect_answer(self.draft("selected", "Private review 🌱"))
+        self.sender("ack", "launch", str(saved), "--as", "planner")
+        self.command("receipt", saved)
+        shutil.copyfile(self.receipt, self.returned)
+        later = self.draft("later", "private-value")
+        paths = (self.peer / "demo.db", self.note, self.reply, self.returned)
+        before = [path.read_bytes() for path in paths]
+        self.command("verify", later, rejected="verify")
+        self.command("verify", reviewer="observer", rejected="selection")
+        expected = self.command("verify", local)
+        self.assertEqual(self.command("verify"), expected)
+        self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def test_valid_receipt_cannot_recover_a_reply_from_another_question(self):
+        # A file answer can come from another copy of the question. This
+        # mailbox has that answer only under a different, same-text parent.
+        self.draft("local", "Different answer")
+        self.answer(self.other, "private-value")
+        self.reply.write_text(
+            json.dumps(dict(ticket=self.ticket, reply="private-value")), encoding="utf8"
+        )
+        shutil.copyfile(self.reply, self.box / "reply.json")
+        saved = exchange(*self.address, self.box, "collect", if_unanswered=True)
+        self.sender("ack", "launch", str(saved["id"]), "--as", "planner")
+        self.command("receipt", saved["id"])
+        shutil.copyfile(self.receipt, self.returned)
+        self.command("verify", rejected="selection")
+
     def test_verify_refuses_to_assign_a_receipt_to_two_identical_answers(self):
         saved, local = self.collect_answer()
         self.sender("ack", "launch", str(saved), "--as", "planner")
@@ -165,17 +202,9 @@ class FilePeerTest(unittest.TestCase):
         shutil.copyfile(self.receipt, self.returned)
         self.answer(self.other, read_file(self.reply)["reply"])
         self.assertEqual(self.command("verify", local)["status"], "matched")
-        same = self.receiver(
-            "reply",
-            "desk",
-            str(self.local_id),
-            "--as",
-            "editor",
-            "--key",
-            "another",
-            body=read_file(self.reply)["reply"],
-        )["id"]
-        for rid in (local, same):
+        self.assertEqual(self.command("verify")["id"], local)
+        same = self.draft("another", read_file(self.reply)["reply"])
+        for rid in (local, same, None):
             self.command("verify", rid, rejected="selection")
 
     def test_verify_checks_the_local_reply_and_both_transferred_files(self):
@@ -196,11 +225,16 @@ class FilePeerTest(unittest.TestCase):
                     json.dumps(dict(data, **change)), encoding="utf8"
                 )
                 self.command("verify", local, rejected="verify")
+                self.command("verify", rejected="verify")
         shutil.copyfile(self.receipt, self.returned)
         self.command("verify", self.other, rejected="selection")
         changed = dict(read_file(self.reply), reply="private-value")
         self.reply.write_text(json.dumps(changed), encoding="utf8")
         self.command("verify", local, rejected="verify")
+        self.command("verify", rejected="verify")
+        self.reply.unlink()
+        self.command("verify", rejected="verify")
+        self.assertFalse(self.reply.exists())
 
     def test_independent_ids_and_retries_return_one_answer_to_the_original(self):
         mid, local = self.address[-1], self.local_id

@@ -446,9 +446,9 @@ The demo creates a private temporary home and SQLite mailbox for each side. It c
 {"scope":"temporary","sender":{"question":1,"reply":2},"reviewer":{"question":2,"reply":3},"receipt":"matched","retry":"deduplicated","duplicate_replies":0}
 ```
 
-The sender acknowledges reply 2. The reviewer uses `verify` to match the receipt to reply 3. Retrying `receive`, `pack`, `collect` and `receipt` leaves one answer. Add `--explain` for English or `--explain zh` for Chinese.
+The sender acknowledges reply 2. The reviewer checks the receipt against reply 3. A fresh process then [recovers the same reply ID](#how-can-the-reviewer-check-an-offline-receipt) from the files and mailbox. Retrying `receive`, `pack`, `collect` and `receipt` leaves one answer. Add `--explain` for English or `--explain zh` for Chinese.
 
-If `file_demo_failed` reports `setup`, check that `file_demo.py` matches `link.py`. For `receipt` or `verify`, check for an older `file_peer.py`. Retry from a clean directory containing one complete revision. On [separate computers](#how-do-i-exchange-a-review-between-two-computers), transfer the files manually and verify the other person's identity separately.
+If `file_demo_failed` reports `setup`, check that `file_demo.py` matches `link.py`. For `receipt`, `verify` or `recover`, check for an older `file_peer.py`. Retry from a clean directory containing one complete revision. On [separate computers](#how-do-i-exchange-a-review-between-two-computers), transfer the files manually and verify the other person's identity separately.
 
 ## How do I exchange a review between two computers?
 
@@ -511,7 +511,7 @@ If B gets `file_peer_failed` on stderr, check `stage` and `hint`. For `question`
 
 ### How can the reviewer check an offline receipt?
 
-Continue the [two-computer example](#how-do-i-exchange-a-review-between-two-computers). Keep the original `question.json` and `reply.json` in both folders. Use each mailbox's **reply ID**.
+Continue the [two-computer example](#how-do-i-exchange-a-review-between-two-computers). Keep the original `question.json` and `reply.json` in both folders. Both `pack` and `receipt` require the reply ID from the mailbox where you run them.
 
 **On A**, read and acknowledge reply 2. Skip `ack` if the lead already acknowledged or answered it. Then prepare the receipt in the original export folder on a filesystem that supports hard links.
 
@@ -522,11 +522,19 @@ python3 file_peer.py --db "$a" receipt review lead reviewer "$folder_a" --reply-
 
 Expect `status=prepared` or `already_prepared` on an identical retry. Transfer only `handoff-receipt.json` to B's original folder through a trusted channel. For the local rehearsal, run `cp "$folder_a/handoff-receipt.json" "$folder_b/"`.
 
-**On B**, check the receipt against reply 3.
+**On B**, check the receipt against reply 3. If the supplied ID fails to match, `verify` stops without choosing another reply.
 
 ```sh
 python3 file_peer.py --db "$b" verify review lead reviewer "$folder_b" --reply-id 3
 ```
+
+**Forgot the reply ID after a restart?** Set `b` to B's existing mailbox path and `folder_b` to the folder containing all three files. Omit `--reply-id` to recover the ID without resending anything.
+
+```sh
+python3 file_peer.py --db "$b" verify review lead reviewer "$folder_b"
+```
+
+The ticket identifies the imported question. Exactly one direct reply from this reviewer to that question must match the text in `reply.json`. Both commands return the same result here.
 
 ```json
 {"id":3,"reply_to":2,"status":"matched","receipt":"handled"}
@@ -534,7 +542,13 @@ python3 file_peer.py --db "$b" verify review lead reviewer "$folder_b" --reply-i
 
 `handled` reports that A acknowledged or answered the reply. B's local delivery can still read `pending`. Verification leaves it unchanged. Keep the receipt private. It contains only the ticket, the `handled` marker and a SHA-256 checksum covering the ticket, question and reply. The file is unsigned. A match cannot establish identity or human approval.
 
-On `file_peer_failed`, check `stage`. For `receipt`, check A's reply ID, acknowledgment and original files. For `publish`, inspect any existing receipt before retrying. For `selection`, check B's local reply ID. If the reviewer sent the same text twice to this question, verification stops because the receipt cannot distinguish the two IDs. For `verify`, check that the receipt arrived and belongs to this exchange. A failed check alone is no reason to resend.
+On `file_peer_failed`, check `stage` before retrying.
+
+- `question` — Check the roles, folder and original `question.json`.
+- `receipt` — Check A's reply ID, acknowledgment and original files.
+- `publish` — Inspect any existing receipt.
+- `selection` — Check B's mailbox, room, roles and any supplied ID. Two identical replies by the same reviewer to the same question are ambiguous even with an ID.
+- `verify` — Check that `reply.json` and `handoff-receipt.json` are present and belong to this exchange. A failed check alone is no reason to resend.
 
 ## File-capable assistants
 
