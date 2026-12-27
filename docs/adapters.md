@@ -450,6 +450,27 @@ The sender acknowledges reply 2. The reviewer checks the receipt against reply 3
 
 If `file_demo_failed` reports `setup`, check that `file_demo.py` matches `link.py`. For `receipt`, `verify` or `recover`, check for an older `file_peer.py`. Retry from a clean directory containing one complete revision. On [separate computers](#how-do-i-exchange-a-review-between-two-computers), transfer the files manually and verify the other person's identity separately.
 
+## Can two local mailboxes exchange files without copying them?
+
+Run the shared-folder demo on one computer with Python 3.10+. The flag takes no path. Add `--explain` for English or `--explain zh` for Chinese.
+
+```sh
+python3 link.py demo --shared-folder
+```
+
+Each role gets its own temporary home and SQLite mailbox. A third private location holds the export folder. Only `question.json`, `reply.json` and `handoff-receipt.json` pass between the roles. Both sides read the same files in place. Retrying leaves one answer.
+
+```json
+{"scope":"temporary","sender":{"question":1,"reply":2},"reviewer":{"question":2,"reply":3},"receipt":"matched","retry":"deduplicated","duplicate_replies":0,"exchange":"shared_folder","waits":["collect","verify"]}
+```
+
+To try the [individual commands](#how-do-i-exchange-a-review-between-two-computers), use two terminals under one trusted local account. Both roles need read and write access, hard links and consistent visibility of completed files. Keep the plaintext exchange private. The demo opens no network connection and cannot confirm identity or test a network drive.
+
+1. **A** creates its mailbox and sends the question. Before exporting, run `exchange="$(mktemp -d)"` and use `"$exchange"` as the export parent in place of `"$root_a"`. Keep both databases outside this directory.
+2. After export succeeds, **A** gives **B** the exact `folder_a` path. **B** sets `folder_b` to that path when preparing its mailbox. Skip all three copy steps.
+3. **A** runs `python3 file_drop.py --db "$a" collect review reviewer 1 "$folder_a" --wait 120`. While it waits, **B** runs the receive, inbox, reply and pack commands.
+4. After packing, **B** runs `python3 file_peer.py --db "$b" verify review lead reviewer "$folder_b" --wait 120`. Once collection succeeds, **A** reads and acknowledges the reply, then [prepares the receipt](#how-can-the-reviewer-check-an-offline-receipt). **B** should see `id=3` and `status=matched`.
+
 ## How do I exchange a review between two computers?
 
 Keep a private SQLite mailbox on each computer. Manually transfer `question.json` from A to B and `reply.json` back. A can then [return an optional receipt](#how-can-the-reviewer-check-an-offline-receipt). Use a trusted channel and verify the other person separately. The question and reply contain plaintext. The ticket matches the reply to a question and provides no proof of identity. Inspect each file before importing it. Keep the databases, export folders and client settings local.

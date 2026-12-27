@@ -52,25 +52,32 @@ class FileDemoTest(unittest.TestCase):
         )
 
     def test_file_peer_matches_a_receipt_across_different_local_ids(self):
-        result = self.cli("demo", "--file-peer")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(result.stderr)
-        self.assertEqual(
-            json.loads(result.stdout),
-            dict(
-                scope="temporary",
-                sender=dict(question=1, reply=2),
-                reviewer=dict(question=2, reply=3),
-                receipt="matched",
-                retry="deduplicated",
-                duplicate_replies=0,
-            ),
+        expected = dict(
+            scope="temporary",
+            sender=dict(question=1, reply=2),
+            reviewer=dict(question=2, reply=3),
+            receipt="matched",
+            retry="deduplicated",
+            duplicate_replies=0,
         )
+        for flag, extra in (
+            ("--file-peer", {}),
+            (
+                "--shared-folder",
+                dict(exchange="shared_folder", waits=["collect", "verify"]),
+            ),
+        ):
+            with self.subTest(flag=flag):
+                result = self.cli("demo", flag)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(result.stderr)
+                self.assertEqual(json.loads(result.stdout), expected | extra)
 
     def test_explain_reports_ids_and_duplicate_count_in_both_languages(self):
         for flag, ids in (
             ("--file", ("#1", "#2")),
             ("--file-peer", ("#1", "#2", "#3")),
+            ("--shared-folder", ("#1", "#2", "#3")),
         ):
             for args, word in (([], "duplicate"), (["zh"], "重复")):
                 with self.subTest(flag=flag, args=args):
@@ -79,6 +86,10 @@ class FileDemoTest(unittest.TestCase):
                     self.assertFalse(result.stderr)
                     for marker in (*ids, "0", word):
                         self.assertIn(marker, result.stdout.lower())
+                    if flag == "--shared-folder":
+                        self.assertIn(
+                            "目录" if args else "folder", result.stdout.lower()
+                        )
                     self.assertNotRegex(result.stdout, r"pipyard-|file:|[a-f0-9]{24}")
                     self.assertNotIn("Can we publish the draft?", result.stdout)
                     self.assertNotIn("Please verify the totals.", result.stdout)
@@ -91,6 +102,11 @@ class FileDemoTest(unittest.TestCase):
             ("--db", "demo.db", "demo", "--file-peer"),
             ("demo", "--file-peer", "--history", "0"),
             ("demo", "--file", "--file-peer"),
+            ("--db", "demo.db", "demo", "--shared-folder"),
+            ("demo", "--shared-folder", "--history", "0"),
+            ("demo", "--shared-folder", "--file"),
+            ("demo", "--file-peer", "--shared-folder"),
+            ("demo", "--shared-folder", "."),
         ):
             with self.subTest(args=args):
                 result = self.cli(*args)
@@ -105,6 +121,58 @@ class FileDemoTest(unittest.TestCase):
         self.assertEqual(report["code"], "file_demo_failed")
         self.assertEqual(report["stage"], stage)
         self.assertNotIn("private-marker", json.dumps(report))
+
+    def trace_adapters(self, events):
+        popen = subprocess.Popen
+
+        def start(cmd, *args, **kwargs):
+            child = popen(cmd, *args, **kwargs)
+            if "--db" in cmd:
+                i = cmd.index("--db")
+                if Path(cmd[i - 1]).name in ("file_drop.py", "file_peer.py"):
+                    events.append((cmd[i + 2], "--wait" in cmd, child))
+            return child
+
+        return patch("subprocess.Popen", start)
+
+    def test_shared_folder_starts_both_waiters_before_publication_without_copying(self):
+        events = []
+        with self.trace_adapters(events), patch("file_demo._transfer") as copy:
+            file_demo.run_shared_demo()
+        copy.assert_not_called()
+        actions = [(action, waiting) for action, waiting, _ in events]
+        for read, publish in (("collect", "pack"), ("verify", "receipt")):
+            self.assertLess(
+                actions.index((read, True)), actions.index((publish, False))
+            )
+        self.assertTrue(all(child.returncode == 0 for _, _, child in events))
+
+    def test_shared_folder_stops_waiting_if_pack_fails(self):
+        events = []
+        peer = file_demo._peer
+
+        def fail_pack(root, action, *args, **kwargs):
+            if action == "pack":
+                raise OSError("private-marker")
+            return peer(root, action, *args, **kwargs)
+
+        with self.trace_adapters(events), patch("file_demo._peer", fail_pack):
+            self.assert_failed("pack", file_demo.run_shared_demo)
+        waiters = [child for action, waiting, child in events if waiting]
+        self.assertEqual(len(waiters), 1)
+        self.assertIsNotNone(waiters[0].returncode)
+
+    def test_shared_folder_does_not_report_success_with_an_extra_file(self):
+        export = file_demo._export
+
+        def unexpected(root, mid, *, parent):
+            folder = export(root, mid, parent=parent)
+            self.assertNotIn(root, folder.parents)
+            (folder / "private-marker").write_bytes(b"extra")
+            return folder
+
+        with patch("file_demo._export", unexpected):
+            self.assert_failed("exchange", file_demo.run_shared_demo)
 
     def test_file_peer_rejects_missing_verify_or_mismatched_local_id(self):
         peer = file_demo._peer

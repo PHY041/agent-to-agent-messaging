@@ -4,7 +4,12 @@
 
 **Is the reviewer on another computer?** [Hand off one question and its reply offline](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers). Send `question.json`, collect `reply.json` and optionally [return a receipt to the reviewer](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt). Each side keeps its own mailbox. File transfer is manual, with no direct network connection.
 
-Try the [two-mailbox demo](docs/adapters.md#how-can-i-test-two-mailboxes-on-one-computer) with `python3 link.py demo --file-peer --explain`. Reply 2 on the sender's side is reply 3 for the reviewer. After a restart, reviewers can [recover their local reply ID](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt) by running `verify` without `--reply-id`. Add `--wait 30` to wait up to 30 seconds for the receipt file to arrive locally.
+Try two independent mailboxes on one computer.
+
+- `python3 link.py demo --file-peer --explain` [copies the files](docs/adapters.md#how-can-i-test-two-mailboxes-on-one-computer) between private folders.
+- `python3 link.py demo --shared-folder --explain` uses [one temporary folder](docs/adapters.md#can-two-local-mailboxes-exchange-files-without-copying-them). The sender waits for the reply and the reviewer waits for the receipt.
+
+After a restart, the reviewer can [recover the local reply ID](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt) with `verify --wait 30`. Omit `--reply-id` to look it up.
 
 [中文说明](README.zh-CN.md) · [Messaging contract](docs/protocol.md) · [Connect a tool](docs/adapters.md) · [Pipyard dashboard](https://github.com/PHY041/pipyard-agents)
 
