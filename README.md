@@ -4,7 +4,7 @@
 
 **Is the reviewer on another computer?** [Hand off one question and its reply offline](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers). Send `question.json`, collect `reply.json` and optionally [return a receipt to the reviewer](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt). Each side keeps its own mailbox. File transfer is manual, with no direct network connection.
 
-Try it locally with `python3 link.py demo --file-peer --explain`. The [two-mailbox demo](docs/adapters.md#how-can-i-test-two-mailboxes-on-one-computer) shows how the reviewer matches a receipt to reply 3 even though the sender sees reply 2.
+Try the [two-mailbox demo](docs/adapters.md#how-can-i-test-two-mailboxes-on-one-computer) with `python3 link.py demo --file-peer --explain`. Reply 2 on the sender's side is reply 3 for the reviewer. After a restart, reviewers who kept the files can [recover their local reply ID](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt) by running `verify` without `--reply-id`.
 
 [中文说明](README.zh-CN.md) · [Messaging contract](docs/protocol.md) · [Connect a tool](docs/adapters.md) · [Pipyard dashboard](https://github.com/PHY041/pipyard-agents)
 

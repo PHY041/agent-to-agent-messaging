@@ -66,43 +66,48 @@ def _receive(args, question, key):
     )
 
 
-def _selected_reply(args, question, key):
+def _selected_reply(args, question, key, *, recovery_text=None):
     # Local IDs can overlap across mailboxes. Bind the selected answer to
     # the imported question, including its exact text and both local roles.
     with read_snapshot(args.db) as db:
-        row = db.execute(
-            """SELECT q.id, r.body FROM messages AS q
-               JOIN messages AS r ON r.reply_to=q.id AND r.room=q.room
-               WHERE q.room=? AND q.source=? AND q.token=? AND q.body=?
-                 AND q.reply_to IS NULL AND r.source=? AND r.id=? AND r.id>q.id""",
-            (
-                args.room,
-                args.sender,
-                key,
-                question["question"],
-                args.reviewer,
-                args.reply_id,
-            ),
-        ).fetchone()
-        require(row and row[0] > 0 and _note(row[1]), "Select a direct reply")
-        parent, text = row
-        targets = recipients(db, args.reply_id)
+        questions = db.execute(
+            """SELECT id FROM messages WHERE room=? AND source=? AND token=?
+               AND body=? AND reply_to IS NULL LIMIT 2""",
+            (args.room, args.sender, key, question["question"]),
+        ).fetchall()
+        require(len(questions) == 1, "Expected one imported question")
+        parent = questions[0][0]
+        require(type(parent) is int and parent > 0, "Invalid question ID")
+        rid, text = args.reply_id, recovery_text
+        if rid is not None:
+            row = db.execute(
+                """SELECT body FROM messages WHERE room=? AND reply_to=?
+                   AND source=? AND id=?""",
+                (args.room, parent, args.reviewer, rid),
+            ).fetchone()
+            require(row, "Select a direct reply")
+            text = row[0]
+        require(_note(text), "Invalid reply")
+        if args.action == "verify":
+            # Even a supplied ID cannot disambiguate two identical replies.
+            # The receipt binds the content, never the reviewer's local ID.
+            matches = db.execute(
+                """SELECT id FROM messages WHERE room=? AND reply_to=?
+                   AND source=? AND body=? LIMIT 2""",
+                (args.room, parent, args.reviewer, text),
+            ).fetchall()
+            require(len(matches) == 1, "Expected one matching reply")
+            require(rid is None or rid == matches[0][0], "Wrong local reply")
+            rid = matches[0][0]
+        require(type(rid) is int and rid > parent, "Invalid reply ID")
+        targets = recipients(db, rid)
         require(
             recipients(db, parent) == {args.reviewer: "answered"}
             and set(targets) == {args.sender}
             and targets[args.sender] in ("pending", "acknowledged", "answered"),
             "Unexpected receipts",
         )
-        if args.action == "verify":
-            # Only content and ticket cross the boundary. Do not attribute a
-            # receipt to either local ID if this role sent the same answer twice.
-            another = db.execute(
-                """SELECT 1 FROM messages WHERE room=? AND reply_to=? AND source=?
-                   AND id<>? AND body=? LIMIT 1""",
-                (args.room, parent, args.reviewer, args.reply_id, text),
-            ).fetchone()
-            require(not another, "Ambiguous local reply")
-    return parent, dict(ticket=question["ticket"], reply=text)
+    return parent, rid, dict(ticket=question["ticket"], reply=text)
 
 
 def _handled_reply(args, question):
@@ -154,6 +159,20 @@ def _receipt_data(question, answer):
 def _check_files(folder, question, answer):
     require(_question(folder) == question, "Question changed")
     require(read_file(folder / "reply.json") == answer, "Reply changed")
+
+
+def _recovery_text(folder, question):
+    """Check the transferred files before looking up a local ID by content."""
+    answer = read_file(folder / "reply.json")
+    require(
+        set(answer) == {"ticket", "reply"}
+        and answer["ticket"] == question["ticket"]
+        and _note(answer["reply"]),
+        "Invalid reply",
+    )
+    receipt = read_file(folder / RECEIPT_FILE)
+    require(receipt == _receipt_data(question, answer), "Receipt mismatch")
+    return answer["reply"]
 
 
 def _publish(folder, question, answer, *, receipt=None):
@@ -212,12 +231,13 @@ def main():
         "--reply-id",
         type=_reply_id,
         action=AddressOption,
-        help="Reply ID in this computer's mailbox for pack, receipt or verify",
+        help="Local reply ID. Required for pack and receipt. Omit for verify "
+        "to recover a unique match from the original files and receipt.",
     )
     args = parser.parse_args()
     if args.action == "receive" and args.reply_id is not None:
         parser.error("omit --reply-id for receive")
-    if args.action != "receive" and args.reply_id is None:
+    if args.action in ("pack", "receipt") and args.reply_id is None:
         parser.error(f"{args.action} requires --reply-id")
 
     stage = "question"
@@ -241,15 +261,22 @@ def main():
                 id=args.reply_id, reply_to=parent, status=status, receipt="handled"
             )
         else:
+            recovery_text = None
+            if args.action == "verify" and args.reply_id is None:
+                stage = "verify"
+                recovery_text = _recovery_text(args.directory, question)
             stage = "selection"
-            parent, answer = _selected_reply(args, question, key)
+            parent, rid, answer = _selected_reply(
+                args, question, key, recovery_text=recovery_text
+            )
             if args.action == "verify":
                 stage = "verify"
+                # Recheck all three files after the mailbox lookup.
                 data = read_file(args.directory / RECEIPT_FILE)
                 _check_files(args.directory, question, answer)
                 require(data == _receipt_data(question, answer), "Receipt mismatch")
                 result = dict(
-                    id=args.reply_id,
+                    id=rid,
                     reply_to=parent,
                     status="matched",
                     receipt="handled",
@@ -257,12 +284,12 @@ def main():
             else:
                 stage = "publish"
                 status = _publish(args.directory, question, answer)
-                result = dict(id=args.reply_id, reply_to=parent, status=status)
+                result = dict(id=rid, reply_to=parent, status=status)
     except (OSError, ValueError, TypeError, sqlite3.Error, RecursionError):
         hints = {
             "question": "Check the local roles, folder and original question.json.",
             "receive": "Check the local room and inbox before retrying the same import.",
-            "selection": "Choose a direct reply by this reviewer to the imported question. Verification cannot distinguish identical replies.",
+            "selection": "Check the imported question, reviewer and local reply ID. Verification needs one matching direct reply and cannot distinguish identical answers.",
             "receipt": "Check the original export and collected reply ID. The sender must have acknowledged or answered it.",
             "publish": "Check the private folder and inspect any existing output before retrying.",
             "verify": "Check handoff-receipt.json against the selected reply and both original files. Confirm with the sender before retrying.",

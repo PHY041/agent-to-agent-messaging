@@ -299,6 +299,10 @@ def run_peer_demo():
             _expect(
                 checked, id=rid, reply_to=local, status="matched", receipt="handled"
             )
+            # Start another process with only the three files and mailbox.
+            stage = "recover"
+            recovered = _peer(b, "verify", copied)
+            require(_same_json(recovered, checked), "Wrong recovered reply")
             # Verification reports a remote acknowledgment. Local delivery
             # on B must still show exactly one pending reply to B's question.
             stage = "sent-replies"
@@ -333,13 +337,15 @@ def explain_file_demo(report, language):
                 "本机两个临时信箱通过复制文件交接。\n"
                 f"提问方的问题 #{a['question']} 在复核方是 #{b['question']}。"
                 f"复核方的回信 #{b['reply']} 在提问方是 #{a['reply']}。\n"
-                f"提问方已签收，复核方已核对收据。重试后重复回信 {count} 封。"
+                f"提问方已签收。复核方核对收据时省略编号，也找回了回信 #{b['reply']}。"
+                f"重试后重复回信 {count} 封。"
             )
         return (
             "Files were copied between two temporary mailboxes on this computer.\n"
             f"The sender's question #{a['question']} became #{b['question']} for the reviewer. "
             f"The reviewer's reply #{b['reply']} became #{a['reply']} for the sender.\n"
-            f"The sender acknowledged it and the reviewer matched the receipt. "
+            f"After acknowledgment, the reviewer checked the receipt again "
+            f"and recovered reply #{b['reply']} without supplying an ID. "
             f"Retries produced {count} duplicate replies."
         )
     mid, rid = report["message_id"], report["file_key_reply_id"]
