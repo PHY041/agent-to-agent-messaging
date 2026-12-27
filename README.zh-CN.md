@@ -235,7 +235,9 @@ python link.py --db "$db" connect 发布 --as 开发 --format codex
 - **A2A v1**。官方 SDK 支持本机双向能力发现、临时令牌鉴权、发信和回信。离线转换器还支持解析任务状态。
 - **Poppy 1.0**。已配对的本机客户端可发起文本会话、续发、查询事件和关闭会话，支持把问题转交给 A2A 助手。
 
-**文件导出后丢了目录名，能找回来吗？** 用同一信箱、房间、收件角色、原信编号和私有父目录重新运行原来的 `export` 命令。目录、问题和票号核对通过才会返回 `already_prepared`。若核对失败，保留已有的 `reply.json`，先[按原信查收并恢复交接](docs/adapters.md#how-do-i-retry-a-file-export)，避免让助手重复处理。
+**审核人已通过其他渠道回信，怎样跳过文件交接？** 导出时加 [`--if-unanswered`](docs/adapters.md#file-capable-assistants)。遇到 `reply_already_recorded` 时不会新建目录，先[按原信核对该角色的回信编号](docs/protocol.md#which-replies-did-my-role-send)。
+
+**文件导出后丢了目录名，能找回来吗？** 使用同一私有父目录，[重跑原来的导出命令](docs/adapters.md#how-do-i-retry-a-file-export)。即使审核人已经回信，核对通过后仍会返回 `already_prepared` 和原目录。先查收已有答复，再决定是否需要重新交接。
 
 **只查一次文件回信，怎样避免重复答复？** 核对 `reply.json` 后，在 `collect` 命令末尾加 [`--if-unanswered`](docs/adapters.md#file-capable-assistants)。默认的 `collect` 允许在手动回信后再追加一封。若要等文件最多 30 秒，用 [`--wait 30`](docs/adapters.md#when-should-a-job-check-for-a-reply-again) 也能防止重复答复。只有 `reply_pending` 表示可以在截止时间内稍后重查。遇到 `reply_timeout` 或 `reply_already_recorded` 就停止，按原信[核对该角色的回信编号](docs/protocol.md#which-replies-did-my-role-send)。等待不会唤醒助手或代替写入授权。
 

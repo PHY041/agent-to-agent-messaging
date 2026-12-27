@@ -189,7 +189,9 @@ If `--watch` times out, [check `stage` and `published_replies`](docs/adapters.md
 | Paired local A2A v1 agents | [Loopback or in-process HTTP](a2a_local.py) | Agent Cards, authenticated SendMessage, direct text replies and replay checks. The [offline converter](a2a_wire.py) also recognizes task states. |
 | Paired Poppy 1.0 text client | [Local HTTPS](poppy_local.py) | Signed-out discovery, Session verification, text conversations, event polling, retry and close. Optional A2A relay. |
 
-**I lost the export result. Can I recover the handoff folder?** Repeat the original `export` command with the same mailbox, room, recipient, message ID and private parent directory. The adapter checks the original folder, question and ticket before returning `already_prepared`. If verification fails, [check for an existing reply](docs/adapters.md#how-do-i-retry-a-file-export) before asking the assistant to do the work again.
+**How do I skip a file handoff if the reviewer already answered?** Use [`export --if-unanswered`](docs/adapters.md#file-capable-assistants). On `reply_already_recorded`, no new folder is created. [Check the reviewer's reply IDs](docs/protocol.md#which-replies-did-my-role-send) before requesting more work.
+
+**Lost the export result?** [Repeat the same command](docs/adapters.md#how-do-i-retry-a-file-export) with the same private parent directory. Even after a reply, `already_prepared` returns the verified original folder for recovery. Check for an existing answer before handing it off again.
 
 **Can I check a file reply once without adding a second answer?** After inspecting `reply.json`, add [`--if-unanswered`](docs/adapters.md#file-capable-assistants) to the `collect` command. Plain `collect` allows a separate file answer after a manual reply. To wait up to 30 seconds with the same protection, use [`--wait 30`](docs/adapters.md#when-should-a-job-check-for-a-reply-again). Only `reply_pending` signals that a job can check again within its deadline. On `reply_timeout` or `reply_already_recorded`, stop and [check the recipient's reply IDs](docs/protocol.md#which-replies-did-my-role-send).
 
