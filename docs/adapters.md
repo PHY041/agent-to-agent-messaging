@@ -385,6 +385,22 @@ python -B -m unittest tests.test_poppy_local.LocalTests.test_deliver_earlier_req
 python -B -m unittest tests.test_a2a_mail.MailPairTests.test_reconnect_reads_only_the_selected_question_and_its_reply
 ```
 
+## Try a file handoff in one command
+
+Run from the repository root with Python 3.10+ and its standard library. The demo uses synthetic messages in a temporary mailbox and folder. It launches no assistant or model and accepts neither `--db` nor `--history`.
+
+```sh
+python3 link.py demo --file
+```
+
+The planner exports question 1 for the reviewer. The demo copies the ticket from `question.json` into a simulated `reply.json`, runs `collect --if-unanswered` and discards the successful result. It [recovers reply 2 with `status`](#did-the-mailbox-save-my-file-reply), collects the same file again and independently checks the planner's inbox by the original question key.
+
+```json
+{"scope":"temporary","message_id":1,"file_key_reply_id":2,"reply_to":1,"retry":"deduplicated","duplicate_replies":0}
+```
+
+`reply_to` matches `message_id` and the planner received one answer. Add `--explain` for English or `--explain zh` for Chinese. If stderr reports `file_demo_failed`, read `stage` to see where the check stopped.
+
 ## File-capable assistants
 
 Use a fresh, private parent directory on the same computer. In the new `launch` room created above, send one question and export its text plus a random correlation ticket. Replace `1` with the returned ID if the database already contains mail. Give `file_drop.py` one `--db` path. Repeating that option stops `export`, `collect` and `status` with exit status 2 before accessing either mailbox.

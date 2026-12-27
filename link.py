@@ -159,11 +159,16 @@ def cli():
     demo = commands.add_parser(
         "demo", allow_abbrev=False, help="Recover a handoff in disposable CLI processes"
     )
-    demo.add_argument(
+    example = demo.add_mutually_exclusive_group()
+    example.add_argument(
         "--history",
         type=int,
-        default=0,
         help="Add 0-500 previously acknowledged replies",
+    )
+    example.add_argument(
+        "--file",
+        action="store_true",
+        help="Recover a lost file reply receipt and verify a retry without an SDK.",
     )
     commands.add_parser(
         "discover", help="Find installation markers without launching clients"
@@ -246,7 +251,7 @@ def cli():
             nargs="?",
             choices=("en", "zh"),
             const="en",
-            help="Show who still owes a reply in English (en) or Chinese (zh). "
+            help="Explain the result in English (en) or Chinese (zh). "
             "Omit this option for JSON.",
         )
     for action, help_text in (
@@ -1150,10 +1155,20 @@ def main(argv=None):
     if args.action in ("demo", "discover", "check"):
         if args.db is not None:
             parser.error(f"{args.action} does not accept --db")
-        if args.action == "demo":
+        if args.action == "demo" and args.file:
+            from file_demo import FileDemoFailed, explain_file_demo, run_file_demo
+
+            try:
+                result = run_file_demo()
+            except FileDemoFailed as exc:
+                raise CliError(exc.report) from None
+            if args.explain:
+                print(explain_file_demo(result, args.explain))
+                return
+        elif args.action == "demo":
             from handoff_demo import explain_demo, run_demo
 
-            result = run_demo(args.history)
+            result = run_demo(args.history or 0)
             if args.explain:
                 print(explain_demo(result, args.explain))
                 return

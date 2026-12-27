@@ -22,6 +22,14 @@ The planner asks two roles to review a draft, then exits. The reviewer submits a
 
 For scripts, run `python3 link.py demo` to get JSON. The demo includes a separate read of reply 2. The [plain-text view](docs/handoff.md#who-still-owes-a-reply) shows IDs, roles and delivery states without the reply text. [Compare output sizes](docs/handoff.md#does-selective-reading-always-return-fewer-bytes) or [try your own room](#try-a-round-trip-without-a-model-or-account).
 
+**Lost the receipt for a file reply?** The [file handoff demo](docs/adapters.md#try-a-file-handoff-in-one-command) recovers reply 2, collects the same file again and checks that the sender received just one answer to question 1.
+
+```sh
+python3 link.py demo --file --explain
+```
+
+For JSON, run `python3 link.py demo --file`. Expect `reply_to` to be 1 and `duplicate_replies` to be 0.
+
 For a large review, [continue with `next_cursor`](docs/handoff.md#page-through-outstanding-work) to see the remaining recipients, even when one question spans several pages. Start again without a cursor to see new arrivals.
 
 For a local assistant, [configure MCP tools](docs/adapters.md#generate-client-settings). For two service protocols, try the [Poppy to A2A example](#send-a-poppy-question-to-an-a2a-peer). Use a private directory on one trusted OS account. Anyone who can open the database can read its contents.

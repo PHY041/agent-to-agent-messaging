@@ -1,0 +1,129 @@
+"""Exercise file recovery in a disposable room without an assistant or SDK."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import file_demo
+from mail_check import isolated_env, isolated_mailbox
+
+
+class FileDemoTest(unittest.TestCase):
+    def cli(self, *args):
+        script = Path(__file__).resolve().parents[1] / "link.py"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            marker = root / "demo.db"
+            marker.write_bytes(b"untouched")
+            result = subprocess.run(
+                [sys.executable, "-B", "-S", "-X", "utf8", script, *args],
+                cwd=root,
+                env=isolated_env(root),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                encoding="utf8",
+                timeout=25,
+            )
+            self.assertEqual(list(root.iterdir()), [marker])
+            self.assertEqual(marker.read_bytes(), b"untouched")
+            self.assertNotIn(str(root), result.stdout + result.stderr)
+            return result
+
+    def test_disposable_round_trip_without_site_packages(self):
+        result = self.cli("demo", "--file")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            dict(
+                scope="temporary",
+                message_id=1,
+                file_key_reply_id=2,
+                reply_to=1,
+                retry="deduplicated",
+                duplicate_replies=0,
+            ),
+        )
+
+    def test_explain_reports_ids_and_duplicate_count_in_both_languages(self):
+        for args, word in (([], "duplicate"), (["zh"], "重复")):
+            with self.subTest(args=args):
+                result = self.cli("demo", "--file", "--explain", *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(result.stderr)
+                for marker in ("#1", "#2", "0", word):
+                    self.assertIn(marker, result.stdout.lower())
+                self.assertNotRegex(result.stdout, r"pipyard-|file:1|[a-f0-9]{24}")
+                self.assertNotIn("Can we publish the draft?", result.stdout)
+                self.assertNotIn("Please verify the totals.", result.stdout)
+
+    def test_rejects_caller_mail_and_history(self):
+        for args in (
+            ("--db", "demo.db", "demo", "--file"),
+            ("demo", "--file", "--history", "0"),
+            ("demo", "--history", "1", "--file"),
+        ):
+            with self.subTest(args=args):
+                result = self.cli(*args)
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse(result.stdout)
+
+    def assert_failed(self, stage):
+        with self.assertRaises(file_demo.FileDemoFailed) as caught:
+            file_demo.run_file_demo()
+        report = caught.exception.report
+        self.assertEqual(set(report), {"code", "stage", "error", "hint"})
+        self.assertEqual(report["code"], "file_demo_failed")
+        self.assertEqual(report["stage"], stage)
+        self.assertNotIn("private-marker", json.dumps(report))
+
+    def test_requires_matching_receipt_and_deduplicated_retry(self):
+        adapter = file_demo._adapter
+
+        def changed(root, action, mid, folder=None, *, discard=False):
+            if stage == "collect" and action == "collect" and discard:
+                raise subprocess.CalledProcessError(1, ["private-marker"])
+            result = adapter(root, action, mid, folder, discard=discard)
+            if stage == "status" and action == "status":
+                return dict(result, file_key_reply_id=None)
+            if stage == "retry" and action == "collect" and not discard:
+                return dict(result, duplicate=False)
+            return result
+
+        for stage in ("collect", "status", "retry"):
+            with self.subTest(stage=stage), patch("file_demo._adapter", changed):
+                self.assert_failed(stage)
+
+    def test_sender_must_receive_one_reply_to_the_original(self):
+        def changed_inbox(root):
+            local = isolated_mailbox(root)
+
+            def mail(action, *args, **kwargs):
+                if action == "inbox" and duplicate:
+                    local(
+                        "reply",
+                        "demo",
+                        "1",
+                        "--as",
+                        "reviewer",
+                        "--key",
+                        "another",
+                        body="Please verify the totals.",
+                    )
+                result = local(action, *args, **kwargs)
+                if action == "inbox" and not duplicate:
+                    result["messages"][0]["reply_to"] = "private-marker"
+                return result
+
+            return mail
+
+        for duplicate in (True, False):
+            with (
+                self.subTest(duplicate=duplicate),
+                patch("file_demo.isolated_mailbox", changed_inbox),
+            ):
+                self.assert_failed("inbox")
