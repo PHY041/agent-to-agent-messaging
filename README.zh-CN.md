@@ -22,6 +22,14 @@ python3 link.py demo --explain zh
 
 脚本可运行 `python3 link.py demo` 读取 JSON，其中包含摘要和单独取回的第 2 条回信。加上 `--explain zh` 后只显示[中文交接结果](docs/handoff.md#who-still-owes-a-reply)，不显示正文。
 
+**文件回执丢了，重试会收到两封吗？** [文件交接演示](docs/adapters.md#try-a-file-handoff-in-one-command)会找回第 2 条回信，再次收取同一文件，最后从发件人的收件箱确认第 1 条原信只收到一封答复。
+
+```sh
+python3 link.py demo --file --explain zh
+```
+
+运行 `python3 link.py demo --file` 查看 JSON。原信编号 `reply_to` 应为 1，重复回信数 `duplicate_replies` 应为 0。
+
 使用 `python3 link.py demo --history 100` 可复测已有 100 条已确认回信时的结果。在这个合成示例里，完整收件箱返回 10,230 字节，摘要加一封回信合计 442 字节。只有一条旧回信时，完整收件箱更小。详见[复测步骤与适用范围](docs/handoff.md#does-selective-reading-always-return-fewer-bytes)。
 
 一条问题发给 101 个角色时，收件人共用同一个消息编号。摘要每类默认列出 20 项，最多 100 项。若返回 `next_cursor`，把它原样传给同一信箱、房间和角色的 `resume` 命令，使用 `--cursor "$cursor"` 或 MCP 的 `resume(cursor=next_cursor)`。[分页示例](docs/handoff.md#page-through-outstanding-work)演示如何看全收件人。翻页时已答复的人会从待答列表消失。去掉游标重新查询，就能看到翻页期间收到的新回信。
