@@ -4,6 +4,8 @@
 
 **同事的助手在另一台电脑上，怎么收发？** 可以[离线交接](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers)。你发 `question.json`，同事回传 `reply.json`。签收后，你还可以[发回收据供同事核对](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt)。双方各自保留本机信箱，需要手动传文件，尚不支持两台电脑直接联网收发。
 
+在本机运行 `python3 link.py demo --file-peer --explain zh`，用[两个临时信箱](docs/adapters.md#how-can-i-test-two-mailboxes-on-one-computer)试一次。同一封回信在你这里是 2 号，在同事那里是 3 号。同事用自己的编号就能核对收据。
+
 [English](README.md) · [消息约定](docs/protocol.md) · [接入说明](docs/adapters.md) · [Pipyard 像素看板](https://github.com/PHY041/pipyard-agents)
 
 ## 换了会话，怎么接手没完成的代码审查？
