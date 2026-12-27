@@ -284,11 +284,25 @@ Choose either `message_id` or `message_ids`. Omit `details`, `key` and `keys`. A
 
 The read-only `python link.py check` reports `independent_mcp.own_replies` as `advertised` after inspecting the tool schema. With `--reply-only` or `--write`, the check also recovers the stored reply ID after a conflict and reports `verified`. To exercise a file answer followed by a read-only reconnect, run `python -B -m unittest tests.test_mcp.StdioTest.test_status_own_replies_after_a_file_answer_and_reconnect`.
 
+### How do I find sent replies without IDs or keys?
+
+Call `status` with `{"sent_replies":true}` to list your role's replies, newest first. The server fixes the room and role. Read-only access is enough. If you know the question ID, [use `own_replies`](#how-do-i-find-my-own-replies-after-a-restart) to check that question instead.
+
+Reconnect as the reviewer in the [three-question example](protocol.md#how-can-i-recover-several-sent-messages-by-key). Ask for one reply with `{"sent_replies":true,"limit":1}`.
+
+```json
+{"room":"review","role":"reviewer","replies":[{"id":6,"reply_to":1,"recipient":"lead","status":"acknowledged"}],"next_before":6}
+```
+
+The lead acknowledged reply 6. To read its parent, pass the `reply_to` ID to `inbox` with `{"only":1}`. To continue, pass `next_before` to `status` with `{"sent_replies":true,"limit":1,"before":6}`. This returns reply 4 to question 2 and skips the separate note 5.
+
+Only `limit` (1–100, default 20) and `before` go with `sent_replies=true`. The cursor must be a reply ID sent by this role in this room. Each page excludes the cursor and matches the [CLI result](protocol.md#how-do-i-find-replies-i-sent-without-an-id-or-key). Stop when `next_before` is absent. An empty `replies` list means no matching replies on this read. A cursor from another role or an unverified result gives `lookup_unavailable`. Neither outcome authorizes a resend.
+
 ### Can I check what I sent if I lost the message ID?
 
 Reconnect with the same room and sending role, even in read-only mode. Using the [lost ID example](protocol.md#how-can-i-recover-a-lost-message-id), call MCP `status` as the reviewer with `{"key":"check-1"}`. The result includes the reply ID, the original question ID in `reply_to` and each recipient's current status. It omits the text and key. Use `details=true` to include direct replies to that message.
 
-Choose one selector per call from `key`, [`keys`](#how-can-i-recover-several-replies-with-only-retry-keys), `message_id` and `message_ids`. The server supplies the role. Keep the original key in your own workflow state and avoid putting secrets in it.
+Choose one selector per call from `key`, [`keys`](#how-can-i-recover-several-replies-with-only-retry-keys), `message_id`, `message_ids` and [`sent_replies`](#how-do-i-find-sent-replies-without-ids-or-keys). The server supplies the role. Keep the original key in your own workflow state and avoid putting secrets in it.
 
 When a key lookup reports `isError=true`, inspect `structuredContent.code` if present. [Distinguish a completed read with no match from an unavailable mailbox](protocol.md#did-the-lookup-fail-or-is-the-key-missing). Invalid arguments and transport failures may have no structured code. In that case delivery is still unknown. A mailbox that becomes inaccessible during a session produces this result in `structuredContent`.
 
