@@ -387,7 +387,7 @@ python -B -m unittest tests.test_a2a_mail.MailPairTests.test_reconnect_reads_onl
 
 ## File-capable assistants
 
-Use a fresh, private parent directory on the same computer. In the new `launch` room created above, send one question and export its text plus a random correlation ticket. Replace `1` with the returned ID if the database already contains mail. Give `file_drop.py` one `--db` path. Repeating that option stops both `export` and `collect` with exit status 2 before accessing either mailbox.
+Use a fresh, private parent directory on the same computer. In the new `launch` room created above, send one question and export its text plus a random correlation ticket. Replace `1` with the returned ID if the database already contains mail. Give `file_drop.py` one `--db` path. Repeating that option stops `export`, `collect` and `status` with exit status 2 before accessing either mailbox.
 
 ```sh
 printf '%s\n' 'Is the summary ready?' |
@@ -428,6 +428,28 @@ Before requesting another answer, check the sender's mailbox. For the example ab
 
 To reproduce the missing-file and moved-folder cases with a temporary mailbox, run `python3 -B -S -m unittest tests.test_file_drop`.
 
+### Did the mailbox save my file reply?
+
+If you lost the `collect` output or moved the folder, check the exported question before retrying. Use the same mailbox, room, recipient and message ID. Omit the directory and all collection flags.
+
+```sh
+python3 file_drop.py --db "$db" status launch reviewer 1
+```
+
+In this example the mailbox recorded reply 2 under the key `file:1`.
+
+```json
+{"message_id":1,"delivery":"answered","reply_ids":[2],"file_key_reply_id":2}
+```
+
+`delivery` is `pending`, `acknowledged` or `answered`. The ascending `reply_ids` list includes only this role's direct replies to the question. A manual client can reuse the file key, so a match cannot prove which client sent the reply or what it said. If `file_key_reply_id` is `null` but the list has IDs, the role answered without that key.
+
+`status` uses one read-only mailbox snapshot. It reads no message text, ticket or handoff path and never acknowledges or retries. It cannot tell whether a file exists or a write is in progress. Check with the writer before resending, even if the list is empty.
+
+A missing export record, a file key bound to another question for this role or inconsistent records cause exit 1 with empty stdout and `receipt_unavailable` on stderr. Check the original mailbox and export details before proceeding.
+
+Run `python3 -B -S -m unittest tests.test_file_receipt` to reproduce the [receipt checks](../tests/test_file_receipt.py) in a temporary mailbox.
+
 ### When should a job check for a reply again?
 
 By default, `collect` checks once. To collect an expected reply as soon as the file appears, run `python3 file_drop.py --db "$db" collect launch reviewer 1 /exact/returned/folder --wait 30`. Use this only if you have authorized collection without inspecting the file first. Ask the writer to publish the complete JSON in one step. A partial file stops the command.
@@ -446,7 +468,7 @@ On success, `collect` exits with status 0 and prints the reply's `id` and `dupli
 | `reply_not_started` | The guarded write could not start. Stop polling, keep the original files and check for a reply from another writer before trying the same collection again. |
 | `reply_invalid` | Stop. Check that `reply.json` is a regular file with the matching ticket and one nonblank, printable reply of up to 2,000 characters. A directory, a symbolic link or incomplete JSON also fails validation. |
 | `reply_unavailable` | Stop. Check file access and whether the file changed during the read. |
-| `collection_unconfirmed` | Stop. Check the mailbox for a committed answer before considering another attempt. |
+| `collection_unconfirmed` | Stop. [Check the mailbox with `status`](#did-the-mailbox-save-my-file-reply) before considering another attempt. |
 
 Only `reply_pending` signals a later poll. Stop on [export errors](#how-do-i-retry-a-file-export), unknown output or a timeout. Never reissue the question automatically. An answer from another recipient on a group question does not end the wait for this role.
 

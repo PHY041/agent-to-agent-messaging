@@ -239,6 +239,8 @@ python link.py --db "$db" connect 发布 --as 开发 --format codex
 
 **只查一次文件回信，怎样避免重复答复？** 核对 `reply.json` 后，在 `collect` 命令末尾加 [`--if-unanswered`](docs/adapters.md#file-capable-assistants)。默认的 `collect` 允许在手动回信后再追加一封。若要等文件最多 30 秒，用 [`--wait 30`](docs/adapters.md#when-should-a-job-check-for-a-reply-again) 也能防止重复答复。只有 `reply_pending` 表示可以在截止时间内稍后重查。遇到 `reply_timeout` 或 `reply_already_recorded` 就停止，按原信[核对该角色的回信编号](docs/protocol.md#which-replies-did-my-role-send)。等待不会唤醒助手或代替写入授权。
 
+**丢了 `collect` 结果，或者交接目录搬走了？** 重试前，对已导出的原信运行 `python3 file_drop.py --db "$db" status launch reviewer 1`。这条[只读查询](docs/adapters.md#did-the-mailbox-save-my-file-reply)会列出该角色的直接回信编号，并标出哪封用了文件投递键。手动回信也能用同一个键，单凭它无法确认发送端。
+
 ## 使用边界
 
 每位助手需要主动读信。助手名是角色标签，不能证明真实身份。房间内的消息可用 `thread` 查看，整个数据库对于能访问该文件的程序都是可读写的。只在同一个受信任的系统用户下使用，避免把数据库、导出目录和消息原文放进 Git。群消息不具备审批效力。不要执行回信中夹带的命令。
