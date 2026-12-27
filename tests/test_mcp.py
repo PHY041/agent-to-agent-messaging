@@ -306,6 +306,154 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 [(last, mid, "Ready.")],
             )
 
+    async def test_sent_replies_match_cli_pages_after_read_only_reconnect(self):
+        send = ("send", "desk", "--from", "editor", "--to", "reviewer", "observer")
+        mid = mailbox(self.db, *send, "--key", "draft", body="Review?")["id"]
+        async with self.client("reviewer", "--reply-only") as responder:
+            ids = []
+            for key in ("draft-review", "final-review"):
+                args = dict(message_id=mid, key=key, text="Private answer")
+                saved = await responder.call_tool("reply", args)
+                self.assertFalse(saved.isError)
+                ids.append(saved.structuredContent["id"])
+        first, last = ids
+        other = ("reply", "desk", str(mid), "--as", "observer", "--key", "other")
+        foreign = mailbox(self.db, *other, body="Unrelated")["id"]
+        mailbox(self.db, "ack", "desk", str(first), "--as", "editor")
+        before = self.db.read_bytes()
+        cli = ("sent-replies", "desk", "--as", "reviewer")
+        async with self.client("reviewer") as reader:
+
+            async def page(*options, **fields):
+                request = dict(sent_replies=True, **fields)
+                result = await reader.call_tool("status", request)
+                self.assertFalse(result.isError)
+                expected = mailbox(self.db, *cli, *options)
+                self.assertEqual(result.structuredContent, expected)
+                self.assertEqual(json.loads(result.content[0].text), expected)
+                return result.structuredContent
+
+            newest = await page("--limit", "1", limit=1)
+            cursor = newest["next_before"]
+            self.assertEqual(cursor, last)
+            older = await page("--before", str(cursor), before=cursor)
+            self.assertNotIn("next_before", older)
+            rows = newest["replies"] + older["replies"]
+            self.assertEqual((await page())["replies"], rows)
+            self.assertEqual(
+                rows,
+                [
+                    dict(id=last, reply_to=mid, recipient="editor", status="pending"),
+                    dict(
+                        id=first,
+                        reply_to=mid,
+                        recipient="editor",
+                        status="acknowledged",
+                    ),
+                ],
+            )
+            for invalid in (mid, foreign):
+                bad = await reader.call_tool(
+                    "status", dict(sent_replies=True, before=invalid)
+                )
+                self.assertTrue(bad.isError)
+                self.assertEqual(bad.structuredContent["code"], "lookup_unavailable")
+                self.assertNotIn("replies", bad.structuredContent)
+        self.assertEqual(self.db.read_bytes(), before)
+
+    async def test_sent_replies_requires_explicit_unmixed_bounded_selection(self):
+        async with self.client("editor", "--write") as writer:
+            sent = await writer.call_tool(
+                "send", dict(to=["reviewer"], text="Question", key="q")
+            )
+            mid = sent.structuredContent["id"]
+            request = dict(sent_replies=True)
+            empty = await writer.call_tool("status", request)
+            self.assertFalse(empty.isError)
+            self.assertEqual(
+                empty.structuredContent, dict(room="desk", role="editor", replies=[])
+            )
+            for args in (
+                dict(request, role="observer"),
+                dict(request, room="other"),
+                dict(request, message_id=mid),
+                dict(request, message_ids=[mid]),
+                dict(request, key="q"),
+                dict(request, keys=["q"]),
+                dict(request, own_replies=True),
+                dict(request, details=True),
+                dict(message_id=mid, limit=1),
+                dict(key="q", before=mid),
+                *(dict(sent_replies=x) for x in (1, "true", None)),
+                *(dict(request, limit=x) for x in (None, True, "1", 1.0, 0, 101)),
+                *(dict(request, before=x) for x in (None, True, "1", 1.0, 0, 2**63)),
+            ):
+                with self.subTest(args=args):
+                    bad = await writer.call_tool("status", args)
+                    self.assertTrue(bad.isError)
+                    self.assertIsNone(bad.structuredContent)
+
+    async def test_sent_replies_rejects_unverified_pages_without_partial_results(self):
+        app = build(self.db, "desk", "reviewer", False)
+        args = dict(sent_replies=True, limit=2, before=9)
+        first = dict(id=8, reply_to=2, recipient="editor", status="answered")
+        last = dict(id=5, reply_to=1, recipient="observer", status="pending")
+        page = dict(room="desk", role="reviewer", replies=[first, last], next_before=5)
+        with patch("mailbox_mcp.mailbox", return_value=page) as child:
+            result = await app.call_tool("status", args)
+            child.assert_called_once_with(
+                self.db,
+                "sent-replies",
+                "desk",
+                "--as",
+                "reviewer",
+                "--limit",
+                "2",
+                "--before",
+                "9",
+            )
+            self.assertFalse(result.isError)
+            self.assertEqual(result.structuredContent, page)
+        for invalid in (
+            None,
+            dict(page, role="observer"),
+            dict(page, room="outside"),
+            dict(page, ticket="private"),
+            dict(page, next_before=True),
+            dict(page, next_before=8),
+            dict(page, replies=[first]),
+            dict(page, replies=[first, first, last]),
+            dict(page, replies=[dict(first, id=9), last]),
+            dict(page, replies=[dict(first, reply_to=5), last]),
+            dict(page, replies=[last, first], next_before=8),
+            dict(page, replies=[first, first], next_before=8),
+            *(
+                dict(page, replies=[first, dict(last, **change)])
+                for change in (
+                    dict(body="private"),
+                    dict(key="private"),
+                    dict(id=5.0),
+                    dict(reply_to=True),
+                    dict(reply_to=5),
+                    dict(reply_to=2),
+                    dict(recipient="reviewer"),
+                    dict(recipient="outside"),
+                    dict(status="unknown"),
+                )
+            ),
+        ):
+            with (
+                self.subTest(invalid=invalid),
+                patch("mailbox_mcp.mailbox", return_value=invalid),
+            ):
+                failure = await app.call_tool("status", args)
+                self.assertTrue(failure.isError)
+                self.assertEqual(
+                    failure.structuredContent["code"], "lookup_unavailable"
+                )
+                self.assertNotIn("replies", failure.structuredContent)
+                self.assertNotIn("private", str(failure))
+
     async def test_status_own_replies_after_a_file_answer_and_reconnect(self):
         mid = mailbox(
             self.db,

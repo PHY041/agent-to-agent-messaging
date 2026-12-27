@@ -36,7 +36,7 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 | `ack ROOM ID --as ROLE` | Marks that recipient acknowledged. Repeated acknowledgments preserve the current state. |
 | `ack-many ROOM ID [ID ...] --as ROLE` | Acknowledges 1–100 distinct addressed IDs in one transaction. Returns `receipts` in request order, each with the same fields as `ack`. If any ID is invalid, missing, outside the room or addressed only to others, no delivery changes. |
 | `reply ROOM ID --as ROLE --key KEY [--if-unanswered]` | Stores a reply and marks the parent delivery answered in one transaction. Additional replies require fresh keys and omission of the flag. |
-| `sent-replies ROOM --as ROLE [--limit N] [--before ID]` | [Find sent replies without an ID or key](#how-do-i-find-replies-i-sent-without-an-id-or-key). CLI only. Returns reply and parent IDs, recipients and receipts, newest first. |
+| `sent-replies ROOM --as ROLE [--limit N] [--before ID]` | [Find sent replies without an ID or key](#how-do-i-find-replies-i-sent-without-an-id-or-key). Returns reply and parent IDs, recipients and receipts, newest first. |
 | `lookup ROOM --as SENDER --key KEY [--details]` | Finds a sent message or reply by its exact retry key. Returns `id`, `reply_to` and `recipients`. Add `--details` for direct `reply_ids`. No text or key is returned. |
 | `lookup-many ROOM --as SENDER --key KEY [--key KEY ...] [--details]` | Returns one indexed row per key in `statuses`. Use 1–100 distinct keys. [Recover several sent messages](#how-can-i-recover-several-sent-messages-by-key) in one read-only snapshot. |
 | `status ROOM ID [--details] [--as SENDER]` | Returns `id` and a `recipients` object keyed by role. With `--details`, `reply_ids` lists each recipient's direct replies in ID order, excluding unrelated sends and subsequent follow-ups. No bodies are returned. Optional `--as` requires that role to have sent the selected message. [MCP always applies that check for details](adapters.md#how-do-i-recover-a-reply-after-acknowledging-it). |
@@ -148,7 +148,7 @@ On each page, `status` shows the current receipt for the outgoing reply. Here th
 
 Only direct replies sent by this role appear, including replies to replies. The CLI lists the highest reply IDs first. Set `--limit` to 1–100 (default 20). If older replies remain, `next_before` gives the last reply ID on the page. Pass it as `--before` to exclude that ID and continue. The cursor must identify a reply sent by the same role in this room. The final page omits `next_before`.
 
-This read leaves the mailbox unchanged and omits bodies, keys and tickets. Anyone with database access can select a role. A shared role's history cannot identify which client replied.
+For the same result over [MCP `status`](adapters.md#how-do-i-find-sent-replies-without-ids-or-keys), pass `{"sent_replies":true}` as the reviewer. This read leaves the mailbox unchanged and omits bodies, keys and tickets. Anyone with database access can select a role. A shared role's history cannot identify which client replied.
 
 ### Can I read answers using only the retry key?
 

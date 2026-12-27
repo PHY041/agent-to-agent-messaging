@@ -99,7 +99,7 @@ The reviewer's line [opens reply 2](docs/handoff.md#which-id-opens-the-reply). I
 
 The planner can now read the reviewer's answer. It can ask the editor a follow-up without sending a second copy of the original question. [Compare the editor's inbox with the room thread](docs/protocol.md#why-can-a-room-have-new-replies-while-my-inbox-is-empty) to see who received the reply.
 
-**Lost the message IDs and retry key after a restart?** Run `python3 link.py --db "$db" sent-replies launch --as reviewer` to [list replies your role sent](docs/protocol.md#how-do-i-find-replies-i-sent-without-an-id-or-key), newest first. Here, reply 2 points to question 1 via `reply_to`. Its `pending` status means the planner has yet to acknowledge or answer reply 2.
+**Lost the message IDs and retry key after a restart?** As the reviewer, call [MCP `status`](docs/adapters.md#how-do-i-find-sent-replies-without-ids-or-keys) with `{"sent_replies":true}` or run `python3 link.py --db "$db" sent-replies launch --as reviewer`. Both [list replies your role sent](docs/protocol.md#how-do-i-find-replies-i-sent-without-an-id-or-key), newest first. Here, reply 2 points to question 1 via `reply_to`. Its `pending` status means the planner has yet to acknowledge or answer reply 2.
 
 **Did my reply get saved? I only kept the retry key.** Run `python3 link.py --db "$db" lookup launch --as reviewer --key review-1` or call MCP `status` as the reviewer with `{"key":"review-1"}`. In this example, message 2 replies to question 1. [Look it up by key](docs/protocol.md#how-can-i-recover-a-lost-message-id) without regenerating the answer or sending it again.
 

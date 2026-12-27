@@ -133,6 +133,56 @@ def valid_own_reply_batch(data, ids, role):
     return True
 
 
+def valid_sent_replies(page, room, role, members, limit, before):
+    """Return only a bounded page of outgoing receipts for this binding."""
+    if not isinstance(page, dict) or page.keys() - {
+        "room",
+        "role",
+        "replies",
+        "next_before",
+    }:
+        return False
+    if page.get("room") != room or page.get("role") != role:
+        return False
+    rows = page.get("replies")
+    if not isinstance(rows, list) or len(rows) > limit:
+        return False
+    last = before or 2**63
+    parents = {}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {
+            "id",
+            "reply_to",
+            "recipient",
+            "status",
+        }:
+            return False
+        mid, parent, peer = row["id"], row["reply_to"], row["recipient"]
+        # A reply cannot be its own role's incoming question. Several replies
+        # can reference the same parent, always addressed to its original author.
+        if not (
+            type(mid) is int
+            and type(parent) is int
+            and 0 < parent < mid < last
+            and mid not in parents
+            and isinstance(peer, str)
+            and peer != role
+            and peer in members
+            and parents.get(parent, peer) == peer
+            and row["status"] in ("pending", "acknowledged", "answered")
+        ):
+            return False
+        parents[parent] = peer
+        last = mid
+    # Reply 2 already needs parent 1, leaving no room for an older reply.
+    return "next_before" not in page or (
+        len(rows) == limit
+        and type(page["next_before"]) is int
+        and page["next_before"] == last
+        and last > 2
+    )
+
+
 def valid_lookup_batch(data, count, members, role, details):
     """Only return a complete ordered batch of receipts or explicit misses."""
     if not isinstance(data, dict) or set(data) != {"statuses"}:
@@ -331,6 +381,7 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         Omit cursor to refresh. Pass the id of an incoming message or reply
         to inbox(only=id). A reply's reply_to identifies its parent.
         Use inbox(only=[...], pending_replies=true) to recheck saved reply IDs.
+        To recover replies you sent, use status(sent_replies=true).
         """
         extra = [] if cursor is None else [f"--cursor={cursor}"]
         return mailbox(db, "resume", room, "--as", role, "--limit", str(limit), *extra)
@@ -479,8 +530,17 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         key: Key = Field(default_factory=str),
         own_replies: StrictBool = False,
         keys: Keys = Field(default_factory=list),
+        sent_replies: StrictBool = False,
+        # Reserve zero for omission. An explicit null must not restart paging.
+        limit: Limit = Field(default_factory=int),
+        before: MessageID = Field(default_factory=int),
     ) -> Annotated[CallToolResult, dict[str, Any]]:
-        """Choose exactly one of message_id, message_ids, key or keys.
+        """Choose one of message_id, message_ids, key, keys or sent_replies=true.
+
+        Lost both IDs and keys? Set sent_replies=true to list your replies
+        newest first with id, reply_to, recipient and delivery status. Only
+        this mode accepts limit (1-100, default 20) and before. Pass next_before
+        as before for older replies. Read a parent with inbox(only=reply_to).
 
         A key recovers your sent message ID, reply_to and receipts without text.
         lookup_not_found means no match in this snapshot. On lookup_unavailable,
@@ -500,11 +560,35 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
             message_ids is not None,
             bool(key),
             bool(keys),
+            sent_replies,
         )
         if sum(selectors) != 1:
             raise ValueError(
-                "Choose exactly one of message_id, message_ids, key or keys."
+                "Choose one of message_id, message_ids, key, keys or sent_replies=true."
             )
+        if sent_replies:
+            if own_replies or details:
+                raise ValueError("Omit own_replies and details with sent_replies.")
+            page_size = limit or 20
+            cursor = ("--before", str(before)) if before else ()
+            try:
+                page = mailbox(
+                    db,
+                    "sent-replies",
+                    room,
+                    "--as",
+                    role,
+                    "--limit",
+                    str(page_size),
+                    *cursor,
+                )
+            except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+                return lookup_error()
+            if not valid_sent_replies(page, room, role, members, page_size, before):
+                return lookup_error()
+            return tool_result(page)
+        if limit or before:
+            raise ValueError("Use limit and before only with sent_replies=true.")
         extra = ("--details",) if details else ()
         if own_replies:
             if key or keys or details:
