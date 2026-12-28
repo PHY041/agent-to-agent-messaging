@@ -45,11 +45,23 @@ pin = pin_exchange(*route, ticket, generation=original_generation)
 result = resume_exchange(*route, pin, saved, generation=current_generation)
 ```
 
-Resume only when that row is complete. The adapter checks the binding inside the mailbox write transaction. Replaying the same completed record returns the original local IDs and preserves acknowledgements. On a missing pin, disabled history, eviction or mismatch, stop and review the original delivery. Do not recreate the pin from the answer or submit the question again.
+Resume only when that row is complete. The adapter checks the binding inside the transaction that returns the result. Replaying the same completed record returns the original local IDs and preserves acknowledgements. On a missing pin, disabled history, eviction or mismatch, stop and review the original delivery. Do not recreate the pin from the answer or submit the question again.
 
 The host must supply a current, opted-in snapshot. The adapter does not poll Pipyard, turn on history or coordinate a transaction across the two stores. A pin cannot import a response that never reached history. Keep using `save_exchange` for a completed pair when you already have both original records. That call does not check the history generation or pin the route.
 
 Pausing and re-enabling history changes the generation even if an old entry survives. Moving or restoring the mailbox can change its path or file identity. Keep the mailbox stable during import. The pin assumes a trusted local store and cannot authenticate a peer or recover a deleted answer. The demo round-trips a synthetic pin in a temporary directory. It never reads real history.
+
+### Can I recover a lost import result while the mailbox is busy?
+
+Retry the same local import with the original records. Both `resume_exchange` and `save_exchange` check the question and reply keys in one read-only snapshot. If both messages are already committed, the adapter checks their text, roles, delivery state and parent before returning the original IDs with `duplicate=True`. A later follow-up stays separate. Nothing is sent to the reviewer.
+
+A partial pair, a mismatch or a failed lookup stops the import. If both keys are absent, the adapter closes the snapshot and checks the keys again inside the write transaction. This handles another host committing the same pair in between.
+
+To reproduce the lost-result case, run this test from the checkout. It keeps an unrelated SQLite write open in the same mailbox while recovering an acknowledged reply. An exclusive lock can still block reads, and a first import still needs a writer.
+
+```sh
+python3 -B -S -m unittest tests.test_pipyard_mail.SavedReviewTest.test_replay_recovers_receipt_during_an_unrelated_write
+```
 
 ### How do I keep two pending reviews separate?
 

@@ -8,7 +8,17 @@ from pathlib import Path
 import re
 import stat
 
-from link import check_address, handle, mailbox_transaction, name, require
+from file_drop import valid_lookup
+from link import (
+    LOOKUP_NOT_FOUND,
+    CliError,
+    check_address,
+    handle,
+    mailbox_transaction,
+    name,
+    read_snapshot,
+    require,
+)
 from poppy_files import check_directory, private_directory, publish_at, read_at
 
 _RECEIPTS = {
@@ -205,6 +215,24 @@ def save_exchange(
     return _import_pair(db, room, sender, reviewer, ticket, saved["reply"])
 
 
+def _receipt(conn, message, recipient):
+    lookup = Namespace(
+        action="lookup",
+        room=message.room,
+        role=message.role,
+        key=message.key,
+        details=False,
+    )
+    try:
+        row = handle(conn, lookup)
+    except CliError as exc:
+        if exc.report != LOOKUP_NOT_FOUND:
+            raise
+        return None
+    require(valid_lookup(row, [recipient], details=False), "Invalid saved receipt")
+    return row
+
+
 def _import_pair(db, room, sender, reviewer, ticket, text, pin=None, generation=None):
     # Independent keys catch a reused entry on another send, or a new entry
     # substituted for an existing delivery. Keep the original room and roles.
@@ -225,10 +253,9 @@ def _import_pair(db, room, sender, reviewer, ticket, text, pin=None, generation=
         key=_key("answer", ticket["key"]),
         if_unanswered=True,
     )
-    # No reader can see a pending question during import. A conflicting or
-    # partial replay rolls back both writes, including the delivery transition.
-    with mailbox_transaction(question) as conn:
-        # A restore can replace the file at the same path before the writer opens.
+
+    def apply_pair(conn):
+        # Check the binding inside the transaction used for the result.
         if pin is not None:
             expected = _pin(db, room, sender, reviewer, ticket, generation)
             require(
@@ -241,6 +268,37 @@ def _import_pair(db, room, sender, reviewer, ticket, text, pin=None, generation=
         return dict(
             question_id=sent["id"], reply_id=reply["id"], duplicate=reply["duplicate"]
         )
+
+    # A lost result shouldn't queue behind an unrelated writer. Only replay
+    # two committed keys. The normal handlers still verify both bodies and routes.
+    require(db.is_file(), "Create the room database first")
+    original = db.lstat()
+    with read_snapshot(db) as conn:
+        sent = _receipt(conn, question, reviewer)
+        reply = _receipt(conn, answer, sender)
+        if sent is not None or reply is not None:
+            require(
+                sent is not None
+                and reply is not None
+                and sent["reply_to"] is None
+                and sent["recipients"][reviewer] == "answered"
+                and reply["reply_to"] == sent["id"],
+                "Incomplete or inconsistent saved exchange",
+            )
+            result = apply_pair(conn)
+            require(
+                result
+                == dict(question_id=sent["id"], reply_id=reply["id"], duplicate=True),
+                "Expected the recorded exchange",
+            )
+            require(os.path.samestat(original, db.lstat()), "Mailbox changed")
+            return result
+
+    # Close the snapshot before taking the write lock. Another host may
+    # have imported this pair in the meantime. Check the pin and keys again.
+    with mailbox_transaction(question) as conn:
+        require(os.path.samestat(original, db.lstat()), "Mailbox changed")
+        return apply_pair(conn)
 
 
 def demo(*, checkpoints=False):

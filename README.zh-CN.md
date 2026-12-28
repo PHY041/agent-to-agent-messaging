@@ -20,7 +20,7 @@ python3 bench_recovery.py
 
 ## 如何交接一次审阅？
 
-**等 Pipyard 回复时程序退出了，重启后还能接回原来的审阅吗？** 本机程序可[在等待前保存一条私有记录](docs/handoff.md#what-if-the-host-exits-before-importing-the-answer)，重启后核对原投递，再导入对应问答。用 `python3 pipyard_mail.py` 演练两次同文提问和不同回执，无需模型或看板。
+**等 Pipyard 回复时程序退出了，重启后还能接回原来的审阅吗？** 本机程序可[在等待前保存一条私有记录](docs/handoff.md#what-if-the-host-exits-before-importing-the-answer)，重启后核对并导入对应问答。如果问答已入库但程序没收到结果，可以[只读查回原编号，保留签收状态](docs/handoff.md#can-i-recover-a-lost-import-result-while-the-mailbox-is-busy)。用 `python3 pipyard_mail.py` 演练两次同文提问和不同回执，无需模型或看板。
 
 **同一位助手有两条审阅待导入？** 在 macOS 或 Linux 上运行 `python3 pipyard_mail.py --checkpoints`，演练[按各自的本机编号找回两次投递](docs/handoff.md#how-do-i-keep-two-pending-reviews-separate)。即使两次问答完全相同，第二次误用第一次的编号也不会覆盖原记录。
 
