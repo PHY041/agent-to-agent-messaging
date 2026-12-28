@@ -1,12 +1,15 @@
 """Copy one completed Pipyard exchange from a trusted local host. No discovery or sends."""
 
-from argparse import Namespace
+from argparse import ArgumentParser, Namespace
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
+import stat
 
 from link import check_address, handle, mailbox_transaction, name, require
+from poppy_files import check_directory, private_directory, publish_at, read_at
 
 _RECEIPTS = {
     "worker": r"[a-f0-9]{32}",
@@ -91,6 +94,75 @@ def _pin(db, room, sender, reviewer, ticket, generation):
     return dict(key=ticket["key"], binding=binding)
 
 
+def _pin_file(operation):
+    require(
+        type(operation) is str
+        and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", operation),
+        "Use a stable local operation ID",
+    )
+    digest = sha256(operation.encode("ascii")).hexdigest()
+    return f"pipyard-pin-{digest}.json"
+
+
+def _checkpoint(operation, pin):
+    pin = _record(pin, {"key", "binding"})
+    require(
+        re.fullmatch(r"[a-f0-9]{32}", pin["key"])
+        and re.fullmatch(r"pipyard:pin:v1:[a-f0-9]{64}", pin["binding"]),
+        "Invalid Pipyard pin",
+    )
+    # Catch a complete record accidentally copied under another operation.
+    check = _key("checkpoint:v1", operation, pin["key"], pin["binding"])
+    return dict(pin, check=check)
+
+
+def _read_pin(directory, filename, operation):
+    info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+    require(
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.getuid()
+        and not info.st_mode & 0o077,
+        "Expected a private pin file",
+    )
+    data = _record(read_at(directory, filename), {"key", "binding", "check"})
+    pin = dict(key=data["key"], binding=data["binding"])
+    require(data == _checkpoint(operation, pin), "Pin does not match this operation")
+    return pin
+
+
+def save_pin(folder: Path, operation: str, pin: dict) -> str:
+    """Publish one private POSIX checkpoint. Never replace a previous delivery."""
+    filename = _pin_file(operation)
+    data = _checkpoint(operation, pin)
+    with private_directory(folder) as directory:
+        try:
+            publish_at(
+                directory,
+                filename,
+                data,
+                before_link=lambda: check_directory(folder, directory),
+            )
+        except FileExistsError:
+            existing = _read_pin(directory, filename, operation)
+            require(
+                data == _checkpoint(operation, existing),
+                "Operation already belongs to another delivery",
+            )
+            check_directory(folder, directory)
+            return "already_saved"
+        check_directory(folder, directory)
+        return "saved"
+
+
+def load_pin(folder: Path, operation: str) -> dict:
+    """Read the selected checkpoint only. Never choose a newer delivery."""
+    filename = _pin_file(operation)
+    with private_directory(folder) as directory:
+        pin = _read_pin(directory, filename, operation)
+        check_directory(folder, directory)
+        return pin
+
+
 def resume_exchange(
     db: Path,
     room: str,
@@ -171,7 +243,7 @@ def _import_pair(db, room, sender, reviewer, ticket, text, pin=None, generation=
         )
 
 
-def demo():
+def demo(*, checkpoints=False):
     """Recover the first of two identical reviews without loading a user profile."""
     from tempfile import TemporaryDirectory
 
@@ -190,19 +262,23 @@ def demo():
         )
         address = (root / "demo.db", "review", "lead", "reviewer")
         generation = "e" * 32
-        pin = pin_exchange(*address, ticket, generation=generation)
-        # Simulate private storage by the host. No reply exists at pin time.
-        checkpoint = root / "delivery.json"
-        checkpoint.write_text(json.dumps(pin), encoding="utf-8")
-        saved = dict(ticket, status="answered", reply="45 is valid. Use >=.")
-        first = resume_exchange(
-            *address,
-            json.loads(checkpoint.read_text(encoding="utf-8")),
-            saved,
-            generation=generation,
-        )
         other = dict(ticket, receipt="c" * 32, key="d" * 32)
-        second = save_exchange(*address, other, dict(saved, **other))
+        pin = pin_exchange(*address, ticket, generation=generation)
+        next_pin = pin_exchange(*address, other, generation=generation)
+        if checkpoints:
+            save_pin(root, "review-1", pin)
+            save_pin(root, "review-2", next_pin)
+            # A new host can select either operation even when both texts match.
+            next_pin = load_pin(root, "review-2")
+            pin = load_pin(root, "review-1")
+        else:
+            # Simulate storage by a host without requiring hard links.
+            pin, next_pin = json.loads(json.dumps([pin, next_pin]))
+        saved = dict(ticket, status="answered", reply="45 is valid. Use >=.")
+        first = resume_exchange(*address, pin, saved, generation=generation)
+        second = resume_exchange(
+            *address, next_pin, dict(saved, **other), generation=generation
+        )
         recovered = resume_exchange(*address, pin, saved, generation=generation)
         require(
             recovered == dict(first, duplicate=True), "Could not recover first review"
@@ -212,4 +288,19 @@ def demo():
 
 
 if __name__ == "__main__":
-    print(json.dumps(demo()))
+    parser = ArgumentParser(description="Recover two synthetic Pipyard reviews.")
+    parser.add_argument(
+        "--checkpoints",
+        action="store_true",
+        help="Use private, separate operation files in a temporary POSIX folder.",
+    )
+    args = parser.parse_args()
+    try:
+        print(json.dumps(demo(checkpoints=args.checkpoints)))
+    except (OSError, ValueError):
+        if not args.checkpoints:
+            raise
+        parser.exit(
+            1,
+            "Could not verify checkpoints. Check private POSIX storage and hard links.\n",
+        )

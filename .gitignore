@@ -30,4 +30,5 @@ muse-[12].json
 events-[12].json
 receipt.json
 pipyard-*/
+pipyard-pin-*.json
 .DS_Store
