@@ -32,7 +32,7 @@ Before sending a question, run `python3 link.py check-folder PATH` to [test hard
 Lost the reply ID after a restart? Omit `--reply-id` for these read-only checks.
 
 - **Reviewer** · Before packing, use [`pack-status`](docs/adapters.md#how-can-i-recover-the-reviewers-reply-id-before-packing) to find your reply to the imported question. Later, [`verify --wait 30`](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt) checks the receipt.
-- **Sender** · After acknowledging or answering the reply, use [`receipt-status`](docs/adapters.md#how-can-i-recover-the-senders-reply-id-from-the-export-folder) to recover both local IDs from the export folder.
+- **Sender** · Use [`collect-status`](docs/adapters.md#did-i-already-collect-the-reply) on the original export folder to see whether the reply is waiting, staged, pending in your inbox or handled. After acknowledging or answering it, check [`receipt-status`](docs/adapters.md#how-can-i-recover-the-senders-reply-id-from-the-export-folder) before preparing a receipt.
 
 [Messaging contract](docs/protocol.md) · [Connect a tool](docs/adapters.md) · [Pipyard dashboard](https://github.com/PHY041/pipyard-agents)
 

@@ -54,7 +54,7 @@ class FilePeerTest(unittest.TestCase):
     def command(self, action, rid=None, reviewer=None, *, options=(), rejected=None):
         script = Path(__file__).resolve().parents[1] / "file_peer.py"
         cmd = [sys.executable, "-B", "-S", "-X", "utf8", script]
-        if action in ("stage-reply", "receipt", "receipt-status"):
+        if action in ("stage-reply", "collect-status", "receipt", "receipt-status"):
             home = self.address[0].parent
             cmd.extend(["--db", self.address[0]])
             cmd.extend([action, "launch", "planner", reviewer or "reviewer", self.box])
@@ -120,6 +120,9 @@ class FilePeerTest(unittest.TestCase):
         self.assertEqual(snapshot(), before)
         return result
 
+    def collect_status(self, **kwargs):
+        return self.read_status("collect-status", self.address[0], self.box, **kwargs)
+
     def receipt_status(self, *, rejected=None):
         return self.read_status(
             "receipt-status", self.address[0], self.box, rejected=rejected
@@ -141,6 +144,51 @@ class FilePeerTest(unittest.TestCase):
             "manual",
             body=read_file(self.reply)["reply"],
         )["id"]
+
+    def test_collect_status_tracks_handoff_without_mutating_files_or_mailbox(self):
+        parent = self.address[-1]
+        self.assertEqual(self.collect_status(), dict(reply_to=parent, status="waiting"))
+        local = self.answer(self.local_id, "private-value")
+        self.command("pack", local)
+        self.command("stage-reply", options=("--from-file", self.reply))
+        self.assertEqual(self.collect_status(), dict(reply_to=parent, status="staged"))
+        saved = exchange(*self.address, self.box, "collect", if_unanswered=True)["id"]
+        self.assertNotEqual(saved, local)
+        expected = dict(id=saved, reply_to=parent, status="pending")
+        self.assertEqual(self.collect_status(), expected)
+        self.receipt_status(rejected="receipt")
+        self.sender("ack", "launch", str(saved), "--as", "planner")
+        handled = dict(expected, status="handled")
+        self.assertEqual(self.collect_status(), handled)
+        self.command("receipt", saved)
+        self.assertEqual(self.collect_status(), handled)
+
+    def test_collect_status_requires_original_export_and_no_transfer_options(self):
+        for options in (
+            ("--reply-id", "2"),
+            ("--wait", "1"),
+            ("--from-file", self.note),
+        ):
+            self.collect_status(options=options, rejected="usage")
+        self.collect_status(reviewer="observer", rejected="collection")
+        with patch.object(self, "box", self.folder):
+            self.collect_status(rejected="collection")
+        packed = dict(ticket="other", reply="private-value")
+        (self.box / "reply.json").write_text(json.dumps(packed), encoding="utf8")
+        self.collect_status(rejected="collection")
+
+    def test_collect_status_rejects_premature_receipt_and_lost_or_changed_reply(self):
+        self.collect_answer()
+        data = file_peer._receipt_data(read_file(self.note), read_file(self.reply))
+        self.receipt.write_text(json.dumps(data), encoding="utf8")
+        self.collect_status(rejected="collection")
+        self.receipt.unlink()
+        reply = self.box / "reply.json"
+        changed = dict(read_file(reply), reply="private-value")
+        reply.write_text(json.dumps(changed), encoding="utf8")
+        self.collect_status(rejected="collection")
+        reply.unlink()
+        self.collect_status(rejected="collection")
 
     def test_receipt_status_recovers_sender_ids_without_writing(self):
         saved, _ = self.collect_answer()
@@ -168,6 +216,7 @@ class FilePeerTest(unittest.TestCase):
         manual = self.manual_reply()
         self.sender("ack", "launch", str(manual), "--as", "planner")
         self.receipt_status(rejected="receipt")
+        self.collect_status(rejected="collection")
 
     def test_receipt_status_requires_original_export_and_unchanged_files(self):
         saved, _ = self.collect_answer()
@@ -388,6 +437,7 @@ class FilePeerTest(unittest.TestCase):
             body="Thank you.",
         )
         self.assertEqual(self.receipt_status()["id"], saved)
+        self.assertEqual(self.collect_status()["status"], "handled")
         self.assertEqual(self.command("receipt", saved)["status"], "prepared")
         shutil.copyfile(self.receipt, self.returned)
         self.assertEqual(self.command("verify", local)["status"], "matched")
