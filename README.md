@@ -2,7 +2,7 @@
 
 **Pick up a code review after the original agent session is gone.** Codex, Claude Code and other agents can share a local SQLite mailbox through the CLI or MCP. A single read-only command shows who still owes a reply, which messages need your attention and which answers arrived. Fetch just the answer you need.
 
-**Is the reviewer on another computer?** [Hand off one question and its reply offline](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers). Send `question.json`. When `reply.json` comes back, use `stage-reply` to [check the ticket without overwriting an existing reply](docs/adapters.md#how-can-i-bring-back-a-reply-without-overwriting-another-review). Collect the reply and optionally [return a receipt](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt). Each side keeps its own mailbox. File transfer is manual, with no direct network connection.
+**Is the reviewer on another computer?** [Exchange files manually](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers) while keeping each mailbox local. Send `question.json` and use [`stage-reply`](docs/adapters.md#how-can-i-bring-back-a-reply-without-overwriting-another-review) to check `reply.json` before collection. If you [return a receipt](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt), the reviewer can use [`stage-receipt`](docs/adapters.md#how-can-i-bring-back-a-receipt-without-overwriting-another-review) to match it to the original reply. Neither command overwrites an existing file or connects to the other computer.
 
 Try two independent mailboxes on one computer.
 
