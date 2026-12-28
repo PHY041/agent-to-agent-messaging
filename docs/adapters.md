@@ -856,7 +856,7 @@ On macOS and Linux, use the same private local mailbox path and pairing for ever
 | --- | --- |
 | The first worker saves a reply and releases its lock | Check both receipts and return the saved reply. Changed text fails the original send check. |
 | The lock stays busy for four seconds | Stop without calling the skill. Retry with the same request ID, context and text. |
-| The first worker exits before saving a reply | Acquire the released lock, verify the pending question and run the skill again. |
+| The first worker exits after saving the question but before saving a reply | By default, verify the pending question and run the pure skill again. To stop for review, [disable retries of unanswered questions](#how-do-i-stop-an-a2a-retry-from-running-the-skill-again). |
 
 The OS releases the lock on exit. A retry can reuse the empty directory after a crash and removes it on completion. Keep skills free of external side effects. A worker can exit after performing an action and before recording its result.
 
@@ -866,6 +866,34 @@ These offline tests start a second Python process, pause it inside a skill and v
 python -B -m unittest \
   tests.test_a2a_mail.MailPairTests.test_second_process_rechecks_storage_without_blocking_other_questions \
   tests.test_a2a_mail.MailPairTests.test_busy_worker_times_out_and_recovers_after_abrupt_exit
+```
+
+### How do I stop an A2A retry from running the skill again?
+
+One stored reply can hide two computations. A worker can finish its calculation and exit before saving the answer. If repeating the work is costly, set `retry_unanswered=False` on every receiving [`MailPair`](../a2a_mail.py) for the route, including after a restart.
+
+```python
+from a2a_mail import MailPair, SkillOutcomeUnknown
+
+receiver = MailPair(
+    db, room, role, peer, scope,
+    incoming_context=incoming_context,
+    retry_unanswered=False,
+)
+```
+
+Call `receiver.receive(message, skill)` as usual. A new request runs the skill. A retry with a verified reply returns that answer. If the same question is already pending or acknowledged with no reply, the local call raises `SkillOutcomeUnknown` before invoking the skill. An unrelated reply or a conflicting request still fails validation.
+
+Catch `SkillOutcomeUnknown` in the receiving application and check the original attempt. Keep the request ID and pairing. Use `receiver.stored_answer(message)` to check again without running the skill. A result of `None` leaves the outcome unresolved, even if the worker exited before the skill started. The loopback service returns a generic error to the remote caller.
+
+This is a local Python setting. Every worker must apply it to the same mailbox. A new request ID can start new work. External actions still need their own deduplication and reconciliation. The default `True` keeps pure skills retryable.
+
+Run the offline checks with the [A2A dependencies](../requirements-a2a.txt).
+
+```sh
+python -B -m unittest \
+  tests.test_a2a_mail.MailPairTests.test_guarded_retry_stops_after_skill_runs_without_a_saved_answer \
+  tests.test_a2a_mail.MailPairTests.test_overlapping_retry_waits_for_storage_and_recovers_a_lost_result
 ```
 
 ### How can I measure a burst of A2A retries?
@@ -889,7 +917,7 @@ After the active call ends, a retry runs the same CLI `send` with its original k
 | What the receiver finds | What happens on retry |
 | --- | --- |
 | The answer key identifies the question's only direct reply and both delivery records agree | Fetch that reply by ID, verify the envelope and return the saved text. |
-| No matching answer key, no direct reply and the original delivery is pending or acknowledged | Run the pure skill and save its answer only if that role still owes a reply. |
+| No matching answer key, no direct reply and the original delivery is pending or acknowledged | By default, run the pure skill and save its answer only if that role still owes a reply. With `retry_unanswered=False`, stop on a repeated request. |
 | A local reply under another key, multiple replies, a different parent or an unavailable lookup | Stop before reading any answer body or rerunning the skill. |
 
 All four reads for a saved reply see the same committed state. A reply committed during those reads becomes visible on the next attempt. The receiver closes the snapshot before running a skill or writing a reply. Anyone with direct write access to the mailbox can choose a reserved key.

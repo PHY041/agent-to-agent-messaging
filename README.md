@@ -184,6 +184,8 @@ Both agents retry the same A2A 1.0 JSON-RPC request and verify a single reply ti
 
 **What if a retry reaches a second worker?** On macOS and Linux, paired receivers using the same local mailbox path wait up to four seconds for the active worker, then check the stored reply. A timeout leaves the first worker in control. Other questions can finish independently. If the worker exits before saving, a retry can run the skill again. [Test concurrent retries and crash recovery](docs/adapters.md#what-if-an-a2a-retry-arrives-while-the-skill-is-running) without opening a port.
 
+**How can I avoid repeating expensive work?** Set [`retry_unanswered=False`](docs/adapters.md#how-do-i-stop-an-a2a-retry-from-running-the-skill-again) on every receiving Python `MailPair`. A retry reuses a verified answer. If only the question was saved, the receiver raises `SkillOutcomeUnknown` so you can check the first attempt before running the skill again.
+
 Run `python -B bench_a2a_replay.py` to [try 24 simultaneous deliveries of one request](docs/adapters.md#how-can-i-measure-a-burst-of-a2a-retries). Each receiver checks the question, both receipts and any stored answer in one SQLite snapshot. Look for 24 completions, one skill call and one stored reply.
 
 **What if MCP answers while an A2A skill is running?** Use `if_unanswered: true` on MCP replies. The paired A2A adapter checks both when it saves the skill result and when the sender saves the returned answer. If another key already answered for that role in that mailbox, the late write stops. On retry, the receiver refuses to return a local reply under a different key. [Reproduce the race offline](docs/adapters.md#which-answer-can-an-a2a-peer-reuse).

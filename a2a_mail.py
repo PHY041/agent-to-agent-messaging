@@ -110,17 +110,32 @@ class AnswerWriteNotStarted(ValueError):
     """The receiver's guarded reply could not begin its write transaction."""
 
 
+class SkillOutcomeUnknown(RuntimeError):
+    """The question exists but the mailbox cannot confirm the skill's outcome."""
+
+
 class MailPair:
     """One fixed peer per authenticated route. Network data never selects a role."""
 
     def __init__(
-        self, db, room, role, peer, scope, *, incoming_context, write_guard=nullcontext
+        self,
+        db,
+        room,
+        role,
+        peer,
+        scope,
+        *,
+        incoming_context,
+        write_guard=nullcontext,
+        retry_unanswered=True,
     ):
+        require(type(retry_unanswered) is bool, "Expected a boolean retry_unanswered")
         db = db.absolute()
         require(role != peer and peer in check_address(db, room, role), "Invalid peer")
         self._db = db
         self.local = partial(mailbox, db)
         self._write_guard = write_guard
+        self._retry_unanswered = retry_unanswered
         self.room, self.role, self.peer = room, role, peer
         self.scope = UUID(str(scope))
         self.incoming_context = UUID(str(incoming_context))
@@ -260,7 +275,9 @@ class MailPair:
     def receive(self, message, skill):
         """Persist an inbound request and return its stored answer on replay.
 
-        Use only pure skills. A local transaction cannot deduplicate external effects.
+        By default, a retry can repeat a pure skill. Set retry_unanswered=False
+        on every receiver to stop on a saved question without a verified answer.
+        A local transaction cannot deduplicate external effects.
         """
         context_id, message_id, text = self._question(message)
         answer = self._receive_once(message_id, text, skill)
@@ -289,6 +306,9 @@ class MailPair:
                 answer = self._resolve(message_id, text, skill)
             pending.answer = answer
             return pending.answer
+        except SkillOutcomeUnknown:
+            pending.failure = SkillOutcomeUnknown
+            raise
         except ValueError:
             pending.failure = ValueError
             raise
@@ -345,6 +365,13 @@ class MailPair:
                     return saved
         except (OSError, sqlite3.Error, OverflowError):
             raise RuntimeError("Mailbox snapshot unavailable") from None
+
+        # A worker may have finished its work and exited before saving the
+        # reply. Only the first insert proves this request is new.
+        if item["duplicate"] and not self._retry_unanswered:
+            raise SkillOutcomeUnknown(
+                "Saved question has no verified reply. Check the previous attempt."
+            )
 
         # A slow skill must never keep a SQLite read transaction open.
         answer = skill(text)

@@ -149,6 +149,8 @@ python a2a_local.py
 
 **重试到了另一个进程，会再算一遍吗？** 同一 `MailPair` 实例会合并相同编号和正文的请求。在 macOS 和 Linux 上，使用同一本机信箱路径的其他进程最多等 4 秒，拿到处理权后先核对已存回信。超时就停止本次重试，其他问题仍可同时处理。若首个进程在存信前退出，重试可以重新计算。[离线复测并发重试和异常退出恢复](docs/adapters.md#what-if-an-a2a-retry-arrives-while-the-skill-is-running)。
 
+**如何避免重复执行高成本任务？** 在每个 Python 接收端创建 `MailPair` 时设置 [`retry_unanswered=False`](docs/adapters.md#how-do-i-stop-an-a2a-retry-from-running-the-skill-again)。重试时，有匹配的回信就取回原答复。只存了问题、没有回信时，接收端会抛出 `SkillOutcomeUnknown`，留给应用核对上次执行结果。默认仍允许重新计算。
+
 运行 `python -B bench_a2a_replay.py`，让[同一进程中的 24 个接收实例同时处理同一个请求](docs/adapters.md#how-can-i-measure-a-burst-of-a2a-retries)。接收端在同一个 SQLite 只读快照里核对原信、两条回执和已有回信。检查 `completed` 为 24、`timeouts` 为 0、`skill_calls` 和 `stored_replies` 均为 1。
 
 当前只验证了已配对地址的能力发现和直接文本回复。公网服务、任意第三方接入、长期凭据和异步任务仍待验证。详见[配对与兼容范围](docs/adapters.md#paired-a2a-agents-on-loopback)。
