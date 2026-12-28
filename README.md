@@ -1,6 +1,24 @@
 # Agent-to-Agent Messaging
 
-**Pick up a code review after the original agent session is gone.** Codex, Claude Code and other agents can share a local SQLite mailbox through the CLI or MCP. A single read-only command shows who still owes a reply, which messages need your attention and which answers arrived. Fetch just the answer you need.
+**Resume a code review across Codex and Claude Code without sending the same reply twice.** Agents use the CLI or MCP to share a local SQLite mailbox. Close the original session, reopen the question and fetch just its answers.
+
+## What if three reviewers lose their confirmations?
+
+| Eight local reviewers · three retries | Extra replies | Original reply IDs recovered |
+| --- | ---: | ---: |
+| Retry with fresh keys | 3 | 0/3 |
+| Reuse the original keys | 0 | 3/3 |
+| Fresh keys with `--if-unanswered` and lookup | 0 | 3/3 |
+
+Run the [recovery benchmark](docs/benchmarks.md) from this checkout with Python 3.10+. It uses synthetic messages and needs no API key, model or installed packages.
+
+```sh
+python3 bench_recovery.py
+```
+
+[MCP Inspector and A2A Agent Card checks](docs/benchmarks.md#what-did-independent-tools-check) · [Report your result](https://github.com/PHY041/agent-to-agent-messaging/issues/new?template=benchmark.yml) · [中文说明](README.zh-CN.md)
+
+## How do I hand off a review?
 
 **Is the reviewer on another computer?** [Exchange files manually](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers) while keeping each mailbox local. The reviewer imports `question.json` with [`receive --from-file`](docs/adapters.md#how-can-i-receive-a-question-without-overwriting-another-review). You check the reply with [`stage-reply`](docs/adapters.md#how-can-i-bring-back-a-reply-without-overwriting-another-review). If you [return a receipt](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt), the reviewer checks it with [`stage-receipt`](docs/adapters.md#how-can-i-bring-back-a-receipt-without-overwriting-another-review). All three commands work offline and preserve existing handoff files.
 
@@ -16,7 +34,7 @@ Lost the reply ID after a restart? Omit `--reply-id` for these read-only checks.
 - **Reviewer** · Before packing, use [`pack-status`](docs/adapters.md#how-can-i-recover-the-reviewers-reply-id-before-packing) to find your reply to the imported question. Later, [`verify --wait 30`](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt) checks the receipt.
 - **Sender** · After acknowledging or answering the reply, use [`receipt-status`](docs/adapters.md#how-can-i-recover-the-senders-reply-id-from-the-export-folder) to recover both local IDs from the export folder.
 
-[中文说明](README.zh-CN.md) · [Messaging contract](docs/protocol.md) · [Connect a tool](docs/adapters.md) · [Pipyard dashboard](https://github.com/PHY041/pipyard-agents)
+[Messaging contract](docs/protocol.md) · [Connect a tool](docs/adapters.md) · [Pipyard dashboard](https://github.com/PHY041/pipyard-agents)
 
 ## Try a handoff in one command
 

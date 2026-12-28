@@ -26,6 +26,7 @@ class SourceTests(unittest.TestCase):
             "README.zh-CN.md",
             "CONTRIBUTING.md",
             "docs/adapters.md",
+            "docs/benchmarks.md",
             "docs/handoff.md",
             "docs/protocol.md",
         ):
