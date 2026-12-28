@@ -289,6 +289,74 @@ class MailPairTests(unittest.TestCase):
             parts=[Part(text=text)],
         )
 
+    def test_incoming_message_reopens_only_the_requested_question(self):
+        self.b.prepare("other", "Unrelated note")
+        message, mid = self.pending_request()
+        _, twin = self.a.prepare("twin", message.parts[0].text)
+        self.b.receive(twin.message, lambda _: "Other answer")
+        wire_id, context = message.message_id, message.context_id
+        receiver = self.open_b(retry_unanswered=False)
+        pending = receiver.incoming_message(wire_id, context_id=context)
+        self.assertEqual(pending, message)
+        self.assertIsNone(receiver.stored_answer(pending))
+        receiver.record_verified_answer(pending, self.verified_answer(message))
+        pending.parts[0].text = "Local edit"
+
+        reads = []
+
+        def observe(db, args):
+            self.assertTrue(db.in_transaction)
+            reads.append((db, args.action))
+            if args.action == "lookup":
+                self.assertEqual((args.role, args.key), ("a", "a2a:in:" + wire_id))
+            else:
+                self.assertEqual(
+                    (args.action, args.role, args.only), ("inbox", "b", mid)
+                )
+            return handle(db, args)
+
+        reopened = self.open_b()
+        before = reopened._db.read_bytes()
+        with (
+            patch.object(a2a_mail, "handle", observe),
+            patch.object(reopened, "local", side_effect=AssertionError),
+        ):
+            found = reopened.incoming_message(wire_id, context_id=context)
+        self.assertEqual(reads, [(reads[0][0], "lookup"), (reads[0][0], "inbox")])
+        self.assertEqual(reopened._db.read_bytes(), before)
+        self.assertEqual(found, message)
+        self.assertEqual(reopened.stored_answer(found), "Checked")
+
+    def test_incoming_message_rejects_unknown_or_unpaired_ids_before_reading_text(self):
+        message, _ = self.pending_request()
+        wire_id, context = message.message_id, message.context_id
+        before = self.b._db.read_bytes()
+        with patch.object(self.b, "_inbox_text", side_effect=AssertionError):
+            for invalid in (None, 1, "", "bad", str(UUID(int=99))):
+                with self.subTest(invalid=invalid):
+                    with self.assertRaises(ValueError):
+                        self.b.incoming_message(invalid, context_id=context)
+                    with self.assertRaises(ValueError):
+                        self.b.incoming_message(wire_id, context_id=invalid)
+            with self.assertRaises(ValueError):
+                self.b.incoming_message(wire_id.replace("-", ""), context_id=context)
+        self.assertEqual(self.b._db.read_bytes(), before)
+
+    def test_incoming_message_rejects_a_reply_or_invalid_stored_question(self):
+        message, mid = self.pending_request()
+        outbound, _ = self.b.prepare("out", "Separate question")
+        foreign_id = str(UUID(int=99))
+        self.b._reply(outbound, "a", "a2a:in:" + foreign_id, "Unrelated reply")
+        with (
+            patch.object(self.b, "_inbox_text", side_effect=AssertionError),
+            self.assertRaises(ValueError),
+        ):
+            self.b.incoming_message(foreign_id, context_id=message.context_id)
+        with closing(sqlite3.connect(self.b._db)) as db, db:
+            db.execute("UPDATE messages SET body=? WHERE id=?", ("bad\nquestion", mid))
+        with self.assertRaises(ValueError):
+            self.b.incoming_message(message.message_id, context_id=message.context_id)
+
     def test_record_verified_answer_recovers_after_restart_without_repeating_work(self):
         self.b.prepare("other", "Unrelated question")
         mid, request = self.a.prepare("one", "First?")
