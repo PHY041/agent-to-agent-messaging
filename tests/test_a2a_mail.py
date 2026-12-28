@@ -289,6 +289,70 @@ class MailPairTests(unittest.TestCase):
             parts=[Part(text=text)],
         )
 
+    def test_request_by_key_recovers_the_original_request_and_answer(self):
+        key = "review-" + "x" * 112
+        mid, original = self.a.prepare(key, "Same question")
+        self.a.prepare("twin", "Same question")
+        answer = self.b.receive(original.message, str.upper)
+        reopened = self.open_a()
+        found, request = reopened.request_by_key(key)
+        self.assertEqual((found, request), (mid, original))
+        replay = self.open_b().receive(request.message, self.fail)
+        self.assertEqual(replay, answer)
+        receipt = reopened.accept(found, replay)
+        self.assertFalse(receipt["duplicate"])
+        request.message.parts[0].text = "Local edit"
+        again = self.open_a()
+        self.assertEqual(again.request_by_key(key), (mid, original))
+        self.assertEqual(again.accept(mid, answer), dict(receipt, duplicate=True))
+
+    def test_request_by_key_reads_one_addressed_question_in_one_snapshot(self):
+        self.a.prepare("earlier", "Earlier")
+        mid, request = self.a.prepare("review", "Selected")
+        self.a.prepare("later", "Later")
+        reads = []
+
+        def observe(db, args):
+            self.assertTrue(db.in_transaction)
+            self.assertEqual(args.room, "room")
+            reads.append((db, args.action))
+            if args.action == "lookup":
+                self.assertEqual((args.role, args.key), ("a", "a2a:send:review"))
+            else:
+                self.assertEqual(
+                    (args.action, args.role, args.only), ("inbox", "b", mid)
+                )
+            return handle(db, args)
+
+        before = self.a._db.read_bytes()
+        with (
+            patch.object(a2a_mail, "handle", observe),
+            patch.object(self.a, "local", side_effect=AssertionError),
+        ):
+            self.assertEqual(self.a.request_by_key("review"), (mid, request))
+        self.assertEqual([action for _, action in reads], ["lookup", "inbox"])
+        self.assertIs(reads[0][0], reads[1][0])
+        self.assertEqual(self.a._db.read_bytes(), before)
+
+    def test_request_by_key_rejects_invalid_or_unrelated_keys_before_body_read(self):
+        self.a.prepare("review", "Selected")
+        other = self.a._post("b", "a", "a2a:send:other", "Reverse question")
+        self.a._reply(other["id"], "a", "a2a:send:reply", "Unrelated answer")
+
+        def lookup_only(db, args):
+            self.assertEqual(args.action, "lookup")
+            return handle(db, args)
+
+        before = self.a._db.read_bytes()
+        with (
+            patch.object(a2a_mail, "handle", lookup_only),
+            patch.object(self.a, "local", side_effect=AssertionError),
+        ):
+            for key in (None, 1, "", " ", "x" * 120, "reveiw", "other", "reply"):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    self.a.request_by_key(key)
+        self.assertEqual(self.a._db.read_bytes(), before)
+
     def test_incoming_message_reopens_only_the_requested_question(self):
         self.b.prepare("other", "Unrelated note")
         message, mid = self.pending_request()

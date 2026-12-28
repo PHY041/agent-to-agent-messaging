@@ -896,6 +896,26 @@ python -B -m unittest \
   tests.test_a2a_mail.MailPairTests.test_overlapping_retry_waits_for_storage_and_recovers_a_lost_result
 ```
 
+### How do I recover a sent A2A request by key?
+
+Suppose the sender restarted after calling `sender.prepare("review-7", text)`. You still have the application key but lost the local ID and SDK request. Reopen the same Python `MailPair` with the original mailbox, room, roles, private scope and incoming context.
+
+```python
+mid, request = sender.request_by_key("review-7")
+```
+
+Pass the exact key you gave to `prepare`, without adding the internal prefix. The sender looks up its own key and reads only the original question addressed to the paired peer in one read-only snapshot. It returns the same local question ID and SDK `SendMessageRequest` as `prepare`, including after the question was answered. The wire IDs depend on the original private scope.
+
+An unknown or invalid key raises `ValueError` and leaves the mailbox unchanged. Check the key and pairing before proceeding. Calling `prepare` with an unused key creates a new question, even when the text is identical.
+
+The lookup sends nothing and cannot confirm delivery. If a reply arrives, pass `mid` and the reply to `sender.accept`. If a retry is needed, reuse the recovered `request`. When you already know the local ID, `sender.request(mid)` returns the request directly.
+
+Run the offline check with the [A2A dependencies](../requirements-a2a.txt). Two questions have identical text. Only the selected question gets a reply.
+
+```sh
+python -B -m unittest tests.test_a2a_mail.MailPairTests.test_request_by_key_recovers_the_original_request_and_answer
+```
+
 ### How do I reopen an incoming A2A question after a restart?
 
 If the receiver lost the SDK message, reopen the original `MailPair` with the same private mailbox, room, roles, scope and incoming context. Use the request's A2A message ID and context ID from a trusted job record. Both are canonical UUID strings. The sender can stay offline.
@@ -908,7 +928,7 @@ message = receiver.incoming_message(
 
 This local, read-only lookup checks the context against the configured pairing, finds the peer's request by key and reads only the addressed question in one snapshot. It returns a fresh SDK `Message` with the user role, both IDs and one text part. It omits transport metadata. It never creates a missing question, runs a skill, acknowledges a message or fetches reply text.
 
-Use `receiver.stored_answer(message)` separately to check for a verified reply. A missing question raises an error. A pending question with no answer returns `None` from `stored_answer`. The mailbox does not store a separate copy of the incoming context, so keep the original pairing and job record together. For a question you **sent**, use `sender.request(local_id)` instead.
+Use `receiver.stored_answer(message)` separately to check for a verified reply. A missing question raises an error. A pending question with no answer returns `None` from `stored_answer`. The mailbox does not store a separate copy of the incoming context, so keep the original pairing and job record together. For a question you **sent**, [recover the request by key or local ID](#how-do-i-recover-a-sent-a2a-request-by-key).
 
 This offline test distinguishes two questions with identical text and checks the exact mailbox reads before and after recovery.
 
