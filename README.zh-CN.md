@@ -20,7 +20,9 @@ python3 bench_recovery.py
 
 ## 如何交接一次审阅？
 
-**等 Pipyard 回复时程序退出了，重启后还能接回原来的审阅吗？** [等待前保存私有记录](docs/handoff.md#what-if-the-host-exits-before-importing-the-answer)，重启后核对并导入问答。已入库但没收到结果时，可[只读查回原编号](docs/handoff.md#can-i-recover-a-lost-import-result-while-the-mailbox-is-busy)。遇到 `pipyard_import_busy`，请[只重试本机导入](docs/handoff.md#what-should-i-retry-after-pipyard_import_busy)，不要重发问题。用 `python3 pipyard_mail.py` 演练两次同文提问和不同回执，无需模型或看板。
+**Pipyard 已收到回复，导入前程序退出了怎么办？** 运行 `python3 pipyard_mail.py --handoff` [演练跨进程交接](docs/handoff.md#can-i-try-the-restart-without-a-dashboard)。新进程导入两组内容相同的问答。演示只签收回信 2，再次导入两组问答后，只有回信 4 待签收。全程使用合成数据，无需模型或看板。
+
+接入自己的程序时，[等待前保存私有记录](docs/handoff.md#what-if-the-host-exits-before-importing-the-answer)。已入库但没收到结果时，可[只读查回原编号](docs/handoff.md#can-i-recover-a-lost-import-result-while-the-mailbox-is-busy)。遇到 `pipyard_import_busy`，请[只重试本机导入](docs/handoff.md#what-should-i-retry-after-pipyard_import_busy)，不要重发问题。
 
 **同一位助手有两条审阅待导入？** 在 macOS 或 Linux 上运行 `python3 pipyard_mail.py --checkpoints`，演练[按各自的本机编号找回两次投递](docs/handoff.md#how-do-i-keep-two-pending-reviews-separate)。即使两次问答完全相同，第二次误用第一次的编号也不会覆盖原记录。
 
