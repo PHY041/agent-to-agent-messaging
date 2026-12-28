@@ -14,7 +14,13 @@ from uuid import uuid4
 
 import link
 from mail_check import isolated_env
-from pipyard_mail import demo, pin_exchange, resume_exchange, save_exchange
+from pipyard_mail import (
+    PipyardImportBusy,
+    demo,
+    pin_exchange,
+    resume_exchange,
+    save_exchange,
+)
 
 
 class SavedReviewTest(unittest.TestCase):
@@ -168,6 +174,108 @@ class SavedReviewTest(unittest.TestCase):
         self.assertEqual(
             self.mail("status work 2")["recipients"], {"lead": "acknowledged"}
         )
+
+    @contextmanager
+    def blocked(self, mode):
+        connect = sqlite3.connect
+
+        def immediate(*args, **kwargs):
+            return connect(*args, **(kwargs | {"timeout": 0}))
+
+        with closing(connect(self.db)) as blocker:
+            blocker.execute("PRAGMA journal_mode=DELETE")
+            blocker.execute(f"BEGIN {mode}")
+            # A reader allows both inserts but prevents the writer from committing.
+            blocker.execute("SELECT * FROM rooms").fetchall()
+            with patch("link.sqlite3.connect", immediate):
+                yield
+
+    def assert_busy(self, call):
+        with self.assertRaises(sqlite3.OperationalError) as caught:
+            call()
+        exc = caught.exception
+        self.assertIsInstance(exc, PipyardImportBusy)
+        self.assertEqual(exc.report["code"], "pipyard_import_busy")
+        self.assertIn("unconfirmed", exc.report["error"])
+        self.assertIn("Do not resend", exc.report["hint"])
+        self.assertIn("Retry only the local import", exc.report["hint"])
+        self.assertIn(exc.report["hint"], str(exc))
+        for private in (*self.ticket.values(), self.saved["reply"], str(self.db)):
+            self.assertNotIn(private, json.dumps(exc.report, ensure_ascii=False))
+        return exc
+
+    def test_busy_first_write_and_busy_commit_are_safe_to_retry_locally(self):
+        for mode in ("IMMEDIATE", "DEFERRED"):
+            with (
+                self.subTest(mode=mode),
+                self.blocked(mode),
+                patch("pipyard_mail.handle", wraps=link.handle) as handle,
+            ):
+                exc = self.assert_busy(self.save)
+                actions = [call.args[1].action for call in handle.call_args_list]
+                if mode == "DEFERRED":
+                    self.assertEqual(actions[-2:], ["send", "reply"])
+                else:
+                    self.assertNotIn("send", actions)
+                if hasattr(sqlite3, "SQLITE_BUSY"):
+                    self.assertEqual(exc.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+                    self.assertEqual(exc.sqlite_errorname, "SQLITE_BUSY")
+            self.assertFalse(self.mail("thread work")["messages"])
+        self.assertEqual(self.save(), dict(question_id=1, reply_id=2, duplicate=False))
+
+    def test_busy_read_leaves_acknowledged_pair_alone(self):
+        pin = self.pin()
+        first = self.resume(pin, self.saved)
+        self.mail("ack work 2 --as lead")
+        with (
+            self.blocked("EXCLUSIVE"),
+            patch("pipyard_mail.mailbox_transaction", side_effect=AssertionError),
+        ):
+            self.assert_busy(lambda: self.resume(pin, self.saved))
+        self.assertEqual(self.resume(pin, self.saved), dict(first, duplicate=True))
+        self.assertEqual(
+            self.mail("status work 2")["recipients"], {"lead": "acknowledged"}
+        )
+        self.assertEqual(len(self.mail("thread work")["messages"]), 2)
+
+    def test_busy_before_pinning_is_not_an_import(self):
+        with self.blocked("EXCLUSIVE"):
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                self.pin()
+        self.assertNotIsInstance(caught.exception, PipyardImportBusy)
+
+    def test_busy_codes_take_precedence_over_message_text(self):
+        extended = sqlite3.OperationalError("private diagnostic")
+        extended.sqlite_errorcode = 517
+        extended.sqlite_errorname = "SQLITE_BUSY_SNAPSHOT"
+        with patch("pipyard_mail.read_snapshot", side_effect=extended):
+            exc = self.assert_busy(self.save)
+        self.assertEqual(exc.sqlite_errorcode, 517)
+        self.assertEqual(exc.sqlite_errorname, "SQLITE_BUSY_SNAPSHOT")
+        self.assertNotIn("private diagnostic", str(exc))
+        self.assertTrue(exc.__suppress_context__)
+
+        locked = sqlite3.OperationalError("database is locked")
+        locked.sqlite_errorcode = 6
+        for other in (
+            locked,
+            sqlite3.OperationalError("database table is locked"),
+            sqlite3.OperationalError("database is locked: other error"),
+            sqlite3.OperationalError("disk I/O error"),
+            sqlite3.IntegrityError("database is locked"),
+        ):
+            with (
+                self.subTest(error=other),
+                patch("pipyard_mail.read_snapshot", side_effect=other),
+            ):
+                with self.assertRaises(sqlite3.Error) as caught:
+                    self.save()
+                self.assertIs(caught.exception, other)
+        with patch(
+            "pipyard_mail.read_snapshot",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            self.assert_busy(self.save)
 
     def test_replay_recovers_receipt_during_an_unrelated_write(self):
         pin = self.pin()
