@@ -59,6 +59,31 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
             params=MessageToDict(self.request),
         )
 
+    async def test_card_requires_revalidation_even_on_conditional_hits(self):
+        path = "/.well-known/agent-card.json"
+        first = await self.http.get(path)
+        tag = first.headers["etag"]
+        self.assertTrue(tag)
+        unchanged = await self.http.get(path, headers={"If-None-Match": tag})
+        changed = await self.http.get(path, headers={"If-None-Match": '"other"'})
+        head = await self.http.head(path)
+        for result, code in (
+            (first, 200),
+            (head, 200),
+            (unchanged, 304),
+            (changed, 200),
+        ):
+            self.assertEqual(result.status_code, code)
+            self.assertEqual(result.headers["etag"], tag)
+            self.assertEqual(
+                result.headers["cache-control"], "private, max-age=0, must-revalidate"
+            )
+        self.assertEqual(unchanged.content, b"")
+        self.assertEqual(head.content, b"")
+        self.assertTrue(first.content)
+        self.assertEqual(changed.content, first.content)
+        self.respond.assert_not_awaited()
+
     async def test_public_card_and_authenticated_direct_reply(self):
         response = await self.http.get("/.well-known/agent-card.json")
         self.assertEqual(response.status_code, 200)
@@ -83,6 +108,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bearer", card.security_requirements[0].schemes)
         result = await self.http.post("/rpc", json=self.frame(), headers=HEADERS)
         self.assertEqual(result.status_code, 200)
+        self.assertNotIn("cache-control", result.headers)
         self.assertEqual(
             result.json(),
             dict(
