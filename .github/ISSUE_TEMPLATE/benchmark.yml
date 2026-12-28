@@ -1,0 +1,38 @@
+name: Reproduce the reply recovery benchmark
+description: Share a matching result, a discrepancy or a setup problem with the synthetic example.
+title: "[Benchmark] Reply recovery on "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run `python3 bench_recovery.py` from the checkout. See the [method and sample](https://github.com/PHY041/agent-to-agent-messaging/blob/main/docs/benchmarks.md).
+        Issues are public. Share only synthetic results. Leave out messages, tokens, paths, account details and full logs.
+  - type: input
+    id: environment
+    attributes:
+      label: OS, Python version and Git revision or release
+      placeholder: Ubuntu, Python 3.11, short commit ID
+    validations:
+      required: true
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: What happened?
+      options:
+        - Counts matched
+        - Counts differed
+        - Could not finish the test
+    validations:
+      required: true
+  - type: textarea
+    id: counts
+    attributes:
+      label: Synthetic results
+      description: For each policy, give the number of answered questions, extra replies and recovered IDs, or the setup step that stopped.
+    validations:
+      required: true
+  - type: textarea
+    id: scenario
+    attributes:
+      label: Which handoff would you test next?
+      description: Optional. Describe a workflow in general terms without customer or project details.

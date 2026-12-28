@@ -2,6 +2,24 @@
 
 **Codex 和 Claude Code 如何在同一台电脑互发消息？** 两端通过命令行或 MCP 共用一个 SQLite 信箱。发起会话退出后，另一个终端可以用同一角色取回原来的回信。核心收发只需要 Python 标准库。
 
+## 三个复核助手丢了发送确认，重试会多发几封？
+
+| 本机 8 个复核角色，3 个重试 | 额外回信 | 找回原回信编号 |
+| --- | ---: | ---: |
+| 换新键直接重发 | 3 | 0/3 |
+| 沿用原键 | 0 | 3/3 |
+| 换新键，使用 `--if-unanswered` 后查询 | 0 | 3/3 |
+
+在仓库根目录用 Python 3.10 或更高版本[复现实验](docs/benchmarks.md)。只用合成消息，无需安装依赖、配置密钥或调用模型。
+
+```sh
+python3 bench_recovery.py
+```
+
+[MCP Inspector 和 A2A 名片检查](docs/benchmarks.md#what-did-independent-tools-check) · [提交复测结果](https://github.com/PHY041/agent-to-agent-messaging/issues/new?template=benchmark.yml) · [English](README.md)
+
+## 如何交接一次审阅？
+
 **同事的助手在另一台电脑上，怎么收发？** 双方保留本机信箱，[手动传递文件](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers)。同事用 [`receive --from-file`](docs/adapters.md#how-can-i-receive-a-question-without-overwriting-another-review) 导入你发的 `question.json`。你用 [`stage-reply`](docs/adapters.md#how-can-i-bring-back-a-reply-without-overwriting-another-review) 核对回信，再用 `collect` 收进信箱。签收后可以[发回收据](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt)，同事用 [`stage-receipt`](docs/adapters.md#how-can-i-bring-back-a-receipt-without-overwriting-another-review) 核对。三条命令都能离线运行，也不会覆盖已有的交接文件。
 
 在同一台电脑上，用两个独立信箱演练交接。
@@ -16,7 +34,7 @@
 - **复核方** · 打包前，用 [`pack-status`](docs/adapters.md#how-can-i-recover-the-reviewers-reply-id-before-packing) 按原问题找回自己的回信编号。回传后，用 [`verify --wait 30`](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt) 等待并核对收据，最多等 30 秒。
 - **提问方** · 签收或答复回信后，用 [`receipt-status`](docs/adapters.md#how-can-i-recover-the-senders-reply-id-from-the-export-folder) 从原导出目录找回本机的问题和回信编号。
 
-[English](README.md) · [消息约定](docs/protocol.md) · [接入说明](docs/adapters.md) · [Pipyard 像素看板](https://github.com/PHY041/pipyard-agents)
+[消息约定](docs/protocol.md) · [接入说明](docs/adapters.md) · [Pipyard 像素看板](https://github.com/PHY041/pipyard-agents)
 
 ## 换了会话，怎么接手没完成的代码审查？
 

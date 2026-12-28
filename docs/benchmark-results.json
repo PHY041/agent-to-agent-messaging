@@ -1,0 +1,207 @@
+{
+  "measured": "2026-12-28",
+  "mailbox_base": "bfc8892f3d8c1075482ee3a06a5b90c9db80bcc7",
+  "platform": {
+    "os": "macOS",
+    "architecture": "arm64",
+    "python": "3.11.14",
+    "sqlite": "3.50.4"
+  },
+  "cli": {
+    "scope": "5 sequential runs, 8 local reviewer roles and 3 discarded command results per policy per run",
+    "questions_per_policy_per_run": 8,
+    "lost_results_per_policy_per_run": 3,
+    "runs": [
+      {
+        "fresh_key": {
+          "answered": 8,
+          "extra_replies": 3,
+          "recovered_ids": 0,
+          "retry_ms": 42
+        },
+        "same_key": {
+          "answered": 8,
+          "extra_replies": 0,
+          "recovered_ids": 3,
+          "retry_ms": 42
+        },
+        "fresh_key_guarded": {
+          "answered": 8,
+          "extra_replies": 0,
+          "recovered_ids": 3,
+          "retry_ms": 79
+        }
+      },
+      {
+        "fresh_key": {
+          "answered": 8,
+          "extra_replies": 3,
+          "recovered_ids": 0,
+          "retry_ms": 43
+        },
+        "same_key": {
+          "answered": 8,
+          "extra_replies": 0,
+          "recovered_ids": 3,
+          "retry_ms": 46
+        },
+        "fresh_key_guarded": {
+          "answered": 8,
+          "extra_replies": 0,
+          "recovered_ids": 3,
+          "retry_ms": 82
+        }
+      },
+      {
+        "fresh_key": {
+          "answered": 8,
+          "extra_replies": 3,
+          "recovered_ids": 0,
+          "retry_ms": 43
+        },
+        "same_key": {
+          "answered": 8,
+          "extra_replies": 0,
+          "recovered_ids": 3,
+          "retry_ms": 43
+        },
+        "fresh_key_guarded": {
+          "answered": 8,
+          "extra_replies": 0,
+          "recovered_ids": 3,
+          "retry_ms": 80
+        }
+      },
+      {
+        "fresh_key": {
+          "answered": 8,
+          "extra_replies": 3,
+          "recovered_ids": 0,
+          "retry_ms": 44
+        },
+        "same_key": {
+          "answered": 8,
+          "extra_replies": 0,
+          "recovered_ids": 3,
+          "retry_ms": 43
+        },
+        "fresh_key_guarded": {
+          "answered": 8,
+          "extra_replies": 0,
+          "recovered_ids": 3,
+          "retry_ms": 78
+        }
+      },
+      {
+        "fresh_key": {
+          "answered": 8,
+          "extra_replies": 3,
+          "recovered_ids": 0,
+          "retry_ms": 44
+        },
+        "same_key": {
+          "answered": 8,
+          "extra_replies": 0,
+          "recovered_ids": 3,
+          "retry_ms": 40
+        },
+        "fresh_key_guarded": {
+          "answered": 8,
+          "extra_replies": 0,
+          "recovered_ids": 3,
+          "retry_ms": 80
+        }
+      }
+    ]
+  },
+  "a2a_replay": {
+    "sdk": "1.4.1",
+    "batches": [
+      {
+        "receivers": 24,
+        "completed": 24,
+        "timeouts": 0,
+        "skill_calls": 1,
+        "stored_replies": 1,
+        "elapsed_ms": 1328
+      },
+      {
+        "receivers": 24,
+        "completed": 24,
+        "timeouts": 0,
+        "skill_calls": 1,
+        "stored_replies": 1,
+        "elapsed_ms": 1269
+      },
+      {
+        "receivers": 24,
+        "completed": 24,
+        "timeouts": 0,
+        "skill_calls": 1,
+        "stored_replies": 1,
+        "elapsed_ms": 1277
+      }
+    ]
+  },
+  "agent_card": {
+    "project": "PHY041/agent-to-agent-messaging",
+    "revision": "bfc8892f3d8c1075482ee3a06a5b90c9db80bcc7",
+    "tck": "a2aproject/a2a-tck",
+    "tck_revision": "5e6f37c2d38eb3d7684686243c34d365c83df49b",
+    "project_python": "3.11.14",
+    "tck_python": "3.15.2",
+    "a2a_sdk": "1.4.1",
+    "pytest": "9.2.0",
+    "scope": "One upstream Agent Card discovery and structure module on Counter over IPv4 loopback. No message delivery, caching or full protocol conformance tested.",
+    "transport": "JSONRPC",
+    "passed": 6,
+    "failed": 0,
+    "skipped": 1,
+    "skip_reason": "Agent Card declares no custom binding",
+    "cases": [
+      {
+        "node": "tests/compatibility/agent_card/test_agent_card.py::TestAgentCardDiscovery::test_agent_card_retrievable",
+        "status": "PASSED"
+      },
+      {
+        "node": "tests/compatibility/agent_card/test_agent_card.py::TestAgentCardStructure::test_agent_card_validates_against_schema",
+        "status": "PASSED"
+      },
+      {
+        "node": "tests/compatibility/agent_card/test_agent_card.py::TestAgentCardStructure::test_required_fields_present",
+        "status": "PASSED"
+      },
+      {
+        "node": "tests/compatibility/agent_card/test_agent_card.py::TestAgentCardProtocol::test_supported_interfaces_non_empty",
+        "status": "PASSED"
+      },
+      {
+        "node": "tests/compatibility/agent_card/test_agent_card.py::TestAgentCardProtocol::test_each_interface_validates_against_schema",
+        "status": "PASSED"
+      },
+      {
+        "node": "tests/compatibility/agent_card/test_agent_card.py::TestBindingFieldDeclaration::test_all_protocols_declared",
+        "status": "PASSED"
+      },
+      {
+        "node": "tests/compatibility/agent_card/test_agent_card.py::TestCustomBindingIdentifiers::test_custom_binding_identifiers_are_uris",
+        "status": "SKIPPED"
+      }
+    ]
+  },
+  "mcp": {
+    "inspector": "2.21.0",
+    "node": "26.13.1",
+    "sdk": "1.30.0",
+    "result": {
+      "protocol": "2025-11-25",
+      "transport": "stdio",
+      "inspector_runs": 10,
+      "question": 1,
+      "reply": 3,
+      "retry": "deduplicated",
+      "acknowledged": 3,
+      "duplicate_replies": 0
+    }
+  }
+}
