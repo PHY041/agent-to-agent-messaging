@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -13,7 +14,7 @@ from uuid import uuid4
 
 import link
 from mail_check import isolated_env
-from pipyard_mail import demo, save_exchange
+from pipyard_mail import demo, pin_exchange, resume_exchange, save_exchange
 
 
 class SavedReviewTest(unittest.TestCase):
@@ -33,6 +34,9 @@ class SavedReviewTest(unittest.TestCase):
             key="b" * 32,
             text="Ready? 🌱",
         )
+        self.address = (self.db, "work", "lead", "desk")
+        self.generation = "e" * 32
+        self.saved = dict(self.ticket, status="answered", reply="Ready.")
 
     def mail(self, command):
         args = link.cli().parse_args(["--db", str(self.db), *command.split()])
@@ -42,6 +46,99 @@ class SavedReviewTest(unittest.TestCase):
         ticket = self.ticket if ticket is None else ticket
         saved = dict(ticket, status="answered", reply="Ready.") | changes
         return save_exchange(self.db, "work", "lead", "desk", ticket, saved)
+
+    def pin(self):
+        return pin_exchange(*self.address, self.ticket, generation=self.generation)
+
+    def resume(self, pin, saved):
+        return resume_exchange(*self.address, pin, saved, generation=self.generation)
+
+    def test_restart_from_json_pin_preserves_acknowledgement(self):
+        before = self.db.read_bytes()
+        pin = json.loads(json.dumps(self.pin()))
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual(set(pin), {"key", "binding"})
+        self.assertEqual(pin["key"], self.ticket["key"])
+        self.assertIsInstance(pin["binding"], str)
+        self.assertTrue(pin["binding"])
+        for raw in (*self.ticket.values(), self.generation, *map(str, self.address)):
+            self.assertNotIn(raw, pin["binding"])
+        first = self.resume(pin, self.saved)
+        self.assertEqual(first, dict(question_id=1, reply_id=2, duplicate=False))
+        self.mail("ack work 2 --as lead")
+        replay = self.resume(pin, self.saved)
+        self.assertEqual(replay, dict(first, duplicate=True))
+        self.assertEqual(
+            self.mail("status work 2")["recipients"], {"lead": "acknowledged"}
+        )
+
+    def test_resume_requires_original_entry_and_complete_answer(self):
+        before = self.db.read_bytes()
+        pin = self.pin()
+        for saved in (
+            None,
+            {},
+            dict(self.saved, id=str(uuid4())),
+            dict(self.saved, receipt="c" * 32),
+            dict(self.saved, key="d" * 32),
+            dict(self.saved, text="Different"),
+            dict(self.saved, status="pending"),
+            dict(self.saved, extra="unknown"),
+            dict(self.saved, reply=""),
+        ):
+            with self.subTest(saved=saved), self.assertRaises(ValueError):
+                self.resume(pin, saved)
+        for bad in (
+            None,
+            {},
+            dict(pin, extra="unknown"),
+            dict(pin, binding=None),
+            dict(pin, binding="0" * len(pin["binding"])),
+            dict(pin, key="d" * 32),
+        ):
+            with self.subTest(pin=bad), self.assertRaises(ValueError):
+                self.resume(bad, self.saved)
+        with self.assertRaises(ValueError):
+            self.resume(dict(pin, key="d" * 32), dict(self.saved, key="d" * 32))
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_pin_requires_same_active_generation_and_destination(self):
+        self.mail("create other lead desk")
+        before = self.db.read_bytes()
+        other = self.db.with_name("other.db")
+        other.write_bytes(before)
+        pin = self.pin()
+        invalid = (None, "", "E" * 32, "e" * 31)
+        for gen in invalid:
+            with self.subTest(pin=gen), self.assertRaises(ValueError):
+                pin_exchange(*self.address, self.ticket, generation=gen)
+        for gen in (*invalid, "f" * 32):
+            with self.subTest(resume=gen), self.assertRaises(ValueError):
+                resume_exchange(*self.address, pin, self.saved, generation=gen)
+        for address in (
+            (self.db, "other", "lead", "desk"),
+            (self.db, "work", "desk", "lead"),
+            (other, "work", "lead", "desk"),
+        ):
+            with self.subTest(address=address), self.assertRaises(ValueError):
+                resume_exchange(*address, pin, self.saved, generation=self.generation)
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual(other.read_bytes(), before)
+
+    def test_file_replaced_just_before_opening_the_writer(self):
+        pin = self.pin()
+        before = self.db.read_bytes()
+        replacement = self.db.with_name("restored.db")
+        replacement.write_bytes(before)
+
+        def restore_then_open(args):
+            os.replace(replacement, self.db)
+            return link.mailbox_transaction(args)
+
+        with patch("pipyard_mail.mailbox_transaction", restore_then_open):
+            with self.assertRaises(ValueError):
+                self.resume(pin, self.saved)
+        self.assertEqual(self.db.read_bytes(), before)
 
     def test_demo_recovers_only_the_first_pair_in_a_disposable_room(self):
         before = self.db.read_bytes()
