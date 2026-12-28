@@ -10,6 +10,7 @@ from a2a.server.agent_execution import AgentExecutor
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
 from a2a.server.tasks import InMemoryTaskStore
+from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -137,7 +138,16 @@ async def service(
                 return Response(status_code=400)
             if not _allowed(frame):
                 return Response(status_code=400)
-        return await call_next(request)
+        response = await call_next(request)
+        if (
+            request.method in {"GET", "HEAD"}
+            and request.url.path == AGENT_CARD_WELL_KNOWN_PATH
+            and response.status_code in {200, 304}
+        ):
+            # An ephemeral port may serve a different peer after a restart.
+            # Keep the SDK's ETag but require revalidation before every reuse.
+            response.headers["Cache-Control"] = "private, max-age=0, must-revalidate"
+        return response
 
     card = sdk.AgentCard(
         name=name,

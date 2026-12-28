@@ -145,19 +145,17 @@
   },
   "agent_card": {
     "project": "PHY041/agent-to-agent-messaging",
-    "revision": "bfc8892f3d8c1075482ee3a06a5b90c9db80bcc7",
     "tck": "a2aproject/a2a-tck",
     "tck_revision": "5e6f37c2d38eb3d7684686243c34d365c83df49b",
     "project_python": "3.11.14",
     "tck_python": "3.15.2",
     "a2a_sdk": "1.4.1",
     "pytest": "9.2.0",
-    "scope": "One upstream Agent Card discovery and structure module on Counter over IPv4 loopback. No message delivery, caching or full protocol conformance tested.",
+    "scope": "Both upstream Agent Card modules on Counter over IPv4 loopback. Discovery, structure and cache headers only.",
     "transport": "JSONRPC",
-    "passed": 6,
+    "passed": 9,
     "failed": 0,
-    "skipped": 1,
-    "skip_reason": "Agent Card declares no custom binding",
+    "skipped": 2,
     "cases": [
       {
         "node": "tests/compatibility/agent_card/test_agent_card.py::TestAgentCardDiscovery::test_agent_card_retrievable",
@@ -186,8 +184,39 @@
       {
         "node": "tests/compatibility/agent_card/test_agent_card.py::TestCustomBindingIdentifiers::test_custom_binding_identifiers_are_uris",
         "status": "SKIPPED"
+      },
+      {
+        "node": "tests/compatibility/agent_card/test_agent_card_caching.py::TestAgentCardCacheControl::test_cache_control_present",
+        "status": "PASSED"
+      },
+      {
+        "node": "tests/compatibility/agent_card/test_agent_card_caching.py::TestAgentCardCacheControl::test_cache_control_has_max_age",
+        "status": "PASSED"
+      },
+      {
+        "node": "tests/compatibility/agent_card/test_agent_card_caching.py::TestAgentCardETag::test_etag_present",
+        "status": "PASSED"
+      },
+      {
+        "node": "tests/compatibility/agent_card/test_agent_card_caching.py::TestAgentCardLastModified::test_last_modified_present",
+        "status": "SKIPPED"
       }
-    ]
+    ],
+    "skip_reasons": [
+      "No custom binding declared",
+      "Optional Last-Modified not provided"
+    ],
+    "service_sha256": "4821f23ece0a0590f9a1ba0ae1f368fd4b428fc201fd27a8f65cb146b1932c96",
+    "baseline": {
+      "revision": "fb8c4990277be16147bc0a0ed2f8dbfbb2b98f81",
+      "passed": 7,
+      "failed": 2,
+      "skipped": 2,
+      "failed_nodes": [
+        "tests/compatibility/agent_card/test_agent_card_caching.py::TestAgentCardCacheControl::test_cache_control_present",
+        "tests/compatibility/agent_card/test_agent_card_caching.py::TestAgentCardCacheControl::test_cache_control_has_max_age"
+      ]
+    }
   },
   "mcp": {
     "inspector": "2.21.0",

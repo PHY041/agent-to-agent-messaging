@@ -53,9 +53,18 @@ The [runner](../check_inspector.py) uses the installed CLI, disposable profiles 
 
 ### A2A discovery and retries
 
-**Discovery.** The upstream [A2A TCK Agent Card module](https://github.com/a2aproject/a2a-tck/blob/5e6f37c2d38eb3d7684686243c34d365c83df49b/tests/compatibility/agent_card/test_agent_card.py) ran against the Counter demo on loopback. Six mandatory checks passed. One check skipped because the peer declares standard JSONRPC and no custom binding. This covers discovery and card structure. Messaging, streaming and task handling are outside this module.
+**Agent Card discovery and caching.** Canlah Lab ran the upstream [discovery and structure](https://github.com/a2aproject/a2a-tck/blob/5e6f37c2d38eb3d7684686243c34d365c83df49b/tests/compatibility/agent_card/test_agent_card.py) and [HTTP caching](https://github.com/a2aproject/a2a-tck/blob/5e6f37c2d38eb3d7684686243c34d365c83df49b/tests/compatibility/agent_card/test_agent_card_caching.py) modules against Counter on loopback. The original [v1 release](https://github.com/PHY041/agent-to-agent-messaging/releases/tag/recovery-benchmark-v1) reported only the first module (six passed, one skipped).
 
-For this optional check on macOS or Linux, use Python 3.11 for the peer, Python 3.15 for the pinned TCK and [uv](https://docs.astral.sh/uv/). The [runner](../check_agent_card.py) starts a temporary loopback listener, runs the whole module and closes the peer. Only use a trusted TCK checkout.
+| Same two modules | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| v1 with the expanded test selection | 7 | 2 | 2 |
+| After adding the cache policy | 9 | 0 | 2 |
+
+Both failures concerned the [recommended cache policy](https://a2a-protocol.org/latest/specification/#861-server-requirements). The peer now sends `Cache-Control: private, max-age=0, must-revalidate`. An ephemeral port can change owners, so clients must revalidate the card before reuse. A client that sends a matching `If-None-Match` receives HTTP 304 with an empty body. This still takes one request. The SDK already supported ETags. The policy only applies to the card, never to replies.
+
+The two skips cover a custom binding that the peer does not declare and an optional Last-Modified header it omits. See [individual cases](benchmark-results.json) and [conditional GET tests](../tests/test_a2a_service.py). This result covers neither message delivery nor full protocol conformance.
+
+For this optional check on macOS or Linux, use Python 3.11 for the peer, Python 3.15 for the pinned TCK and [uv](https://docs.astral.sh/uv/). The [runner](../check_agent_card.py) starts a temporary loopback listener, runs both modules and closes the peer. Only use a trusted TCK checkout.
 
 ```sh
 work="$(mktemp -d)"
@@ -74,4 +83,4 @@ uv pip install --python "$work/tests/bin/python" -r "$work/tck/pyproject.toml"
 
 从仓库根目录运行 `python3 bench_recovery.py`。每组 8 个复核角色中，3 个丢失了写入成功的确认。换新键直接重发，提问方会多收到 3 封回信。沿用原键，或使用 `--if-unanswered` 后查询原信，均找回 3 个原编号，额外回信为 0。新键允许有意追加第二条意见，是否只答一次由调用方决定。
 
-这组实验只模拟确认丢失。A2A 官方工具只测了发现和名片结构，MCP Inspector 验证了本机工具调用。跨电脑仍需手工传递文件。欢迎[提交复测结果](https://github.com/PHY041/agent-to-agent-messaging/issues/new?template=benchmark.yml)，请只提供合成测试的数据。
+这组实验只模拟确认丢失。Canlah Lab 用 A2A 官方工具检查发现、名片结构与缓存，9 项通过、2 项跳过，MCP Inspector 验证了本机工具调用。跨电脑仍需手工传递文件。欢迎[提交复测结果](https://github.com/PHY041/agent-to-agent-messaging/issues/new?template=benchmark.yml)，请只提供合成测试的数据。

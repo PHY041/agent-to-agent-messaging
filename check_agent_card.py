@@ -1,4 +1,4 @@
-"""Run the upstream Agent Card discovery and structure module on a disposable peer."""
+"""Check Agent Card discovery, structure and caching on a disposable peer."""
 
 import argparse
 import asyncio
@@ -14,8 +14,11 @@ from mail_check import isolated_env
 
 
 async def run(tck, python):
-    module = "tests/compatibility/agent_card/test_agent_card.py"
-    if not (tck / module).is_file() or not python.is_file():
+    modules = (
+        "tests/compatibility/agent_card/test_agent_card.py",
+        "tests/compatibility/agent_card/test_agent_card_caching.py",
+    )
+    if not python.is_file() or not all((tck / m).is_file() for m in modules):
         raise SystemExit("Check the TCK checkout and its Python interpreter.")
     with tempfile.TemporaryDirectory() as root:
         home = Path(root).resolve()
@@ -35,7 +38,7 @@ async def run(tck, python):
                 "-s",
                 "-m",
                 "pytest",
-                module,
+                *modules,
                 "--sut-host",
                 f"http://127.0.0.1:{port}",
                 "--transport",
