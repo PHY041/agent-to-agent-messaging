@@ -1,7 +1,7 @@
 """Import synthetic saved reviews into a disposable local mailbox."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -165,6 +165,95 @@ class SavedReviewTest(unittest.TestCase):
         self.mail("ack work 2 --as lead")
         self.assertEqual(self.save(), dict(first, duplicate=True))
         self.assertEqual(self.mail("status work 1")["recipients"], {"desk": "answered"})
+        self.assertEqual(
+            self.mail("status work 2")["recipients"], {"lead": "acknowledged"}
+        )
+
+    def test_replay_recovers_receipt_during_an_unrelated_write(self):
+        pin = self.pin()
+        first = self.resume(pin, self.saved)
+        self.mail("ack work 2 --as lead")
+        with closing(sqlite3.connect(self.db)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("INSERT INTO rooms VALUES (?, ?)", ("other", '["a","b"]'))
+            with patch("pipyard_mail.mailbox_transaction", side_effect=AssertionError):
+                expected = dict(first, duplicate=True)
+                self.assertEqual(self.resume(pin, self.saved), expected)
+                self.assertEqual(self.save(), expected)
+                with self.assertRaises(ValueError):
+                    self.save(reply="Changed")
+                with self.assertRaises(ValueError):
+                    self.resume(dict(pin, binding="wrong"), self.saved)
+                with self.assertRaises(ValueError):
+                    self.save(dict(self.ticket, key="d" * 32))
+                with self.assertRaises(ValueError):
+                    self.save(dict(self.ticket, receipt="c" * 32))
+            self.assertTrue(writer.in_transaction)
+            writer.commit()
+        self.assertEqual(len(self.mail("thread work")["messages"]), 2)
+        self.assertEqual(
+            self.mail("status work 2")["recipients"], {"lead": "acknowledged"}
+        )
+
+    def test_uncertain_lookup_never_falls_back_to_a_write(self):
+        error = link.CliError(link.LOOKUP_UNAVAILABLE)
+        with (
+            patch("pipyard_mail.handle", side_effect=error),
+            patch("pipyard_mail.mailbox_transaction", side_effect=AssertionError),
+        ):
+            with self.assertRaises(link.CliError) as caught:
+                self.save()
+        self.assertIs(caught.exception, error)
+        self.assertFalse(self.mail("thread work")["messages"])
+
+    def test_replay_stops_when_the_mailbox_is_replaced_before_reading(self):
+        self.save()
+        copy = self.db.with_name("other.db")
+        copy.write_bytes(self.db.read_bytes())
+
+        def restore_then_read(path):
+            os.replace(copy, path)
+            return link.read_snapshot(path)
+
+        with patch("pipyard_mail.read_snapshot", restore_then_read):
+            with self.assertRaisesRegex(ValueError, "Mailbox changed"):
+                self.save()
+
+    def test_replay_rejects_a_conflicting_parent_or_unanswered_original(self):
+        self.save()
+        other = dict(self.ticket, receipt="c" * 32, key="d" * 32)
+        self.save(other)
+        with self.assertRaises(ValueError):
+            self.save(dict(self.ticket, key=other["key"]))
+        with closing(sqlite3.connect(self.db)) as writer, writer:
+            writer.execute("UPDATE deliveries SET status='pending' WHERE message=1")
+        with self.assertRaises(ValueError):
+            self.save()
+        self.assertEqual(self.save(other)["reply_id"], 4)
+
+    def test_replay_uses_the_original_pair_after_followups(self):
+        first = self.save()
+        for parent, role in ((1, "desk"), (2, "lead")):
+            cmd = f"reply work {parent} --as {role} --key extra-{parent}"
+            args = link.cli().parse_args(["--db", str(self.db), *cmd.split()])
+            args.text = "Follow-up"
+            link.run_mailbox_command(args)
+        self.assertEqual(self.save(), dict(first, duplicate=True))
+        self.assertEqual(len(self.mail("thread work")["messages"]), 4)
+
+    def test_another_import_can_commit_between_miss_and_write(self):
+        @contextmanager
+        def import_first(args):
+            with patch("pipyard_mail.mailbox_transaction", link.mailbox_transaction):
+                self.assertFalse(self.save()["duplicate"])
+                self.mail("ack work 2 --as lead")
+            with link.mailbox_transaction(args) as conn:
+                yield conn
+
+        with patch("pipyard_mail.mailbox_transaction", import_first):
+            self.assertEqual(
+                self.save(), dict(question_id=1, reply_id=2, duplicate=True)
+            )
         self.assertEqual(
             self.mail("status work 2")["recipients"], {"lead": "acknowledged"}
         )
