@@ -16,6 +16,8 @@
 python3 bench_recovery.py
 ```
 
+如果[实验中途停止](docs/benchmarks.md#what-if-the-run-stops-early)，只需贴出报错里的策略 `policy`、阶段 `stage` 和原因 `reason`。请勿公开完整日志。
+
 [MCP Inspector 和 A2A 名片检查](docs/benchmarks.md#what-did-independent-tools-check) · [提交复测结果](https://github.com/PHY041/agent-to-agent-messaging/issues/new?template=benchmark.yml) · [English](README.md)
 
 ## 如何交接一次审阅？
