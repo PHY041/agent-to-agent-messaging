@@ -470,12 +470,160 @@ class FilePeerTest(unittest.TestCase):
         self.command("verify", rejected="verify")
         self.assertFalse(self.reply.exists())
 
+    def new_download(self):
+        # A second review with identical wording and a different ticket.
+        other = ("0" if self.ticket[0] != "0" else "1") + self.ticket[1:]
+        path = self.peer / "question 复核.json"
+        path.write_text(
+            json.dumps(dict(question=self.question, ticket=other)), encoding="utf8"
+        )
+        return path
+
+    def test_receive_from_file_reuses_the_original_id_after_answering(self):
+        incoming = self.new_download()
+        self.note.unlink()
+        source = ("--from-file", incoming)
+        original = incoming.read_bytes()
+        saved = self.command("receive", options=source)
+        self.assertEqual(saved, dict(id=self.local_id + 1, duplicate=False))
+        self.assertEqual(incoming.read_bytes(), original)
+        self.assertEqual(read_file(self.note), read_file(incoming))
+        self.assertFalse(self.note.samefile(incoming))
+        published = self.note.read_bytes()
+        again = dict(saved, duplicate=True)
+        self.assertEqual(self.command("receive", options=source), again)
+        self.command("pack", self.answer(saved["id"], "Reviewed"))
+        incoming.write_text(json.dumps(read_file(incoming), indent=2), encoding="utf8")
+        self.assertEqual(self.command("receive", options=source), again)
+        self.assertEqual(self.command("receive"), again)
+        self.assertEqual(self.note.read_bytes(), published)
+
+    def test_receive_from_file_protects_an_existing_review_and_receipt(self):
+        local = self.prepare_receipt()
+        shutil.copyfile(self.receipt, self.returned)
+        incoming = self.new_download()
+        paths = (self.peer / "demo.db", self.note, self.reply, self.returned, incoming)
+        before = [p.read_bytes() for p in paths]
+        self.command("receive", options=("--from-file", incoming), rejected="publish")
+        self.assertEqual([p.read_bytes() for p in paths], before)
+        result = self.command(
+            "receive", options=("--from-file", self.box / "question.json")
+        )
+        self.assertEqual(result, dict(id=self.local_id, duplicate=True))
+        self.assertEqual(self.command("verify")["id"], local)
+
+    def test_receive_from_file_refuses_partial_conflicting_and_orphaned_files(self):
+        incoming = self.new_download()
+        changed = dict(read_file(incoming), question="Different question")
+        self.note.unlink()
+        db = self.peer / "demo.db"
+        before = db.read_bytes()
+        for path, data in (
+            (self.note, b"{"),
+            (self.note, json.dumps(changed).encode()),
+            (self.reply, b"old reply"),
+            (self.returned, b"old receipt"),
+        ):
+            with self.subTest(file=path.name, size=len(data)):
+                path.write_bytes(data)
+                self.command(
+                    "receive", options=("--from-file", incoming), rejected="publish"
+                )
+                self.assertEqual(list(self.folder.iterdir()), [path])
+                self.assertEqual(path.read_bytes(), data)
+                self.assertEqual(db.read_bytes(), before)
+                path.unlink()
+
+    def test_receive_from_file_checks_outputs_after_a_manual_copy(self):
+        self.prepare_receipt()
+        shutil.copyfile(self.receipt, self.returned)
+        incoming = self.new_download()
+        shutil.copyfile(incoming, self.note)
+        db = self.peer / "demo.db"
+        before = db.read_bytes()
+        for remove in (None, self.reply):
+            if remove:
+                remove.unlink()
+            self.command(
+                "receive", options=("--from-file", incoming), rejected="publish"
+            )
+            self.assertEqual(db.read_bytes(), before)
+            self.assertEqual(self.note.read_bytes(), incoming.read_bytes())
+            self.assertEqual(self.returned.read_bytes(), self.receipt.read_bytes())
+
+    def test_receive_from_file_rejects_invalid_source_address_and_key(self):
+        incoming = self.new_download()
+        source = ("--from-file", incoming)
+        self.note.unlink()
+        db = self.peer / "demo.db"
+        before = db.read_bytes()
+        self.command("receive", options=source * 2, rejected="usage")
+        self.command("receive", options=source + ("--wait", "1"), rejected="usage")
+        self.command("receive", 1, options=source, rejected="usage")
+        self.command("receive", reviewer="missing", options=source, rejected="receive")
+        self.command("receive", reviewer="lead", options=source, rejected="receive")
+        incoming.write_text(
+            json.dumps(dict(question="private-value", ticket=self.ticket)),
+            encoding="utf8",
+        )
+        self.command("receive", options=source, rejected="receive")
+        incoming.write_bytes(b"{")
+        self.command("receive", options=source, rejected="incoming")
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertEqual(db.read_bytes(), before)
+
+    def test_receive_from_file_refuses_a_symlinked_question(self):
+        incoming = self.new_download()
+        alias = self.peer / "alias.json"
+        try:
+            alias.symlink_to(incoming)
+        except (OSError, NotImplementedError):
+            self.skipTest("File symlinks are unavailable")
+        self.note.unlink()
+        db = self.peer / "demo.db"
+        before = db.read_bytes()
+        self.command("receive", options=("--from-file", alias), rejected="incoming")
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertEqual(db.read_bytes(), before)
+
+    def test_receive_from_file_recovers_after_failed_publication(self):
+        incoming = self.new_download()
+        self.note.unlink()
+        db = self.peer / "demo.db"
+        before = db.read_bytes()
+        argv = [
+            "file_peer.py",
+            "--db",
+            str(db),
+            "receive",
+            "desk",
+            "lead",
+            "editor",
+            str(self.folder),
+            "--from-file",
+            str(incoming),
+        ]
+        with (
+            patch("sys.argv", argv),
+            patch("file_peer.os.link", side_effect=OSError("private-value")),
+            redirect_stdout(StringIO()) as output,
+            self.assertRaises(SystemExit) as stopped,
+        ):
+            file_peer.main()
+        self.assertEqual(json.loads(str(stopped.exception))["stage"], "publish")
+        self.assertNotIn("private-value", str(stopped.exception))
+        self.assertFalse(output.getvalue())
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertEqual(db.read_bytes(), before)
+        saved = self.command("receive", options=("--from-file", incoming))
+        self.assertEqual(saved, dict(id=self.local_id + 1, duplicate=False))
+
     def test_stage_reply_requires_one_source_and_no_reply_id_or_wait(self):
         source = ("--from-file", self.reply)
         for options in ((), source * 2, source + ("--wait", "1")):
             self.command("stage-reply", options=options, rejected="usage")
         self.command("stage-reply", 2, options=source, rejected="usage")
-        self.command("receive", options=source, rejected="usage")
+        self.command("pack", 3, options=source, rejected="usage")
 
     def test_stage_reply_checks_the_export_and_other_answers(self):
         self.command("pack", self.answer(self.local_id, "private-value"))

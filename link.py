@@ -1521,6 +1521,13 @@ def run_mailbox_command(args):
             raise
         except (OSError, sqlite3.Error, ValueError, OverflowError) as exc:
             raise CliError(LOOKUP_UNAVAILABLE) from exc
+    with mailbox_transaction(args) as db:
+        return handle(db, args)
+
+
+@contextmanager
+def mailbox_transaction(args):
+    """Keep a mailbox command uncommitted while its adapter checks publication."""
     path = args.db.absolute()
     require(not path.is_symlink(), "Use a regular database file")
     if args.action == "create" and not path.exists():
@@ -1551,7 +1558,7 @@ def run_mailbox_command(args):
                 ) from None
             raise
         check_schema(db, create=args.action == "create")
-        return handle(db, args)
+        yield db
 
 
 if __name__ == "__main__":

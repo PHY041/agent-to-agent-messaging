@@ -440,7 +440,7 @@ Run this from the repository root with Python 3.10+. The filesystem used for tem
 python3 link.py demo --file-peer
 ```
 
-The demo creates a private temporary home and SQLite mailbox for each side. It copies `question.json`, `reply.json` and `handoff-receipt.json` locally. The sender runs [`stage-reply`](#how-can-i-bring-back-a-reply-without-overwriting-another-review) twice and the reviewer runs [`stage-receipt`](#how-can-i-bring-back-a-receipt-without-overwriting-another-review) twice. Each retry preserves the first file. A note already occupies ID 1 on the reviewer's side, so the same question and answer have different IDs.
+The demo creates a private temporary home and SQLite mailbox for each side. It copies `question.json`, `reply.json` and `handoff-receipt.json` locally. It runs [`receive --from-file`](#how-can-i-receive-a-question-without-overwriting-another-review), [`stage-reply`](#how-can-i-bring-back-a-reply-without-overwriting-another-review) and [`stage-receipt`](#how-can-i-bring-back-a-receipt-without-overwriting-another-review) twice each. Every retry preserves the first file. A note already occupies ID 1 on the reviewer's side, so the same question and answer have different IDs.
 
 ```json
 {"scope":"temporary","sender":{"question":1,"reply":2},"reviewer":{"question":2,"reply":3},"receipt":"matched","retry":"deduplicated","duplicate_replies":0}
@@ -448,7 +448,7 @@ The demo creates a private temporary home and SQLite mailbox for each side. It c
 
 The sender acknowledges reply 2. The reviewer checks the receipt against reply 3. A fresh process then [recovers the same reply ID](#how-can-the-reviewer-check-an-offline-receipt) from the files and mailbox. Retrying `receive`, `pack`, `collect` and `receipt` leaves one answer. Add `--explain` for English or `--explain zh` for Chinese.
 
-If `file_demo_failed` reports `setup`, check that `file_demo.py` matches `link.py`. For `stage-reply`, `receipt`, `stage-receipt`, `verify` or `recover`, check for an older `file_peer.py`. Retry from a clean directory containing one complete revision. On [separate computers](#how-do-i-exchange-a-review-between-two-computers), transfer the files manually and verify the other person's identity separately.
+If `file_demo_failed` reports `setup`, check that `file_demo.py` matches `link.py`. For `receive`, `stage-reply`, `receipt`, `stage-receipt`, `verify` or `recover`, check for an older `file_peer.py`. Retry from a clean directory containing one complete revision. On [separate computers](#how-do-i-exchange-a-review-between-two-computers), transfer the files manually and verify the other person's identity separately.
 
 ## Can two local mailboxes exchange files without copying them?
 
@@ -467,13 +467,13 @@ Each role gets its own temporary home and SQLite mailbox. A third private locati
 To try the [individual commands](#how-do-i-exchange-a-review-between-two-computers), use two terminals under one trusted local account. Both roles need read and write access, hard links and consistent visibility of completed files. Keep the plaintext exchange private. The demo opens no network connection and cannot confirm identity or test a network drive.
 
 1. **A** creates its mailbox and sends the question. Before exporting, run `exchange="$(mktemp -d)"` and use `"$exchange"` as the export parent in place of `"$root_a"`. Keep both databases outside this directory.
-2. After export succeeds, **A** gives **B** the exact `folder_a` path. **B** sets `folder_b` to that path when preparing its mailbox. Skip the copy steps, `stage-reply` and `stage-receipt`.
-3. **A** runs `python3 file_drop.py --db "$a" collect review reviewer 1 "$folder_a" --wait 120`. While it waits, **B** runs the receive, inbox, reply and pack commands.
+2. After export succeeds, **A** gives **B** the exact `folder_a` path. **B** sets `folder_b` to that path when preparing its mailbox. Skip all transfers, `stage-reply` and `stage-receipt`.
+3. **A** runs `python3 file_drop.py --db "$a" collect review reviewer 1 "$folder_a" --wait 120`. While it waits, **B** runs `python3 file_peer.py --db "$b" receive review lead reviewer "$folder_b"` without `--from-file`, then the inbox, reply and pack commands.
 4. After packing, **B** runs `python3 file_peer.py --db "$b" verify review lead reviewer "$folder_b" --wait 120`. Once collection succeeds, **A** reads and acknowledges the reply, then [prepares the receipt](#how-can-the-reviewer-check-an-offline-receipt). **B** should see `id=3` and `status=matched`.
 
 ## Can I use this folder for replies and receipts?
 
-The demos use temporary storage. Before a handoff, run `python3 link.py check-folder PATH` where the reviewer will run `pack` or `stage-receipt` and the sender will run `stage-reply` or `receipt`. Use an existing private local directory on each computer and avoid symlinks. To try a fresh folder in a POSIX shell, run this from the repository root with Python 3.10+.
+The demos use temporary storage. Before a handoff, run `python3 link.py check-folder PATH` in each computer's proposed exchange location. Use an existing private local directory and avoid symlinks. To try a fresh folder in a POSIX shell, run this from the repository root with Python 3.10+.
 
 ```sh
 exchange="$(mktemp -d)"
@@ -494,9 +494,9 @@ On failure, the command exits with status 1 and writes `folder_check_failed` JSO
 
 Keep a private SQLite mailbox on each computer. Manually transfer `question.json` from A to B and `reply.json` back. A can then [return an optional receipt](#how-can-the-reviewer-check-an-offline-receipt). Use a trusted channel and verify the other person separately. The question and reply contain plaintext. The ticket matches the reply to a question and provides no proof of identity. Inspect each file before importing it. Keep the databases, export folders and client settings local.
 
-On each side, run these commands from the repository root with Python 3.10+ in a POSIX shell. Keep each shell open and stop on any error. Both computers need hard links to publish complete replies and receipts without overwriting existing files. You can [check each private local folder](#can-i-use-this-folder-for-replies-and-receipts) first.
+On each side, run these commands from the repository root with Python 3.10+ in a POSIX shell. Keep each shell open and stop on any error. Both computers need hard links to publish complete questions, replies and receipts without overwriting existing files. You can [check each private local folder](#can-i-use-this-folder-for-replies-and-receipts) first.
 
-To rehearse on one computer, use one shell and the optional copy commands below. This test uses synthetic data and two local mailboxes. It opens no listener and tests no network transport.
+To rehearse on one computer, use one shell and the local file paths given below. This test uses synthetic data and two local mailboxes. It opens no listener and tests no network transport.
 
 **A · Export a question.** The fresh mailbox assigns ID 1.
 
@@ -522,12 +522,25 @@ printf '%s\n' 'Local note' |
 echo "$folder_b"
 ```
 
-Copy A's `question.json` into B's fresh folder. For a single-computer rehearsal, run `cp "$folder_a/question.json" "$folder_b/"`.
+### How can I receive a question without overwriting another review?
 
-**B · Receive and answer.** Keep the order `lead reviewer` for both [file_peer.py](../file_peer.py) commands. These local role names describe who asked and who reviews. Use the ID from `receive` for the question (2 here) and the ID from `reply` for `--reply-id` (3 here).
+**B · Import the question.** Manually transfer A's `question.json` to a private location on B outside the fresh `folder_b`. Inspect the file and set `incoming_question` to its local path. For the single-computer rehearsal, run `incoming_question="$folder_a/question.json"`.
 
 ```sh
-python3 file_peer.py --db "$b" receive review lead reviewer "$folder_b"
+python3 file_peer.py --db "$b" receive review lead reviewer "$folder_b" --from-file "$incoming_question"
+```
+
+```json
+{"id":2,"duplicate":false}
+```
+
+This saves `question.json` in `folder_b` and imports the question into B's mailbox. An identical retry returns the same ID with `duplicate=true`. If either the ticket or text differs from the existing question, the file and mailbox stay unchanged. If the command stops after saving the file, retry with the same folder and input. Omit `--wait` and `--reply-id` for `receive`.
+
+On failure, read `stage` on stderr. For `incoming`, inspect the source file. For `receive`, check B's mailbox, room and roles. For `publish`, check hard-link support and look for a conflicting question, reply or receipt. Use a fresh folder for a different review.
+
+**B · Read and answer.** Keep the roles in the order `lead reviewer` when calling [file_peer.py](../file_peer.py). Use the ID from `receive` for the question (2 here) and the ID from `reply` for `--reply-id` (3 here).
+
+```sh
 python3 link.py --db "$b" inbox review --as reviewer --only 2
 printf '%s\n' 'Please verify the totals.' |
   python3 link.py --db "$b" reply review 2 --as reviewer --key totals --if-unanswered
