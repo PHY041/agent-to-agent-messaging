@@ -246,7 +246,39 @@ class MailPairTests(unittest.TestCase):
             retry.result()
         result = self.b.receive(request.message, self.fail)
         self.assertEqual(result.parts[0].text, "QUESTION")
+        guarded = self.open_b(retry_unanswered=False)
+        self.assertEqual(guarded.receive(request.message, self.fail), result)
         self.assertEqual(len(self.b.local("thread", "room")["messages"]), 2)
+
+    def test_retry_unanswered_requires_a_boolean(self):
+        for value in (0, 1, None, "false"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.open_b(retry_unanswered=value)
+
+    def test_guarded_retry_stops_after_skill_runs_without_a_saved_answer(self):
+        _, request = self.a.prepare("one", "Private question")
+        receiver = self.open_b(retry_unanswered=False)
+        skill = Mock(return_value="Private answer")
+        with (
+            patch.object(receiver, "_reply", side_effect=OSError("Private failure")),
+            self.assertRaises(OSError),
+        ):
+            receiver.receive(request.message, skill)
+
+        [original] = receiver.local("thread", "room")["messages"]
+        for status in ("pending", "acknowledged"):
+            if status == "acknowledged":
+                receiver.local("ack", "room", str(original["id"]), "--as", "b")
+            reopened = self.open_b(retry_unanswered=False)
+            before = reopened._db.read_bytes()
+            with self.subTest(status=status):
+                with self.assertRaises(a2a_mail.SkillOutcomeUnknown) as caught:
+                    reopened.receive(request.message, skill)
+                self.assertIsInstance(caught.exception, RuntimeError)
+                self.assertNotIn("Private", str(caught.exception))
+                self.assertNotIn(request.message.message_id, str(caught.exception))
+                self.assertEqual(reopened._db.read_bytes(), before)
+        skill.assert_called_once_with("Private question")
 
     def test_skill_cannot_wait_for_its_own_request(self):
         _, request = self.a.prepare("one", "Question")
@@ -332,6 +364,11 @@ class MailPairTests(unittest.TestCase):
             worker.join(5)
             self.assertEqual(worker.exitcode, 17)
         [pending] = self.b.local("resume", "room", "--as", "b")["incoming"]
+        guarded = self.open_b(retry_unanswered=False)
+        with self.assertRaises(a2a_mail.SkillOutcomeUnknown):
+            guarded.receive(request.message, self.fail)
+        self.assertIsNone(guarded.stored_answer(request.message))
+        # A pure skill can still recover under the default policy.
         answer = self.b.receive(request.message, str.upper)
         self.assertEqual(answer.parts[0].text, "FIRST?")
         self.assertEqual(self.open_b().receive(request.message, self.fail), answer)
@@ -584,8 +621,9 @@ class MailPairTests(unittest.TestCase):
         key = "a2a:answer:" + message.message_id
         self.b._reply(other["id"], "b", key, "Other answer")
         skill = Mock(return_value="New answer")
-        with self.assertRaises(ValueError):
-            self.open_b().receive(message, skill)
+        for receiver in (self.open_b(), self.open_b(retry_unanswered=False)):
+            with self.assertRaises(ValueError):
+                receiver.receive(message, skill)
         skill.assert_not_called()
         state = self.b.local("status", "room", str(mid), "--details")
         self.assertEqual(state["reply_ids"], {"b": []})
