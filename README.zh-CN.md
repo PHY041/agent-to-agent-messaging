@@ -151,6 +151,8 @@ python a2a_local.py
 
 **如何避免重复执行高成本任务？** 在每个 Python 接收端创建 `MailPair` 时设置 [`retry_unanswered=False`](docs/adapters.md#how-do-i-stop-an-a2a-retry-from-running-the-skill-again)。重试时，有匹配的回信就取回原答复。只存了问题、没有回信时，接收端会抛出 `SkillOutcomeUnknown`，留给应用核对上次执行结果。默认仍允许重新计算。
 
+**发起端重启后只剩重试键怎么办？** 沿用原信箱和配对，调用 [`sender.request_by_key(key)`](docs/adapters.md#how-do-i-recover-a-sent-a2a-request-by-key) 只读找回本机编号和原 SDK 请求。查不到键会报错，不会新建问题或发送消息。
+
 **任务已完成，回信还没保存就退出了怎么办？** 接收端重启后，沿用原信箱和配对，用任务记录中的请求编号和会话编号运行 [`incoming_message`](docs/adapters.md#how-do-i-reopen-an-incoming-a2a-question-after-a-restart)，即可只读找回原题，发起端可以离线。独立核实结果后，用 [`record_verified_answer`](docs/adapters.md#how-do-i-recover-a-confirmed-result-without-rerunning-the-skill) 补写答复。发起端重试原请求即可取回，不会重新执行任务。无法核实时保留待核对状态。
 
 运行 `python -B bench_a2a_replay.py`，让[同一进程中的 24 个接收实例同时处理同一个请求](docs/adapters.md#how-can-i-measure-a-burst-of-a2a-retries)。接收端在同一个 SQLite 只读快照里核对原信、两条回执和已有回信。检查 `completed` 为 24、`timeouts` 为 0、`skill_calls` 和 `stored_replies` 均为 1。

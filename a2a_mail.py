@@ -4,6 +4,7 @@ from argparse import Namespace
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 import os
+import re
 import sqlite3
 import sys
 from threading import Event, Lock, get_ident
@@ -80,6 +81,14 @@ def reply_id(request_id):
     # A convention of this pair, not an A2A requirement. A context can have
     # multiple outstanding questions and cannot by itself identify the parent.
     return str(uuid5(UUID(request_id), "reply"))
+
+
+def _send_key(key):
+    require(isinstance(key, str) and key, "Missing local request key")
+    token = "a2a:send:" + key
+    # The CLI validates the full token on send. A snapshot bypasses its parser.
+    require(re.fullmatch(r"[\w.:-]{1,128}", token), "Invalid local request key")
+    return token
 
 
 def received_key(answer_id):
@@ -184,9 +193,16 @@ class MailPair:
             and text.isprintable(),
             "Expected a single printable line",
         )
-        require(isinstance(key, str) and key, "Missing local request key")
-        mid = self._post(self.role, self.peer, "a2a:send:" + key, text)["id"]
+        mid = self._post(self.role, self.peer, _send_key(key), text)["id"]
         return mid, self.request(mid)
+
+    def request_by_key(self, key):
+        """Recover a prepared request with the original key, without posting it."""
+        token = _send_key(key)
+        with read_snapshot(self._db) as db:
+            mid = self._question_id(db, self.role, self.peer, token)
+            original = self._inbox_note(db, mid, self.role, self.peer, None)
+        return mid, to_request(original, peer=self.peer, scope=self.scope)
 
     def request(self, mid):
         original = read_one(self.local, self.room, self.peer, mid)
@@ -205,6 +221,9 @@ class MailPair:
         return self._reply(mid, self.peer, received_key(answer.message_id), text)
 
     def _inbox_text(self, db, mid, source, recipient, parent):
+        return self._inbox_note(db, mid, source, recipient, parent)["text"]
+
+    def _inbox_note(self, db, mid, source, recipient, parent):
         # An absent selector would turn a targeted read into an inbox scan.
         require(type(mid) is int and 1 <= mid <= MAX_ID, "Invalid message ID")
         args = Namespace(
@@ -220,7 +239,7 @@ class MailPair:
             and note["reply_to"] == parent,
             "Inbox mismatch",
         )
-        return note["text"]
+        return note
 
     def _replay_id(self, db, mid, request_key, answer_key) -> int | None:
         """Require the adapter receipt and the question's direct replies to agree."""
@@ -291,7 +310,7 @@ class MailPair:
         """
         self._check_incoming_ids(message_id, context_id)
         with read_snapshot(self._db) as db:
-            mid = self._incoming_id(db, "a2a:in:" + message_id)
+            mid = self._question_id(db, self.peer, self.role, "a2a:in:" + message_id)
             text = self._inbox_text(db, mid, self.peer, self.role, None)
         require(isinstance(text, str), "Invalid stored question")
         message = Message(
@@ -355,15 +374,15 @@ class MailPair:
             _, saved = self._stored_request(db, message_id, text)
             return saved
 
-    def _incoming_id(self, db, key):
+    def _question_id(self, db, source, recipient, key):
         receipt = handle(
             db,
             Namespace(
-                action="lookup", room=self.room, role=self.peer, key=key, details=False
+                action="lookup", room=self.room, role=source, key=key, details=False
             ),
         )
         require(
-            valid_lookup(receipt, [self.role], details=False)
+            valid_lookup(receipt, [recipient], details=False)
             and receipt["reply_to"] is None,
             "Invalid A2A request receipt",
         )
@@ -371,7 +390,7 @@ class MailPair:
 
     def _stored_request(self, db, message_id, text):
         key = "a2a:in:" + message_id
-        mid = self._incoming_id(db, key)
+        mid = self._question_id(db, self.peer, self.role, key)
         return mid, self._checked_answer(db, mid, text, key, "a2a:answer:" + message_id)
 
     def record_verified_answer(self, message, answer):

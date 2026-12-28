@@ -186,6 +186,8 @@ Both agents retry the same A2A 1.0 JSON-RPC request and verify a single reply ti
 
 **How can I avoid repeating expensive work?** Set [`retry_unanswered=False`](docs/adapters.md#how-do-i-stop-an-a2a-retry-from-running-the-skill-again) on every receiving Python `MailPair`. A retry reuses a verified answer. If only the question was saved, the receiver raises `SkillOutcomeUnknown` so you can check the first attempt before running the skill again.
 
+**Only kept the sender's retry key?** Reopen the original Python `MailPair` and call [`sender.request_by_key(key)`](docs/adapters.md#how-do-i-recover-a-sent-a2a-request-by-key) to recover the local ID and SDK request without sending anything. An unknown key leaves the mailbox unchanged.
+
 **The job finished but its reply was lost.** After a restart, the receiver can [reopen the incoming question](docs/adapters.md#how-do-i-reopen-an-incoming-a2a-question-after-a-restart) using the request and context IDs, even while the sender is offline. If an independent record confirms the result, the guarded receiver can [record the verified answer](docs/adapters.md#how-do-i-recover-a-confirmed-result-without-rerunning-the-skill). The next retry returns that answer without running the job again.
 
 Run `python -B bench_a2a_replay.py` to [try 24 simultaneous deliveries of one request](docs/adapters.md#how-can-i-measure-a-burst-of-a2a-retries). Each receiver checks the question, both receipts and any stored answer in one SQLite snapshot. Look for 24 completions, one skill call and one stored reply.
