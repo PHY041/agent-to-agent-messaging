@@ -245,6 +245,16 @@ def _transfer(source, target, filename):
         out.write(path.read_bytes())
 
 
+def _stage(root, action, folder, source, filename, **expected):
+    # Simulate a download outside the handoff folder. Check both the first
+    # publication and an identical retry in separate processes.
+    _transfer(source, root, filename)
+    command = _peer_command(root, action, folder, None)
+    command.extend(["--from-file", str(root / filename)])
+    for state in ("prepared", "already_prepared"):
+        _expect(_run(root, command), status=state, **expected)
+
+
 def run_shared_demo():
     """Share only the exchange folder. The two databases stay private."""
     return run_peer_demo(shared=True)
@@ -324,14 +334,8 @@ def run_peer_demo(*, shared=False):
                     status=state,
                 )
             if not shared:
-                # Simulate a download outside the export. A checks the file
-                # before making it visible to a collector, including on retry.
                 stage = "stage-reply"
-                _transfer(incoming, a, "reply.json")
-                command = _peer_command(a, "stage-reply", original, None)
-                command.extend(["--from-file", str(a / "reply.json")])
-                for state in ("prepared", "already_prepared"):
-                    _expect(_run(a, command), reply_to=mid, status=state)
+                _stage(a, stage, original, incoming, "reply.json", reply_to=mid)
 
             stage = "collect"
             saved = (
@@ -369,7 +373,16 @@ def run_peer_demo(*, shared=False):
                     receipt="handled",
                 )
             if not shared:
-                _transfer(original, incoming, "handoff-receipt.json")
+                stage = "stage-receipt"
+                _stage(
+                    b,
+                    stage,
+                    incoming,
+                    original,
+                    "handoff-receipt.json",
+                    id=rid,
+                    reply_to=local,
+                )
             stage = "verify"
             checked = (
                 _wait_result(verifier) if shared else _peer(b, "verify", incoming, rid)

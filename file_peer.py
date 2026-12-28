@@ -89,7 +89,7 @@ def _selected_reply(args, question, key, *, recovery_text=None, timeout=5.0):
             require(row, "Select a direct reply")
             text = row[0]
         require(_note(text), "Invalid reply")
-        if args.action == "verify":
+        if args.action in ("stage-receipt", "verify"):
             # Even a supplied ID cannot disambiguate two identical replies.
             # The receipt binds the content, never the reviewer's local ID.
             matches = db.execute(
@@ -275,14 +275,13 @@ def main():
             "stage-reply",
             "receipt-status",
             "receipt",
+            "stage-receipt",
             "verify",
         ],
-        help="Receive and pack on the reviewer's computer. On the sender's "
-        "computer, stage-reply checks the returned file and places it in the "
-        "original export folder before collection. After the sender "
-        "acknowledges or answers the collected reply, receipt-status looks up "
-        "the sender's local IDs in the original export folder without writing. "
-        "Use receipt there to prepare a receipt and verify on the reviewer's computer.",
+        help="The reviewer uses receive and pack. The sender checks the returned "
+        "file with stage-reply before collection. After handling the reply, the "
+        "sender can look up local IDs with receipt-status and prepare a receipt "
+        "with receipt. The reviewer uses stage-receipt and verify.",
     )
     parser.add_argument("room")
     parser.add_argument("sender", help="Local role representing the original sender")
@@ -295,15 +294,16 @@ def main():
         type=Path,
         action=AddressOption,
         metavar="PATH",
-        help="Only for stage-reply. Use a manually transferred local reply file. "
-        "Existing replies stay in place. A waiting collector can pick it up.",
+        help="Use a manually transferred local file with stage-reply or "
+        "stage-receipt. Existing files stay in place. A waiting collect or "
+        "verify command can see a newly published file immediately.",
     )
     parser.add_argument(
         "--reply-id",
         type=_reply_id,
         action=AddressOption,
-        help="Local reply ID. Required for pack and receipt. Omit for verify "
-        "to recover a unique match from the original files and receipt.",
+        help="Local reply ID. Required for pack and receipt. Omit for "
+        "stage-receipt or verify to recover a unique matching reply.",
     )
     parser.add_argument(
         "--wait",
@@ -314,10 +314,11 @@ def main():
         "the local folder. By default, check once. No files are sent.",
     )
     args = parser.parse_args()
-    if args.action == "stage-reply" and args.from_file is None:
-        parser.error("stage-reply requires --from-file PATH")
-    if args.action != "stage-reply" and args.from_file is not None:
-        parser.error("only stage-reply accepts --from-file")
+    if args.action in ("stage-reply", "stage-receipt"):
+        if args.from_file is None:
+            parser.error(f"{args.action} requires --from-file PATH")
+    elif args.from_file is not None:
+        parser.error("only stage-reply and stage-receipt accept --from-file")
     if args.wait is not None and args.action != "verify":
         parser.error("only verify accepts --wait")
     if (
@@ -381,6 +382,24 @@ def main():
             stage = "publish"
             status = _publish(args.directory, question, answer)
             result = dict(id=rid, reply_to=parent, status=status)
+        elif args.action == "stage-receipt":
+            stage = "verify"
+            folder = args.directory.lstat()
+            answer = _packed_answer(args.directory / "reply.json", question)
+            stage = "incoming"
+            receipt = read_file(args.from_file)
+            require(receipt == _receipt_data(question, answer), "Receipt mismatch")
+            stage = "selection"
+            mailbox = args.db.lstat()
+            parent, rid, local = _selected_reply(
+                args, question, key, recovery_text=answer["reply"]
+            )
+            require(local == answer, "Wrong local reply")
+            _same_entry(args.db, mailbox)
+            stage = "publish"
+            _same_entry(args.directory, folder)
+            status = _publish(args.directory, question, answer, receipt=receipt)
+            result = dict(id=rid, reply_to=parent, status=status)
         else:
             stage = "verify"
             deadline = monotonic() + args.wait if args.wait is not None else None
@@ -438,7 +457,7 @@ def main():
             "question": "Check the local roles, folder and original question.json.",
             "receive": "Check the local room and inbox before retrying the same import.",
             "export": "Check the sender's original export, roles and any replies already saved in the mailbox.",
-            "incoming": "Check the complete reply file, its ticket and any previously collected answer.",
+            "incoming": "Check the transferred file and its ticket against the original question and reply.",
             "selection": "Check the imported question, reviewer and local reply ID. Verification needs one matching direct reply and cannot distinguish identical answers.",
             "receipt": "Check the original export, matching file reply and any existing receipt. The sender must have acknowledged or answered that reply.",
             "publish": "Check the private folder and inspect any existing output before retrying.",

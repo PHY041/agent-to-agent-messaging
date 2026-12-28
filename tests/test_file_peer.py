@@ -248,14 +248,88 @@ class FilePeerTest(unittest.TestCase):
             file_peer.main()
         return json.loads(out.getvalue())
 
-    def test_verify_recovers_local_id_when_receipt_arrives_during_wait(self):
+    def prepare_receipt(self):
         saved, local = self.collect_answer()
         self.sender("ack", "launch", str(saved), "--as", "planner")
         self.command("receipt", saved)
-        staged = self.folder / "staged.json"
-        shutil.copyfile(self.receipt, staged)
-        result = self.wait_during(lambda _: staged.rename(self.returned))
+        return local
+
+    def test_verify_recovers_local_id_when_receipt_arrives_during_wait(self):
+        local = self.prepare_receipt()
+        incoming = self.peer / "returned 收据.json"
+        shutil.copyfile(self.receipt, incoming)
+        source = ("--from-file", incoming)
+        paths = (self.peer / "demo.db", self.note, self.reply, incoming)
+        before = [path.read_bytes() for path in paths]
+        expected = dict(id=local, reply_to=self.local_id, status="prepared")
+
+        def publish(_):
+            self.assertEqual(self.command("stage-receipt", options=source), expected)
+
+        result = self.wait_during(publish)
         self.assertEqual(result, self.command("verify", local))
+        self.assertEqual(
+            self.command("stage-receipt", local, options=source),
+            dict(expected, status="already_prepared"),
+        )
+        self.assertFalse(self.returned.samefile(incoming))
+        self.assertEqual(read_file(self.returned), read_file(incoming))
+        self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def test_stage_receipt_requires_one_source_and_never_waits(self):
+        source = ("--from-file", self.receipt)
+        for options in ((), source * 2, source + ("--wait", "1")):
+            self.command("stage-receipt", options=options, rejected="usage")
+        self.command("verify", options=source, rejected="usage")
+
+    def test_stage_receipt_requires_a_unique_local_match_and_original_files(self):
+        local = self.prepare_receipt()
+        source = ("--from-file", self.receipt)
+        later = self.draft("later", "Different draft")
+        self.command("stage-receipt", later, options=source, rejected="selection")
+        self.draft("same", read_file(self.reply)["reply"])
+        for rid in (local, None):
+            self.command("stage-receipt", rid, options=source, rejected="selection")
+        self.reply.unlink()
+        self.command("stage-receipt", options=source, rejected="verify")
+        self.note.unlink()
+        self.command("stage-receipt", options=source, rejected="question")
+        self.assertFalse(self.returned.exists())
+
+    def test_stage_receipt_checks_input_before_publishing_and_keeps_conflicts(self):
+        self.prepare_receipt()
+        incoming = self.peer / "download.json"
+        source = ("--from-file", incoming)
+        valid = read_file(self.receipt)
+        other = ("0" if self.ticket[0] != "0" else "1") + self.ticket[1:]
+        foreign = file_peer._receipt_data(
+            dict(read_file(self.note), ticket=other),
+            dict(read_file(self.reply), ticket=other),
+        )
+        different_answer = file_peer._receipt_data(
+            read_file(self.note), dict(read_file(self.reply), reply="Other draft")
+        )
+        for data in (
+            b"{",
+            b'{"status":"handled",' + self.receipt.read_bytes()[1:],
+            json.dumps(foreign).encode(),
+            json.dumps(different_answer).encode(),
+            json.dumps(dict(valid, status="pending")).encode(),
+            json.dumps(dict(valid, extra="private-value")).encode(),
+        ):
+            incoming.write_bytes(data)
+            self.command("stage-receipt", options=source, rejected="incoming")
+            self.assertEqual(incoming.read_bytes(), data)
+            self.assertFalse(self.returned.exists())
+
+        shutil.copyfile(self.receipt, incoming)
+        for data in (b"{", json.dumps(foreign).encode()):
+            self.returned.write_bytes(data)
+            self.command("stage-receipt", options=source, rejected="publish")
+            self.assertEqual(self.returned.read_bytes(), data)
+            self.assertEqual(
+                set(self.folder.iterdir()), {self.note, self.reply, self.returned}
+            )
 
     def test_wait_rejects_a_replacement_mailbox_even_with_identical_ids(self):
         saved, _ = self.collect_answer()
@@ -348,6 +422,10 @@ class FilePeerTest(unittest.TestCase):
         saved = exchange(*self.address, self.box, "collect", if_unanswered=True)
         self.sender("ack", "launch", str(saved["id"]), "--as", "planner")
         self.command("receipt", saved["id"])
+        self.command(
+            "stage-receipt", options=("--from-file", self.receipt), rejected="selection"
+        )
+        self.assertFalse(self.returned.exists())
         shutil.copyfile(self.receipt, self.returned)
         self.command("verify", rejected="selection")
 
