@@ -574,9 +574,28 @@ python3 link.py --db "$a" inbox review --as lead --replies-to-key draft
 
 Expect one reply on A with `id=2`, `reply_to=1` and the text “Please verify the totals.” B's local note stays on B. The two mailboxes track delivery separately.
 
-Repeating `receive` or `collect` with the same files and addresses returns the original local ID with `duplicate=true`. Repeating a matching `pack` reports `already_prepared`. If collection is uncertain, [check A's receipt](#did-the-mailbox-save-my-file-reply).
+Repeating `receive` or `collect` with the same files and addresses returns the original local ID with `duplicate=true`. Repeating a matching `pack` reports `already_prepared`. If collection is uncertain, [check A's receipt by question ID](#did-the-mailbox-save-my-file-reply) or [look up the original folder](#did-i-already-collect-the-reply).
 
 If B gets `file_peer_failed` on stderr, check `stage` and `hint`. For `question` or `receive`, verify B's local roles, room and original `question.json`. For `selection`, [find the reviewer's direct reply](#how-do-i-find-my-own-replies-after-a-restart) to the imported question. For `publish`, check folder permissions and hard-link support, then inspect any existing `reply.json` before retrying.
+
+### Did I already collect the reply?
+
+After a restart, the sender can check the original export folder on A without either message ID. Use the existing mailbox, room and roles from the [two-computer example](#how-do-i-exchange-a-review-between-two-computers).
+
+```sh
+python3 file_peer.py --db "$a" collect-status review lead reviewer "$folder_a"
+```
+
+| Status | What A can verify | Next step |
+| --- | --- | --- |
+| `waiting` | No local reply file or saved answer from this reviewer | Check the transfer before using `stage-reply`. |
+| `staged` | A matching reply file is present, with no saved answer yet | Run `collect` with `--if-unanswered` and the question ID in `reply_to`. |
+| `pending` | The reply is in A's inbox | Read it by its local `id` and acknowledge or answer it. |
+| `handled` | A acknowledged or answered the saved reply | Check [`receipt-status`](#how-can-i-recover-the-senders-reply-id-from-the-export-folder) before preparing a receipt. |
+
+For example, `{"reply_to":1,"status":"pending","id":2}` means A can run `python3 link.py --db "$a" inbox review --as lead --only 2`. Only the last two states include a reply ID. The lookup neither changes the mailbox nor writes or transfers files.
+
+The check matches the export and ticket. A saved reply must match both the file key and the contents of `reply.json`. If the only answer came through another channel, the lookup stops with `stage=collection`. The same applies if the file is missing after collection or a receipt conflicts with the mailbox. Inspect the local files and mailbox before retrying. A matching file alone cannot establish who sent it.
 
 ### How can the reviewer check an offline receipt?
 

@@ -32,7 +32,7 @@ python3 bench_recovery.py
 重启后忘了回信编号？以下只读查询都省略 `--reply-id`。
 
 - **复核方** · 打包前，用 [`pack-status`](docs/adapters.md#how-can-i-recover-the-reviewers-reply-id-before-packing) 按原问题找回自己的回信编号。回传后，用 [`verify --wait 30`](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt) 等待并核对收据，最多等 30 秒。
-- **提问方** · 签收或答复回信后，用 [`receipt-status`](docs/adapters.md#how-can-i-recover-the-senders-reply-id-from-the-export-folder) 从原导出目录找回本机的问题和回信编号。
+- **提问方** · 对原导出目录运行 [`collect-status`](docs/adapters.md#did-i-already-collect-the-reply)，区分等待回信、文件已就绪、已收进信箱待处理和已处理。回信入箱后还能找回本机编号。签收或答复后，用 [`receipt-status`](docs/adapters.md#how-can-i-recover-the-senders-reply-id-from-the-export-folder) 检查收据是否已生成。
 
 [消息约定](docs/protocol.md) · [接入说明](docs/adapters.md) · [Pipyard 像素看板](https://github.com/PHY041/pipyard-agents)
 

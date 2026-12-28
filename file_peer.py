@@ -265,6 +265,38 @@ def _existing_reply(folder, question):
     return None
 
 
+def _collect_status(args, question):
+    """Recover the sender's next step without staging or collecting a reply."""
+    folder = args.directory.lstat()
+    mailbox = args.db.lstat()
+    packed = _existing_reply(args.directory, question)
+    with read_snapshot(args.db) as db:
+        record = _export_record(db, args, question)
+        rid = record["file_key_reply_id"]
+        if rid is None:
+            require(not record["reply_ids"], "Already answered by another route")
+            status = "waiting" if packed is None else "staged"
+        else:
+            require(
+                packed is not None and packed["reply"] == _saved_text(db, rid),
+                "Missing or changed file reply",
+            )
+            pending, _ = _outstanding_ids(
+                db, args.room, args.sender, [rid], replies=True
+            )
+            status = "pending" if pending else "handled"
+
+    require(_existing_reply(args.directory, question) == packed, "Reply changed")
+    if status != "handled":
+        require(not _present(args.directory / RECEIPT_FILE), "Unexpected receipt")
+    _same_entry(args.db, mailbox)
+    _same_entry(args.directory, folder)
+    result = dict(reply_to=record["message_id"], status=status)
+    if rid is not None:
+        result["id"] = rid
+    return result
+
+
 def _pack_status(args, question, key):
     folder = args.directory.lstat()
     mailbox = args.db.lstat()
@@ -340,6 +372,7 @@ def main():
             "pack-status",
             "pack",
             "stage-reply",
+            "collect-status",
             "receipt-status",
             "receipt",
             "stage-receipt",
@@ -347,7 +380,8 @@ def main():
         ],
         help="The reviewer uses receive and pack. Use pack-status to look up "
         "a reply ID without writing a file. The sender checks the returned "
-        "file with stage-reply before collection. After handling the reply, the "
+        "file with stage-reply before collection. Use collect-status to find "
+        "the sender's next step without writing. After handling the reply, the "
         "sender can look up local IDs with receipt-status and prepare a receipt "
         "with receipt. The reviewer uses stage-receipt and verify.",
     )
@@ -391,9 +425,8 @@ def main():
         parser.error("only receive, stage-reply and stage-receipt accept --from-file")
     if args.wait is not None and args.action != "verify":
         parser.error("only verify accepts --wait")
-    if (
-        args.action in ("receive", "pack-status", "stage-reply", "receipt-status")
-        and args.reply_id is not None
+    if args.reply_id is not None and (
+        args.action.endswith("-status") or args.action in ("receive", "stage-reply")
     ):
         parser.error(f"omit --reply-id for {args.action}")
     if args.action == "pack" and args.reply_id is None:
@@ -437,6 +470,9 @@ def main():
             _same_entry(args.directory, folder)
             status = _publish(args.directory, question, answer)
             result = dict(reply_to=parent, status=status)
+        elif args.action == "collect-status":
+            stage = "collection"
+            result = _collect_status(args, question)
         elif args.action in ("receipt-status", "receipt"):
             stage = "receipt"
             folder = args.directory.lstat()
@@ -556,6 +592,7 @@ def main():
             "question": "Check the local roles, folder and original question.json.",
             "receive": "Check the local room and inbox before retrying the same import.",
             "export": "Check the sender's original export, roles and any replies already saved in the mailbox.",
+            "collection": "Check the original export, roles, reply file and any saved answer or receipt before retrying.",
             "incoming": "Check the complete transferred file, its ticket and any original handoff files.",
             "selection": "Check the imported question, reviewer and local reply ID. Verification needs one matching direct reply and cannot distinguish identical answers.",
             "receipt": "Check the original export, matching file reply and any existing receipt. The sender must have acknowledged or answered that reply.",
