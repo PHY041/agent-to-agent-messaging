@@ -1,0 +1,177 @@
+"""Import synthetic saved reviews into a disposable local mailbox."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import os
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from threading import Barrier
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+import link
+from mail_check import isolated_env
+from pipyard_mail import demo, save_exchange
+
+
+class SavedReviewTest(unittest.TestCase):
+    def setUp(self):
+        home = TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        root = Path(home.name)
+        env = patch.dict(os.environ, isolated_env(root), clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.db = root / "work.db"
+        self.mail("create work lead desk")
+        self.ticket = dict(
+            provider="worker",
+            id=str(uuid4()),
+            receipt="a" * 32,
+            key="b" * 32,
+            text="Ready? 🌱",
+        )
+
+    def mail(self, command):
+        args = link.cli().parse_args(["--db", str(self.db), *command.split()])
+        return link.run_mailbox_command(args)
+
+    def save(self, ticket=None, **changes):
+        ticket = self.ticket if ticket is None else ticket
+        saved = dict(ticket, status="answered", reply="Ready.") | changes
+        return save_exchange(self.db, "work", "lead", "desk", ticket, saved)
+
+    def test_demo_recovers_only_the_first_pair_in_a_disposable_room(self):
+        before = self.db.read_bytes()
+        report = demo()
+        self.assertEqual(
+            report["first"], dict(question_id=1, reply_id=2, duplicate=False)
+        )
+        self.assertEqual(
+            report["second"], dict(question_id=3, reply_id=4, duplicate=False)
+        )
+        self.assertEqual(report["recovered"], dict(report["first"], duplicate=True))
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_replay_preserves_acknowledged_reply(self):
+        first = self.save()
+        self.assertEqual(first, dict(question_id=1, reply_id=2, duplicate=False))
+        self.assertEqual(
+            self.mail("thread work")["messages"],
+            [
+                dict(id=1, source="lead", to=["desk"], text="Ready? 🌱", reply_to=None),
+                dict(id=2, source="desk", to=["lead"], text="Ready.", reply_to=1),
+            ],
+        )
+        self.mail("ack work 2 --as lead")
+        self.assertEqual(self.save(), dict(first, duplicate=True))
+        self.assertEqual(self.mail("status work 1")["recipients"], {"desk": "answered"})
+        self.assertEqual(
+            self.mail("status work 2")["recipients"], {"lead": "acknowledged"}
+        )
+
+    def test_new_receipt_for_identical_text_gets_its_own_pair(self):
+        self.save()
+        other = dict(self.ticket, receipt="c" * 32, key="d" * 32)
+        self.assertEqual(
+            self.save(other), dict(question_id=3, reply_id=4, duplicate=False)
+        )
+        self.assertEqual(self.save()["reply_id"], 2)
+        self.assertEqual(self.save(other)["reply_id"], 4)
+
+    def test_provider_formats_and_text_limits(self):
+        formats = {"codex": "d" * 16, "claude": "e" * 12 + ":" + "1" * 15}
+        for provider, receipt in formats.items():
+            ticket = dict(self.ticket, provider=provider, receipt=receipt)
+            ticket.update(key=uuid4().hex, text="q" * 500)
+            self.assertFalse(self.save(ticket, reply="r" * 2000)["duplicate"])
+
+    def test_saved_result_must_match_the_original_ticket(self):
+        before = self.db.read_bytes()
+        for change in (
+            dict(provider="codex"),
+            dict(id=str(uuid4())),
+            dict(receipt="c" * 32),
+            dict(key="d" * 32),
+            dict(text="Different"),
+            dict(status="pending"),
+            dict(command="extra"),
+            dict(reply=" "),
+            dict(reply="a\nb"),
+            dict(reply="r" * 2001),
+            dict(reply=None),
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.save(**change)
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_invalid_even_if_both_inputs_agree(self):
+        before = self.db.read_bytes()
+        for change in (
+            dict(provider="other"),
+            dict(id="not-a-uuid"),
+            dict(id="A" * 8 + self.ticket["id"][8:]),
+            dict(key="G" * 32),
+            dict(receipt="a" * 16),
+            dict(provider="codex"),
+            dict(provider="claude", receipt="a" * 12 + ":" + "1" * 16),
+            dict(provider="claude", receipt="a" * 12 + ":١"),
+            dict(command="extra"),
+            dict(text="  /help"),
+            dict(text=" !run"),
+            dict(text=" "),
+            dict(text="a\tb"),
+            dict(text="q" * 501),
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.save(dict(self.ticket, **change))
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_unknown_or_repeated_role_is_rejected(self):
+        saved = dict(self.ticket, status="answered", reply="Ready.")
+        before = self.db.read_bytes()
+        addresses = ("other lead desk", "work lead lead", "work x desk", "work lead x")
+        for address in addresses:
+            with self.subTest(address=address), self.assertRaises(ValueError):
+                save_exchange(self.db, *address.split(), self.ticket, saved)
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_replay_cannot_change_reply_receipt_or_retry_key(self):
+        self.save()
+        before = self.db.read_bytes()
+        with self.assertRaises(ValueError):
+            self.save(reply="Changed")
+        with self.assertRaises(ValueError):
+            self.save(dict(self.ticket, key="d" * 32))
+        with self.assertRaises(ValueError):
+            self.save(dict(self.ticket, receipt="c" * 32))
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_simultaneous_imports_commit_once(self):
+        start = Barrier(3, timeout=10)
+
+        def save(_):
+            start.wait()
+            return self.save()
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(save, range(3)))
+        first = dict(question_id=1, reply_id=2, duplicate=False)
+        self.assertCountEqual(results, [first] + [dict(first, duplicate=True)] * 2)
+        self.assertEqual(len(self.mail("thread work")["messages"]), 2)
+
+    def test_reply_failure_rolls_back_question_and_delivery(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute(
+                """CREATE TRIGGER reject_reply BEFORE INSERT ON messages
+                   WHEN NEW.reply_to IS NOT NULL
+                   BEGIN SELECT RAISE(ABORT, 'reply refused'); END"""
+            )
+            with self.assertRaises((sqlite3.IntegrityError, ValueError)):
+                self.save()
+            for table in ("messages", "deliveries"):
+                self.assertEqual(db.execute(f"SELECT * FROM {table}").fetchall(), [])
+            db.execute("DROP TRIGGER reject_reply")
+        self.assertEqual(self.save(), dict(question_id=1, reply_id=2, duplicate=False))
