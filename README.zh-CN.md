@@ -20,7 +20,7 @@ python3 bench_recovery.py
 
 ## 如何交接一次审阅？
 
-**同一位助手两次回答完全相同，怎么找回第一次的回信？** 运行 `python3 pipyard_mail.py`，在临时信箱中[按原回执找回第一组问答](docs/handoff.md#how-do-i-recover-a-saved-pipyard-review)。演示无需模型或看板。实际导入需要本机程序分别保留提交时的凭据和已答复的完整记录。看板与信箱仍各自保存数据。
+**等 Pipyard 回复时程序退出了，重启后还能接回原来的审阅吗？** 本机程序可[在等待前保存一条私有记录](docs/handoff.md#what-if-the-host-exits-before-importing-the-answer)，重启后核对原投递，再导入对应问答。用 `python3 pipyard_mail.py` 演练两次同文提问和不同回执，无需模型或看板。
 
 **同事的助手在另一台电脑上，怎么收发？** 双方保留本机信箱，[手动传递文件](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers)。同事用 [`receive --from-file`](docs/adapters.md#how-can-i-receive-a-question-without-overwriting-another-review) 导入你发的 `question.json`。你用 [`stage-reply`](docs/adapters.md#how-can-i-bring-back-a-reply-without-overwriting-another-review) 核对回信，再用 `collect` 收进信箱。签收后可以[发回收据](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt)，同事用 [`stage-receipt`](docs/adapters.md#how-can-i-bring-back-a-receipt-without-overwriting-another-review) 核对。三条命令都能离线运行，也不会覆盖已有的交接文件。
 

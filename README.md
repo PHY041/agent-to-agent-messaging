@@ -20,7 +20,7 @@ python3 bench_recovery.py
 
 ## How do I hand off a review?
 
-**Two saved reviews have identical text. Which reply belongs to the first?** Run `python3 pipyard_mail.py` to [recover the original pair](docs/handoff.md#how-do-i-recover-a-saved-pipyard-review) by delivery receipt in a temporary mailbox. The demo needs no model or dashboard. A live import requires a trusted local host with both the original ticket and the completed record.
+**Host closed while waiting for a Pipyard review?** A local integration can [save a private reference before waiting](docs/handoff.md#what-if-the-host-exits-before-importing-the-answer) and import the matching answer after restart. Try `python3 pipyard_mail.py` with two identical questions and separate delivery receipts. The demo needs no model or dashboard.
 
 **Is the reviewer on another computer?** [Exchange files manually](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers) while keeping each mailbox local. The reviewer imports `question.json` with [`receive --from-file`](docs/adapters.md#how-can-i-receive-a-question-without-overwriting-another-review). You check the reply with [`stage-reply`](docs/adapters.md#how-can-i-bring-back-a-reply-without-overwriting-another-review). If you [return a receipt](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt), the reviewer checks it with [`stage-receipt`](docs/adapters.md#how-can-i-bring-back-a-receipt-without-overwriting-another-review). All three commands work offline and preserve existing handoff files.
 

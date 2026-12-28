@@ -27,6 +27,30 @@ Run `python3 pipyard_mail.py` from this checkout. Two synthetic reviews have the
 
 The demo creates a disposable mailbox. It needs no Pipyard installation, model, network or account. The two applications keep separate storage.
 
+### What if the host exits before importing the answer?
+
+When the host still has the original submission, call `pin_exchange` **before waiting for a reply**. Keep its two-field result in private storage. The entry key selects one delivery. The fingerprint checks the question, target, provider, receipt, entry key, active history generation and local mailbox route. The pin contains no question text or raw receipt.
+
+The following Python fragment runs inside a trusted host with history enabled. Use the ticket shape in [Connect a local host](#connect-a-local-host). Read the original entry key and active generation together when pinning. The generation is the current 32-character lowercase hex value from [Pipyard's history settings](https://github.com/PHY041/pipyard-agents/blob/17970673ea393a8eb4e73fae6dd0bdbe08cc93c6/pipyard.py#L738-L762).
+
+```python
+from pipyard_mail import pin_exchange, resume_exchange
+
+route = (db, "review", "lead", "reviewer")
+pin = pin_exchange(*route, ticket, generation=original_generation)
+# Persist pin under a unique local operation ID before waiting.
+
+# After a restart, restore the same route and pin. Read the current generation
+# and only the saved row at pin["key"] in one snapshot of active history.
+result = resume_exchange(*route, pin, saved, generation=current_generation)
+```
+
+Resume only when that row is complete. The adapter checks the binding inside the mailbox write transaction. Replaying the same completed record returns the original local IDs and preserves acknowledgements. On a missing pin, disabled history, eviction or mismatch, stop and review the original delivery. Do not recreate the pin from the answer or submit the question again.
+
+The host must supply a current, opted-in snapshot. The adapter does not poll Pipyard, turn on history or coordinate a transaction across the two stores. A pin cannot import a response that never reached history. Keep using `save_exchange` for a completed pair when you already have both original records. That call does not check the history generation or pin the route.
+
+Pausing and re-enabling history changes the generation even if an old entry survives. Moving or restoring the mailbox can change its path or file identity. Keep the mailbox stable during import. The pin assumes a trusted local store and cannot authenticate a peer or recover a deleted answer. The demo round-trips a synthetic pin in a temporary directory. It never reads real history.
+
 ### Connect a local host
 
 A trusted host can call [`save_exchange`](../pipyard_mail.py) for **one already answered delivery**. Use a dedicated room with fixed local roles. The adapter imports both messages in one transaction so a second reviewer never sees a new unanswered task. It leaves the imported reply pending for the sender to review. It does not contact a peer or change the dashboard.
