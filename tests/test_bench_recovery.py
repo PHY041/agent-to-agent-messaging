@@ -95,6 +95,48 @@ class RecoveryBenchmarkTest(unittest.TestCase):
             injected, "recover_status", "unknown_role", "fresh_key_guarded"
         )
 
+    def test_wrong_returned_id_fails_even_when_every_write_succeeded(self):
+        real_run = subprocess.run
+        for role, key, stage in (
+            ("reviewer-0", "original", "initial_audit"),
+            ("reviewer-1", "replacement", "final_audit"),
+        ):
+            with self.subTest(stage=stage):
+                changed = []
+                retries = []
+
+                def injected(cmd, **kwargs):
+                    result = real_run(cmd, **kwargs)
+                    if "reply" in cmd and "replacement" in cmd:
+                        retries.append(cmd[cmd.index("--as") + 1])
+                    if "reply" in cmd and role in cmd and key in cmd:
+                        receipt = json.loads(result.stdout)
+                        receipt["id"] = int(cmd[cmd.index("review") + 1])
+                        result.stdout = json.dumps(receipt)
+                        changed.append(role)
+                    return result
+
+                self.check_failure(injected, stage, "receipt_mismatch")
+                self.assertEqual(changed, [role])
+                self.assertEqual(len(retries), 0 if stage == "initial_audit" else 3)
+
+    def test_guarded_lookup_must_name_the_right_question_even_with_the_right_reply(
+        self,
+    ):
+        real_run = subprocess.run
+
+        def injected(cmd, **kwargs):
+            result = real_run(cmd, **kwargs)
+            if "status" in cmd and "reviewer-1" in cmd:
+                receipt = json.loads(result.stdout)
+                receipt["id"] += 1
+                result.stdout = json.dumps(receipt)
+            return result
+
+        self.check_failure(
+            injected, "recover_status", "invalid_result", "fresh_key_guarded"
+        )
+
     def test_eight_reviewers_recover_three_lost_results_without_extra_replies(self):
         script = Path(__file__).resolve().parents[1] / "bench_recovery.py"
         with TemporaryDirectory() as tmp:
@@ -131,13 +173,42 @@ class RecoveryBenchmarkTest(unittest.TestCase):
 
     def test_duplicate_cannot_hide_a_missing_or_misdirected_answer(self):
         parents = {"one": 1, "two": 2}
-        answer = dict(source="one", reply_to=1, to=["lead"], text="Checked by one")
-        self.assertEqual(_score([answer, answer], parents), (1, 1))
+        answer = dict(
+            id=3, source="one", reply_to=1, to=["lead"], text="Checked by one"
+        )
+        extra = answer | dict(id=4)
+        self.assertEqual(
+            _score([answer, extra], parents, {"one": (3, False)}, {}), (1, 1, 0)
+        )
         for change in (
+            dict(id=3),
+            dict(id=4.0),
+            dict(id=2**63),
+            dict(reply_to=True),
             dict(reply_to=2),
             dict(to=["two"]),
             dict(source="two"),
             dict(text="other"),
         ):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                _score([answer | change], parents)
+                _score([answer, extra | change], parents, {}, {})
+
+    def test_receipts_must_match_role_and_whether_the_reply_was_reused(self):
+        parents = {"one": 1, "two": 2}
+        originals = {"one": 4, "two": 3}
+        rows = [
+            dict(
+                id=mid,
+                source=role,
+                reply_to=parents[role],
+                to=["lead"],
+                text=f"Checked by {role}",
+            )
+            for mid, role in ((3, "two"), (4, "one"), (5, "one"))
+        ]
+        # A real extra reply is still countable, even if the policy expected none.
+        receipts = {"one": (5, False), "two": (3, True)}
+        self.assertEqual(_score(rows, parents, receipts, originals), (2, 1, 1))
+        for wrong in ((3, False), (4, False), (5, True), (4.0, True), ("5", False)):
+            with self.subTest(receipt=wrong), self.assertRaises(ValueError):
+                _score(rows, parents, receipts | {"one": wrong}, originals)

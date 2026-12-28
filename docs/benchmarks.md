@@ -25,8 +25,8 @@ Each run has eight reviewer roles and three lost confirmations **per policy**. T
 ### How to reproduce or challenge the result
 
 1. Send eight identical questions, each addressed to a different reviewer. Start eight CLI processes to reply concurrently. Each answer identifies its reviewer.
-2. Discard the successful command output for reviewers 1, 4 and 7. Independently verify the sender has all eight answers. The retrying processes receive no saved reply IDs.
-3. Retry those three replies in fresh processes under the chosen policy. Compare their returned IDs with the observer's original IDs. Check every answer's sender, recipient, parent ID and text. A duplicate can never compensate for a missing answer.
+2. Discard the successful command output for reviewers 1, 4 and 7. Read the sender's inbox independently. Verify all eight answers and match the five visible reply IDs to their reviewers and questions. The retrying processes receive no saved reply IDs.
+3. Retry those three replies in fresh processes under the chosen policy. Match each returned ID to the reviewer's answer in the inbox. A new write must identify a new row. A replay or guarded lookup must identify the original row. Check every answer's sender, recipient, parent ID and text.
 4. Repeat with a clean mailbox for each policy. The script exits nonzero on an unexpected outcome. The timer covers all three concurrent retries, process startup and any recovery reads. It excludes setup and the final audit. Speed varies by machine.
 
 The choice of eight reviewers and three affected roles draws on [ProtocolBench's failure scenario](https://github.com/ulab-uiuc/AgentProtocols/blob/main/scenarios/fail_storm_recovery/configs/config_a2a.yaml). Here the writes finish and the confirmations are discarded. [ProtocolBench](https://arxiv.org/abs/2510.17149) exercises model-backed agents and repeated outages. This local experiment has no model, network outage or mid-write crash. Its numbers cannot be compared with the paper's scores.
@@ -42,6 +42,7 @@ An unfinished trial exits with status 1, leaves stdout empty and writes a single
 Share only `policy`, `stage` and `reason` from the error in the [reproduction form](https://github.com/PHY041/agent-to-agent-messaging/issues/new?template=benchmark.yml). Keep paths, commands and raw logs private.
 
 - `initial_reply` and `retry_reply` identify different attempts. `recover_status` means the read after a guarded retry failed.
+- `receipt_mismatch` means a returned reply ID failed verification. For example, two reviewers could receive each other's IDs even when all eight answers arrived. The benchmark stops before retrying (`initial_audit`) or before printing scores (`final_audit`).
 - `database_or_io` covers database format, access, I/O and ID errors. A lock is only one possible cause.
 - `discarded_reply` means the test intentionally threw away stdout. If the command fails, `command_failed` leaves the write outcome unknown. The benchmark stops without repeating the failed command.
 
@@ -98,5 +99,7 @@ uv pip install --python "$work/tests/bin/python" -r "$work/tck/pyproject.toml"
 ## 在本机复测
 
 从仓库根目录运行 `python3 bench_recovery.py`。每组 8 个复核角色中，3 个丢失了写入成功的确认。换新键直接重发，提问方会多收到 3 封回信。沿用原键，或使用 `--if-unanswered` 后查询原信，均找回 3 个原编号，额外回信为 0。新键允许有意追加第二条意见，是否只答一次由调用方决定。
+
+即使 8 封回信全部送达，两位复核者也可能拿到彼此的编号。实验会用提问方的收件记录逐一核对首次可见的 5 个编号和重试返回的 3 个编号。新写入必须指向新增记录，恢复时必须指向该角色在原问题下的原回信。编号错配会报 `receipt_mismatch` 并停止计分。
 
 这组实验只模拟确认丢失。Canlah Lab 用 A2A 官方工具检查发现、名片结构与缓存，9 项通过、2 项跳过，MCP Inspector 验证了本机工具调用。跨电脑仍需手工传递文件。欢迎[提交复测结果](https://github.com/PHY041/agent-to-agent-messaging/issues/new?template=benchmark.yml)，请只提供合成测试的数据。
