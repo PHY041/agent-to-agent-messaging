@@ -896,11 +896,31 @@ python -B -m unittest \
   tests.test_a2a_mail.MailPairTests.test_overlapping_retry_waits_for_storage_and_recovers_a_lost_result
 ```
 
+### How do I reopen an incoming A2A question after a restart?
+
+If the receiver lost the SDK message, reopen the original `MailPair` with the same private mailbox, room, roles, scope and incoming context. Use the request's A2A message ID and context ID from a trusted job record. Both are canonical UUID strings. The sender can stay offline.
+
+```python
+message = receiver.incoming_message(
+    job["request_id"], context_id=job["context_id"]
+)
+```
+
+This local, read-only lookup checks the context against the configured pairing, finds the peer's request by key and reads only the addressed question in one snapshot. It returns a fresh SDK `Message` with the user role, both IDs and one text part. It omits transport metadata. It never creates a missing question, runs a skill, acknowledges a message or fetches reply text.
+
+Use `receiver.stored_answer(message)` separately to check for a verified reply. A missing question raises an error. A pending question with no answer returns `None` from `stored_answer`. The mailbox does not store a separate copy of the incoming context, so keep the original pairing and job record together. For a question you **sent**, use `sender.request(local_id)` instead.
+
+This offline test distinguishes two questions with identical text and checks the exact mailbox reads before and after recovery.
+
+```sh
+python -B -m unittest tests.test_a2a_mail.MailPairTests.test_incoming_message_reopens_only_the_requested_question
+```
+
 ### How do I recover a confirmed result without rerunning the skill?
 
 Suppose a worker finished a calculation and saved the result in a separate job log, then exited before saving its A2A reply. The [guarded receiver](#how-do-i-stop-an-a2a-retry-from-running-the-skill-again) now raises `SkillOutcomeUnknown`. If you can independently confirm the result, call `record_verified_answer` in the trusted receiving application. This local Python method requires `retry_unanswered=False`.
 
-Keep the original SDK request `message`. Take the request ID, context ID and answer text from the **confirmed job record**. Never infer a match from the question text or fill in missing identifiers from the request you want to repair.
+Use the original SDK request `message` or [reopen it locally](#how-do-i-reopen-an-incoming-a2a-question-after-a-restart). Take the request ID, context ID and answer text from the **confirmed job record**. Never infer a match from the question text or fill in missing identifiers from the request you want to repair.
 
 ```python
 from a2a.types import Message, Part, Role

@@ -267,13 +267,41 @@ class MailPair:
         )
         return receipt["id"]
 
+    def _check_incoming_ids(self, message_id, context_id):
+        for value in (context_id, message_id):
+            require(
+                isinstance(value, str)
+                and len(value) == 36
+                and str(UUID(value)) == value,
+                "Expected a canonical UUID",
+            )
+        require(str(self.incoming_context) == context_id, "Unexpected peer context")
+
     def _question(self, message):
         text = direct_text(message, Role.ROLE_USER)
         context_id, message_id = message.context_id, message.message_id
-        for value in (context_id, message_id):
-            require(str(UUID(value)) == value, "Expected a canonical UUID")
-        require(str(self.incoming_context) == context_id, "Unexpected peer context")
+        self._check_incoming_ids(message_id, context_id)
         return context_id, message_id, text
+
+    def incoming_message(self, message_id, *, context_id):
+        """Rebuild one inbound text message from a trusted pair and job record.
+
+        The mailbox stores the request ID and text. The caller must retain
+        the original context separately and reopen the same pairing.
+        """
+        self._check_incoming_ids(message_id, context_id)
+        with read_snapshot(self._db) as db:
+            mid = self._incoming_id(db, "a2a:in:" + message_id)
+            text = self._inbox_text(db, mid, self.peer, self.role, None)
+        require(isinstance(text, str), "Invalid stored question")
+        message = Message(
+            role=Role.ROLE_USER,
+            context_id=context_id,
+            message_id=message_id,
+            parts=[Part(text=text)],
+        )
+        direct_text(message, Role.ROLE_USER)
+        return message
 
     def receive(self, message, skill):
         """Persist an inbound request and return its stored answer on replay.
@@ -327,8 +355,7 @@ class MailPair:
             _, saved = self._stored_request(db, message_id, text)
             return saved
 
-    def _stored_request(self, db, message_id, text):
-        key = "a2a:in:" + message_id
+    def _incoming_id(self, db, key):
         receipt = handle(
             db,
             Namespace(
@@ -340,7 +367,11 @@ class MailPair:
             and receipt["reply_to"] is None,
             "Invalid A2A request receipt",
         )
-        mid = receipt["id"]
+        return receipt["id"]
+
+    def _stored_request(self, db, message_id, text):
+        key = "a2a:in:" + message_id
+        mid = self._incoming_id(db, key)
         return mid, self._checked_answer(db, mid, text, key, "a2a:answer:" + message_id)
 
     def record_verified_answer(self, message, answer):
