@@ -293,12 +293,15 @@ def run_peer_demo(*, shared=False):
                 original = _export(a, mid)
                 incoming = b / "exchange"
                 incoming.mkdir(mode=0o700)
-                _transfer(original, incoming, "question.json")
+                _transfer(original, b, "question.json")
 
             stage = "receive"
-            received = _peer(b, "receive", incoming)
+            command = _peer_command(b, "receive", incoming, None)
+            if not shared:
+                command.extend(["--from-file", str(b / "question.json")])
+            received = _run(b, command)
             local = _expect(received, id=2, duplicate=False)["id"]
-            _expect(_peer(b, "receive", incoming), id=local, duplicate=True)
+            _expect(_run(b, command), id=local, duplicate=True)
             prompt = dict(
                 id=local,
                 source="planner",

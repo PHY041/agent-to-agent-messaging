@@ -18,11 +18,12 @@ from time import monotonic, sleep
 from file_drop import AddressOption, _receipt, read_file
 from link import (
     _outstanding_ids,
+    handle,
+    mailbox_transaction,
     name,
     read_snapshot,
     recipients,
     require,
-    run_mailbox_command,
 )
 
 
@@ -40,7 +41,11 @@ def _note(text):
 
 def _question(folder):
     require(not folder.is_symlink() and folder.is_dir(), "Use a private folder")
-    data = read_file(folder / "question.json")
+    return _read_question(folder / "question.json")
+
+
+def _read_question(path):
+    data = read_file(path)
     require(
         set(data) == {"question", "ticket"}
         and _note(data["question"])
@@ -51,19 +56,16 @@ def _question(folder):
     return data
 
 
-def _receive(args, question, key):
-    # Reuse the normal write transaction and retry checks. Keep both the
-    # ticket and the text out of subprocess arguments.
-    return run_mailbox_command(
-        argparse.Namespace(
-            db=args.db,
-            action="send",
-            room=args.room,
-            role=args.sender,
-            to=[args.reviewer],
-            text=question["question"],
-            key=key,
-        )
+def _incoming_message(args, question, key):
+    # Keep both the ticket and the text out of subprocess arguments.
+    return argparse.Namespace(
+        db=args.db,
+        action="send",
+        room=args.room,
+        role=args.sender,
+        to=[args.reviewer],
+        text=question["question"],
+        key=key,
     )
 
 
@@ -196,12 +198,18 @@ def _packed_answer(path, question):
     return answer
 
 
-def _receipt_present(path, expected):
-    # Only a missing directory entry can start or continue a wait. A dangling
-    # link, partial file or disappearance after the probe must stop the check.
+def _present(path):
+    # A dangling symlink is still an occupied name.
     try:
         path.lstat()
     except FileNotFoundError:
+        return False
+    return True
+
+
+def _receipt_present(path, expected):
+    # Only a missing directory entry can start or continue a wait.
+    if not _present(path):
         return False
     require(read_file(path) == expected, "Receipt mismatch")
     return True
@@ -222,11 +230,34 @@ def _same_entry(path, original):
     require(os.path.samestat(original, path.lstat()), "Handoff location changed")
 
 
-def _publish(folder, question, answer, *, receipt=None):
+def _place_question(folder, question):
+    require(not folder.is_symlink() and folder.is_dir(), "Use a private folder")
+    original = folder.lstat()
+    reply, receipt = folder / "reply.json", folder / RECEIPT_FILE
+    if not _present(folder / "question.json"):
+        require(
+            not _present(reply) and not _present(receipt),
+            "Previous handoff needs its original question",
+        )
+        _publish(folder, question)
+    _same_entry(folder, original)
+    require(_question(folder) == question, "Conflicting question")
+    if _present(reply):
+        answer = _packed_answer(reply, question)
+        _receipt_present(receipt, _receipt_data(question, answer))
+    else:
+        require(not _present(receipt), "Receipt needs its original reply")
+
+
+def _publish(folder, question, answer=None, *, receipt=None):
     # A reader must never see a partial file. A competing writer can win,
     # but even an identical retry must not overwrite an existing file.
-    target = folder / (RECEIPT_FILE if receipt is not None else "reply.json")
-    data = receipt if receipt is not None else answer
+    if receipt is not None:
+        target, data = folder / RECEIPT_FILE, receipt
+    elif answer is not None:
+        target, data = folder / "reply.json", answer
+    else:
+        target, data = folder / "question.json", question
     stream = NamedTemporaryFile(
         dir=folder,
         prefix=".file-peer-",
@@ -238,10 +269,10 @@ def _publish(folder, question, answer, *, receipt=None):
     try:
         with stream:
             json.dump(data, stream, ensure_ascii=False)
-        if receipt is None:
-            require(_question(folder) == question, "Question changed")
-        else:
+        if receipt is not None:
             _check_files(folder, question, answer)
+        elif answer is not None:
+            require(_question(folder) == question, "Question changed")
         try:
             os.link(stream.name, target)
         except FileExistsError:
@@ -287,16 +318,18 @@ def main():
     parser.add_argument("sender", help="Local role representing the original sender")
     parser.add_argument("reviewer", help="Local recipient who answers the question")
     parser.add_argument(
-        "directory", type=Path, help="Private folder with question.json"
+        "directory",
+        type=Path,
+        help="Private handoff folder, initially empty for receive --from-file",
     )
     parser.add_argument(
         "--from-file",
         type=Path,
         action=AddressOption,
         metavar="PATH",
-        help="Use a manually transferred local file with stage-reply or "
-        "stage-receipt. Existing files stay in place. A waiting collect or "
-        "verify command can see a newly published file immediately.",
+        help="With receive, save a transferred question and import it. "
+        "Required for stage-reply and stage-receipt. Existing files stay "
+        "in place. Waiting readers can see a newly published file immediately.",
     )
     parser.add_argument(
         "--reply-id",
@@ -317,8 +350,8 @@ def main():
     if args.action in ("stage-reply", "stage-receipt"):
         if args.from_file is None:
             parser.error(f"{args.action} requires --from-file PATH")
-    elif args.from_file is not None:
-        parser.error("only stage-reply and stage-receipt accept --from-file")
+    elif args.from_file is not None and args.action != "receive":
+        parser.error("only receive, stage-reply and stage-receipt accept --from-file")
     if args.wait is not None and args.action != "verify":
         parser.error("only verify accepts --wait")
     if (
@@ -331,16 +364,29 @@ def main():
     if args.action == "receipt" and args.reply_id is None:
         parser.error("receipt requires --reply-id. Use receipt-status to look it up.")
 
-    stage = "question"
+    importing = args.action == "receive" and args.from_file is not None
+    stage = "receive" if importing else "question"
     try:
         for value in (args.room, args.sender, args.reviewer):
             name(value)
         require(args.sender != args.reviewer, "Use two different roles")
-        question = _question(args.directory)
+        if importing:
+            stage = "incoming"
+            question = _read_question(args.from_file)
+        else:
+            question = _question(args.directory)
         key = "file:peer:" + question["ticket"]
         if args.action == "receive":
             stage = "receive"
-            result = _receive(args, question, key)
+            message = _incoming_message(args, question, key)
+            with mailbox_transaction(message) as db:
+                result = handle(db, message)
+                if importing:
+                    # A conflict rolls the insert back. If the commit fails
+                    # after publication, a retry can reuse the matching file.
+                    stage = "publish"
+                    _place_question(args.directory, question)
+                    stage = "receive"
         elif args.action == "stage-reply":
             stage = "export"
             folder = args.directory.lstat()
@@ -457,7 +503,7 @@ def main():
             "question": "Check the local roles, folder and original question.json.",
             "receive": "Check the local room and inbox before retrying the same import.",
             "export": "Check the sender's original export, roles and any replies already saved in the mailbox.",
-            "incoming": "Check the transferred file and its ticket against the original question and reply.",
+            "incoming": "Check the complete transferred file, its ticket and any original handoff files.",
             "selection": "Check the imported question, reviewer and local reply ID. Verification needs one matching direct reply and cannot distinguish identical answers.",
             "receipt": "Check the original export, matching file reply and any existing receipt. The sender must have acknowledged or answered that reply.",
             "publish": "Check the private folder and inspect any existing output before retrying.",

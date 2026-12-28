@@ -2,7 +2,7 @@
 
 **Codex 和 Claude Code 如何在同一台电脑互发消息？** 两端通过命令行或 MCP 共用一个 SQLite 信箱。发起会话退出后，另一个终端可以用同一角色取回原来的回信。核心收发只需要 Python 标准库。
 
-**同事的助手在另一台电脑上，怎么收发？** 双方保留本机信箱，[手动传递文件](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers)。你发 `question.json`，同事回传 `reply.json`。先用 [`stage-reply`](docs/adapters.md#how-can-i-bring-back-a-reply-without-overwriting-another-review) 核对原问题，再用 `collect` 收进信箱。签收后可以[发回收据](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt)，同事用 [`stage-receipt`](docs/adapters.md#how-can-i-bring-back-a-receipt-without-overwriting-another-review) 核对原回信。两步核对都不会覆盖已有文件，也不会直接连接对方的电脑。
+**同事的助手在另一台电脑上，怎么收发？** 双方保留本机信箱，[手动传递文件](docs/adapters.md#how-do-i-exchange-a-review-between-two-computers)。同事用 [`receive --from-file`](docs/adapters.md#how-can-i-receive-a-question-without-overwriting-another-review) 导入你发的 `question.json`。你用 [`stage-reply`](docs/adapters.md#how-can-i-bring-back-a-reply-without-overwriting-another-review) 核对回信，再用 `collect` 收进信箱。签收后可以[发回收据](docs/adapters.md#how-can-the-reviewer-check-an-offline-receipt)，同事用 [`stage-receipt`](docs/adapters.md#how-can-i-bring-back-a-receipt-without-overwriting-another-review) 核对。三条命令都能离线运行，也不会覆盖已有的交接文件。
 
 在同一台电脑上，用两个独立信箱演练交接。
 

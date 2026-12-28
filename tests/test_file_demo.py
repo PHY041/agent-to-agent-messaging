@@ -240,16 +240,21 @@ class FileDemoTest(unittest.TestCase):
         self.assertNotIn(str(Path(__file__).parent), json.dumps(report))
 
     def test_file_peer_checks_that_retry_recovered_the_imported_question(self):
-        peer = file_demo._peer
+        run = file_demo._run
+        imports = []
 
-        def changed(root, action, folder, rid=None):
-            result = peer(root, action, folder, rid)
-            if action == "receive" and result["duplicate"]:
-                return dict(result, id=1)
+        def changed(root, cmd, **kwargs):
+            result = run(root, cmd, **kwargs)
+            if "receive" in cmd:
+                imports.append(cmd[cmd.index("--from-file") + 1])
+                if result["duplicate"]:
+                    return dict(result, id=1)
             return result
 
-        with patch("file_demo._peer", changed):
+        with patch("file_demo._run", changed):
             self.assert_failed("receive", file_demo.run_peer_demo)
+        self.assertEqual(len(imports), 2)
+        self.assertEqual(imports[0], imports[1])
 
     def test_requires_matching_receipt_and_deduplicated_retry(self):
         adapter = file_demo._adapter
