@@ -27,6 +27,26 @@ Run `python3 pipyard_mail.py` from this checkout. Two synthetic reviews have the
 
 The demo creates a disposable mailbox. It needs no Pipyard installation, model, network or account. The two applications keep separate storage.
 
+### Can I try the restart without a dashboard?
+
+Run this from the unpacked source folder with Python 3.10 or newer. No setup or private records are needed.
+
+```sh
+python3 pipyard_mail.py --handoff
+```
+
+The [example host](../pipyard_handoff.py) saves two private references before simulating the answers. Both reviews have identical text and different receipts. The first host exits. A second host imports by the saved keys, even though the answers are stored in reverse order. The mailbox CLI reads the reply to question 1 from the reviewer and acknowledges only reply 2. A third host retries both imports.
+
+| Check the JSON | Expected result |
+| --- | --- |
+| `before_import` | 0 messages after the first host exited |
+| `imported` | Question 1 → reply 2 and question 3 → reply 4 |
+| `acknowledged` | 2 |
+| `replayed` | Both original pairs with `duplicate: true` |
+| `pending_reply_ids` and `message_count` | Only `[4]` pending, still 4 messages |
+
+The program runs every step and removes the temporary files on exit. These IDs belong only to that run. The example uses two synthetic JSON files for host state and history. It never opens a real dashboard or sends a message. For a live integration, use the host's private storage and read the selected entry from active history.
+
 ### What if the host exits before importing the answer?
 
 When the host still has the original submission, call `pin_exchange` **before waiting for a reply**. Keep its two-field result in private storage. The entry key selects one delivery. The fingerprint checks the question, target, provider, receipt, entry key, active history generation and local mailbox route. The pin contains no question text or raw receipt.

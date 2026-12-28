@@ -391,13 +391,41 @@ def demo(*, checkpoints=False):
 
 
 if __name__ == "__main__":
-    parser = ArgumentParser(description="Recover two synthetic Pipyard reviews.")
-    parser.add_argument(
+    parser = ArgumentParser(
+        description="Recover two synthetic Pipyard reviews.", allow_abbrev=False
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--checkpoints",
         action="store_true",
         help="Use private, separate operation files in a temporary POSIX folder.",
     )
+    mode.add_argument(
+        "--handoff",
+        action="store_true",
+        help="Restart before import, acknowledge one reply and retry in a fresh process.",
+    )
     args = parser.parse_args()
+    if args.handoff:
+        import subprocess
+
+        try:
+            from pipyard_handoff import run_handoff
+
+            print(json.dumps(run_handoff()))
+        except (
+            ImportError,
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            subprocess.SubprocessError,
+        ):
+            parser.exit(
+                1,
+                "Could not verify the handoff. Check temporary storage and use a complete checkout.\n",
+            )
+        parser.exit()
     try:
         print(json.dumps(demo(checkpoints=args.checkpoints)))
     except (OSError, ValueError):
