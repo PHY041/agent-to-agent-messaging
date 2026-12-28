@@ -16,6 +16,8 @@ Run the [recovery benchmark](docs/benchmarks.md) from this checkout with Python 
 python3 bench_recovery.py
 ```
 
+If the [run stops early](docs/benchmarks.md#what-if-the-run-stops-early), share only `policy`, `stage` and `reason` from the error. Keep full logs private.
+
 [MCP Inspector and A2A Agent Card checks](docs/benchmarks.md#what-did-independent-tools-check) · [Report your result](https://github.com/PHY041/agent-to-agent-messaging/issues/new?template=benchmark.yml) · [中文说明](README.zh-CN.md)
 
 ## How do I hand off a review?

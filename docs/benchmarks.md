@@ -31,6 +31,22 @@ Each run has eight reviewer roles and three lost confirmations **per policy**. T
 
 The choice of eight reviewers and three affected roles draws on [ProtocolBench's failure scenario](https://github.com/ulab-uiuc/AgentProtocols/blob/main/scenarios/fail_storm_recovery/configs/config_a2a.yaml). Here the writes finish and the confirmations are discarded. [ProtocolBench](https://arxiv.org/abs/2510.17149) exercises model-backed agents and repeated outages. This local experiment has no model, network outage or mid-write crash. Its numbers cannot be compared with the paper's scores.
 
+### What if the run stops early?
+
+An unfinished trial exits with status 1, leaves stdout empty and writes a single JSON report to stderr. For example, an initial reply from a role outside the room produces this report.
+
+```json
+{"code": "benchmark_failed", "policy": "fresh_key", "stage": "initial_reply", "reason": "unknown_role"}
+```
+
+Share only `policy`, `stage` and `reason` from the error in the [reproduction form](https://github.com/PHY041/agent-to-agent-messaging/issues/new?template=benchmark.yml). Keep paths, commands and raw logs private.
+
+- `initial_reply` and `retry_reply` identify different attempts. `recover_status` means the read after a guarded retry failed.
+- `database_or_io` covers database format, access, I/O and ID errors. A lock is only one possible cause.
+- `discarded_reply` means the test intentionally threw away stdout. If the command fails, `command_failed` leaves the write outcome unknown. The benchmark stops without repeating the failed command.
+
+If all three trials finish but counts differ, the script still prints the full counts on stdout and exits with status 1. Report those counts so others can compare the policies.
+
 ## What did independent tools check?
 
 The project ran these tools locally. The results cover the checks below only. They confer no certification or leaderboard rank. Separate computers still require [manual file exchange](adapters.md#how-do-i-exchange-a-review-between-two-computers).

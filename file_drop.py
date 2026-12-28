@@ -41,6 +41,21 @@ def mailbox_command(db, *args):
     ]
 
 
+class MailboxRejected(ValueError):
+    """Retain only an exact CLI error category, never the command or its output."""
+
+    def __init__(self, result):
+        super().__init__(
+            "Mailbox rejected request. Check role, address, message and key."
+        )
+        self.reason = "command_failed"
+        if result.returncode == 1 and result.stdout == "":
+            self.reason = {
+                '{"error": "Unknown role"}\n': "unknown_role",
+                '{"error": "Check the database path, format, access and message ID"}\n': "database_or_io",
+            }.get(result.stderr, self.reason)
+
+
 def mailbox(db, *args, body="", env=None, cwd=None):
     result = subprocess.run(
         mailbox_command(db, *args),
@@ -76,9 +91,7 @@ def mailbox(db, *args, body="", env=None, cwd=None):
             # Never relay arbitrary stderr or infer a miss from a failed process.
             if result.stderr == json.dumps(LOOKUP_NOT_FOUND) + "\n":
                 raise CliError(LOOKUP_NOT_FOUND)
-        raise ValueError(
-            "Mailbox rejected request. Check role, address, message and key."
-        )
+        raise MailboxRejected(result)
     return json.loads(result.stdout)
 
 

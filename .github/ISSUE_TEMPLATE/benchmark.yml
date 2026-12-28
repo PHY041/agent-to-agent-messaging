@@ -28,7 +28,7 @@ body:
     id: counts
     attributes:
       label: Synthetic results
-      description: For each policy, give the number of answered questions, extra replies and recovered IDs, or the setup step that stopped.
+      description: Give answered questions, extra replies and recovered IDs per policy. For an unfinished run, share only policy, stage and reason from benchmark_failed, or name the step that stopped.
     validations:
       required: true
   - type: textarea
