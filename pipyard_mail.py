@@ -1,11 +1,13 @@
 """Copy one completed Pipyard exchange from a trusted local host. No discovery or sends."""
 
 from argparse import ArgumentParser, Namespace
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 
 from file_drop import valid_lookup
@@ -173,6 +175,47 @@ def load_pin(folder: Path, operation: str) -> dict:
         return pin
 
 
+class PipyardImportBusy(sqlite3.OperationalError):
+    """Only the local import needs another attempt. No delivery status is implied."""
+
+    def __init__(self):
+        super().__init__()
+        self.report = {
+            "code": "pipyard_import_busy",
+            "error": "The local mailbox is busy. The import result is unconfirmed.",
+            "hint": (
+                "Do not resend the question. Retry only the local import with the "
+                "original records and route. For resume_exchange, recheck the "
+                "saved entry in active history first."
+            ),
+        }
+
+    def __str__(self):
+        return self.report["error"] + " " + self.report["hint"]
+
+
+@contextmanager
+def _local_import():
+    # Include snapshot reads and COMMIT. A busy result cannot tell the host
+    # whether a previous attempt already committed this pair.
+    try:
+        yield
+    except sqlite3.OperationalError as exc:
+        code = getattr(exc, "sqlite_errorcode", None)
+        if code is None:
+            # Python 3.10 lacks numeric codes. Match SQLite's exact diagnostic.
+            if exc.args != ("database is locked",):
+                raise
+        elif code & 0xFF != getattr(sqlite3, "SQLITE_BUSY", 5):
+            raise
+        busy = PipyardImportBusy()
+        if code is not None:
+            busy.sqlite_errorcode = code
+            if hasattr(exc, "sqlite_errorname"):
+                busy.sqlite_errorname = exc.sqlite_errorname
+        raise busy from None
+
+
 def resume_exchange(
     db: Path,
     room: str,
@@ -192,9 +235,10 @@ def resume_exchange(
     pin = _record(pin, {"key", "binding"})
     saved = _answer(saved)
     ticket = _ticket({k: saved[k] for k in _FIELDS})
-    return _import_pair(
-        db, room, sender, reviewer, ticket, saved["reply"], pin, generation
-    )
+    with _local_import():
+        return _import_pair(
+            db, room, sender, reviewer, ticket, saved["reply"], pin, generation
+        )
 
 
 def save_exchange(
@@ -212,7 +256,8 @@ def save_exchange(
         all(ticket[k] == saved[k] for k in _FIELDS),
         "Cannot match a completed exchange to the original ticket",
     )
-    return _import_pair(db, room, sender, reviewer, ticket, saved["reply"])
+    with _local_import():
+        return _import_pair(db, room, sender, reviewer, ticket, saved["reply"])
 
 
 def _receipt(conn, message, recipient):

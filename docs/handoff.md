@@ -63,6 +63,27 @@ To reproduce the lost-result case, run this test from the checkout. It keeps an 
 python3 -B -S -m unittest tests.test_pipyard_mail.SavedReviewTest.test_replay_recovers_receipt_during_an_unrelated_write
 ```
 
+### What should I retry after pipyard_import_busy?
+
+**Retry only the local import. Do not send the question again.** The mailbox could be busy while reading a previous result, starting a write or committing it. This error alone cannot tell you whether the pair already exists.
+
+In the [restart procedure](#what-if-the-host-exits-before-importing-the-answer), catch `PipyardImportBusy` before a general `sqlite3.OperationalError` handler. Its `report` contains a stable `code`, a short `error` and a `hint` without message contents or paths.
+
+```python
+from pipyard_mail import PipyardImportBusy, resume_exchange
+
+try:
+    result = resume_exchange(*route, pin, saved, generation=current_generation)
+except PipyardImportBusy as exc:
+    print(exc.report["hint"])
+else:
+    print(result["question_id"], result["reply_id"])
+```
+
+Keep the original route and private records. When the mailbox is available, repeat `resume_exchange` with the same pin and a fresh snapshot of that entry in active history. If you used `save_exchange`, repeat it with the original ticket and completed record. Stop on a mismatch or missing record. Neither function automatically retries or contacts the peer.
+
+The adapter translates only SQLite busy errors during these two calls. Python 3.10 lacks numeric error codes, so it recognizes the exact SQLite message `database is locked`. Other failures keep their existing handling. Run `python3 -B -S -m unittest tests.test_pipyard_mail -k busy` to exercise disposable mailboxes with zero lock wait in the tests.
+
 ### How do I keep two pending reviews separate?
 
 A host that already has private transactional storage can store each pin under a unique operation ID and reject conflicting inserts. The Pipyard history key selects a saved entry. It does not store your destination mailbox or local roles.

@@ -20,7 +20,7 @@ python3 bench_recovery.py
 
 ## How do I hand off a review?
 
-**Host closed while waiting for a Pipyard review?** [Save a private reference before waiting](docs/handoff.md#what-if-the-host-exits-before-importing-the-answer) to import the answer after restart. If the import committed but its result was lost, [recover the original IDs without taking a write lock](docs/handoff.md#can-i-recover-a-lost-import-result-while-the-mailbox-is-busy). Try `python3 pipyard_mail.py` with two identical questions and separate receipts. The demo needs no model or dashboard.
+**Host closed while waiting for a Pipyard review?** [Save a private reference](docs/handoff.md#what-if-the-host-exits-before-importing-the-answer) to import the answer after restart. For a lost result, [recover the original IDs](docs/handoff.md#can-i-recover-a-lost-import-result-while-the-mailbox-is-busy). On `pipyard_import_busy`, [retry only the local import](docs/handoff.md#what-should-i-retry-after-pipyard_import_busy). Try `python3 pipyard_mail.py` with two identical questions and separate receipts. No model or dashboard required.
 
 **Two pending reviews from the same assistant?** On macOS or Linux, `python3 pipyard_mail.py --checkpoints` shows how to [recover each delivery by its own local ID](docs/handoff.md#how-do-i-keep-two-pending-reviews-separate). Reusing an ID for a different delivery leaves the first record intact.
 
