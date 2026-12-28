@@ -38,7 +38,7 @@ from pipyard_mail import pin_exchange, resume_exchange
 
 route = (db, "review", "lead", "reviewer")
 pin = pin_exchange(*route, ticket, generation=original_generation)
-# Persist pin under a unique local operation ID before waiting.
+# Persist pin under a unique local operation ID before waiting (see below).
 
 # After a restart, restore the same route and pin. Read the current generation
 # and only the saved row at pin["key"] in one snapshot of active history.
@@ -50,6 +50,32 @@ Resume only when that row is complete. The adapter checks the binding inside the
 The host must supply a current, opted-in snapshot. The adapter does not poll Pipyard, turn on history or coordinate a transaction across the two stores. A pin cannot import a response that never reached history. Keep using `save_exchange` for a completed pair when you already have both original records. That call does not check the history generation or pin the route.
 
 Pausing and re-enabling history changes the generation even if an old entry survives. Moving or restoring the mailbox can change its path or file identity. Keep the mailbox stable during import. The pin assumes a trusted local store and cannot authenticate a peer or recover a deleted answer. The demo round-trips a synthetic pin in a temporary directory. It never reads real history.
+
+### How do I keep two pending reviews separate?
+
+A host that already has private transactional storage can store each pin under a unique operation ID and reject conflicting inserts. The Pipyard history key selects a saved entry. It does not store your destination mailbox or local roles.
+
+For a file-based host on macOS or Linux, run `python3 pipyard_mail.py --checkpoints`. The demo stores two pins in separate files, loads the second before the first and recovers the first pair as IDs 1 and 2. It uses a temporary private directory and requires hard links. The original demo works without hard links.
+
+```python
+from pipyard_mail import load_pin, save_pin
+
+# folder is an existing private directory owned by this user (mode 0700).
+# Choose and retain one local ID per submission, even if the text is identical.
+save_pin(folder, "review-1", first_pin)
+save_pin(folder, "review-2", second_pin)
+
+# After a restart, retrieve the original pin for the selected submission.
+pin = load_pin(folder, "review-1")
+```
+
+Use the [restart procedure](#what-if-the-host-exits-before-importing-the-answer) with this pin and a fresh, opted-in history snapshot. Choose a case-sensitive operation ID of 1 to 128 ASCII characters. Start with a letter or digit. The remaining characters may also include `_`, `.`, `:` or `-`. Keep the ID in the host's task record. Do not derive it from question text or let a peer pick a path.
+
+- `saved` means a complete private file was published. `already_saved` means the same operation already holds the same pin.
+- A different pin for that ID, an invalid record or a file copied under another operation raises an error. A missing checkpoint raises `FileNotFoundError`. Stop and check the original delivery before taking further action. A missing file cannot tell you whether a peer received a question.
+- If the process stops before publication, retry storage only with the original pin. An interrupted write may leave a private temporary file. Readers use only the requested final name. This protects against process interruption on a stable local filesystem with hard links. Power loss and untrusted local writers are outside this guarantee.
+
+Keep the folder outside your checkout. The host controls retention and cleanup. Neither file operation changes delivery state or sends anything. On Windows, use your host's private transactional store and the same `pin_exchange` and `resume_exchange` functions.
 
 ### Connect a local host
 

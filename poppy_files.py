@@ -48,6 +48,8 @@ def publish_at(directory, name, data, *, before_link=None):
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf8") as stream:
+            # A restrictive umask can make a successful publication unreadable.
+            require(os.fstat(fd).st_mode & stat.S_IRUSR, "Owner read access required")
             json.dump(data, stream, ensure_ascii=False)
         if before_link:
             before_link()
