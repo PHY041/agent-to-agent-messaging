@@ -20,6 +20,7 @@ from link import (
     MAX_ID,
     check_address,
     handle,
+    mailbox_transaction,
     read_snapshot,
     require,
 )
@@ -84,6 +85,12 @@ def reply_id(request_id):
 def received_key(answer_id):
     """Local key for a verified reply from the paired peer."""
     return "a2a:received:" + answer_id
+
+
+def _answer_text(answer, message_id, context_id):
+    direct_text(answer, Role.ROLE_AGENT)
+    require(answer.message_id == reply_id(message_id), "Wrong parent ID")
+    return from_response(answer, context_id=context_id)["reply"]
 
 
 class _InFlight:
@@ -194,12 +201,8 @@ class MailPair:
     def accept(self, mid, answer):
         """Only write a direct reply that matches the original local request."""
         request = self.request(mid).message
-        direct_text(answer, Role.ROLE_AGENT)
-        require(answer.message_id == reply_id(request.message_id), "Wrong parent ID")
-        data = from_response(answer, context_id=request.context_id)
-        return self._reply(
-            mid, self.peer, received_key(answer.message_id), data["reply"]
-        )
+        text = _answer_text(answer, request.message_id, request.context_id)
+        return self._reply(mid, self.peer, received_key(answer.message_id), text)
 
     def _inbox_text(self, db, mid, source, recipient, parent):
         # An absent selector would turn a targeted read into an inbox scan.
@@ -320,26 +323,56 @@ class MailPair:
     def stored_answer(self, message):
         """Require an existing inbound question. Never create one on a miss."""
         _, message_id, text = self._question(message)
-        key = "a2a:in:" + message_id
         with read_snapshot(self._db) as db:
-            receipt = handle(
-                db,
-                Namespace(
-                    action="lookup",
-                    room=self.room,
-                    role=self.peer,
-                    key=key,
-                    details=False,
-                ),
-            )
-            require(
-                valid_lookup(receipt, [self.role], details=False)
-                and receipt["reply_to"] is None,
-                "Invalid A2A request receipt",
-            )
-            return self._checked_answer(
-                db, receipt["id"], text, key, "a2a:answer:" + message_id
-            )
+            _, saved = self._stored_request(db, message_id, text)
+            return saved
+
+    def _stored_request(self, db, message_id, text):
+        key = "a2a:in:" + message_id
+        receipt = handle(
+            db,
+            Namespace(
+                action="lookup", room=self.room, role=self.peer, key=key, details=False
+            ),
+        )
+        require(
+            valid_lookup(receipt, [self.role], details=False)
+            and receipt["reply_to"] is None,
+            "Invalid A2A request receipt",
+        )
+        mid = receipt["id"]
+        return mid, self._checked_answer(db, mid, text, key, "a2a:answer:" + message_id)
+
+    def record_verified_answer(self, message, answer):
+        """Record an independently confirmed result without invoking a skill.
+
+        Local recovery only. The caller verifies the business outcome. The
+        mailbox verifies the pair, question, reply identity and stored state.
+        """
+        require(not self._retry_unanswered, "Set retry_unanswered=False for recovery")
+        context_id, message_id, text = self._question(message)
+        args = Namespace(
+            db=self._db,
+            action="reply",
+            room=self.room,
+            role=self.role,
+            key="a2a:answer:" + message_id,
+            text=_answer_text(answer, message_id, context_id),
+            if_unanswered=True,
+        )
+        # Never create a question to repair a missing result. Resolve its local
+        # ID and check competing replies in the same transaction as the write.
+        with (
+            _worker_turn(self._db, self.room, self.peer, message_id, timeout=0),
+            self._write_guard(),
+            mailbox_transaction(args) as db,
+        ):
+            with self._lock:
+                if message_id in self._inflight:
+                    raise TimeoutError("A2A request still active")
+            args.id, saved = self._stored_request(db, message_id, text)
+            require(saved is None or saved == args.text, "Conflicting saved answer")
+            return handle(db, args)
 
     def _checked_answer(self, db, mid, text, request_key, answer_key):
         original = self._inbox_text(db, mid, self.peer, self.role, None)

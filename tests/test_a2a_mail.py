@@ -18,7 +18,7 @@ from uuid import UUID
 if find_spec("a2a") is None:
     raise unittest.SkipTest("Install the optional A2A SDK to check paired mailboxes")
 
-from a2a.types import Message, Part
+from a2a.types import Message, Part, Role
 
 import a2a_mail
 from a2a_mail import MailPair
@@ -279,6 +279,118 @@ class MailPairTests(unittest.TestCase):
                 self.assertNotIn(request.message.message_id, str(caught.exception))
                 self.assertEqual(reopened._db.read_bytes(), before)
         skill.assert_called_once_with("Private question")
+
+    @staticmethod
+    def verified_answer(message, text="Checked"):
+        return Message(
+            role=Role.ROLE_AGENT,
+            message_id=a2a_mail.reply_id(message.message_id),
+            context_id=message.context_id,
+            parts=[Part(text=text)],
+        )
+
+    def test_record_verified_answer_recovers_after_restart_without_repeating_work(self):
+        self.b.prepare("other", "Unrelated question")
+        mid, request = self.a.prepare("one", "First?")
+        message = request.message
+        receiver = self.open_b(retry_unanswered=False)
+        with (
+            patch.object(receiver, "_reply", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            receiver.receive(message, lambda _: "Checked")
+        with self.assertRaises(a2a_mail.SkillOutcomeUnknown):
+            receiver.receive(message, self.fail)
+        answer = self.verified_answer(message)
+        receipt = receiver.record_verified_answer(message, answer)
+        _, question, reply = receiver.local("thread", "room")["messages"]
+        self.assertNotEqual(question["id"], mid)
+        self.assertEqual(reply["reply_to"], question["id"])
+        self.assertEqual(receipt, dict(id=reply["id"], duplicate=False))
+
+        reopened = self.open_b(retry_unanswered=False)
+        self.assertEqual(
+            reopened.record_verified_answer(message, answer),
+            dict(receipt, duplicate=True),
+        )
+        self.assertEqual(reopened.stored_answer(message), "Checked")
+        replay = reopened.receive(message, self.fail)
+        self.assertEqual(replay, answer)
+        self.assertFalse(self.a.accept(mid, replay)["duplicate"])
+        self.assertTrue(self.a.accept(mid, replay)["duplicate"])
+        before = reopened._db.read_bytes()
+        with self.assertRaises(ValueError):
+            reopened.record_verified_answer(
+                message, self.verified_answer(message, "New")
+            )
+        self.assertEqual(reopened._db.read_bytes(), before)
+
+    def test_record_verified_answer_requires_the_exact_request_and_reply(self):
+        message, _ = self.pending_request()
+        receiver = self.open_b(retry_unanswered=False)
+        _, other = self.a.prepare("other", message.parts[0].text)
+        answer = self.verified_answer(message)
+        before = receiver._db.read_bytes()
+        with self.assertRaises(ValueError):
+            self.b.record_verified_answer(message, answer)
+        with self.assertRaises(ValueError):
+            receiver.record_verified_answer(
+                other.message, self.verified_answer(other.message)
+            )
+        self.assertEqual(receiver._db.read_bytes(), before)
+
+        with self.assertRaises(ValueError):
+            receiver.receive(other.message, lambda _: "")
+        changed = deepcopy(message)
+        changed.parts[0].text = "Altered"
+        foreign = deepcopy(message)
+        foreign.context_id = str(UUID(int=99))
+        wrong_role = deepcopy(answer)
+        wrong_role.role = Role.ROLE_USER
+        before = receiver._db.read_bytes()
+        for question, result in (
+            (other.message, answer),
+            (changed, answer),
+            (foreign, self.verified_answer(foreign)),
+            (message, self.verified_answer(foreign)),
+            (message, wrong_role),
+            (message, self.verified_answer(message, "bad\nanswer")),
+        ):
+            with (
+                self.subTest(question=question, result=result),
+                self.assertRaises(ValueError),
+            ):
+                receiver.record_verified_answer(question, result)
+        self.assertEqual(receiver._db.read_bytes(), before)
+
+    def test_record_verified_answer_never_adopts_a_manual_reply(self):
+        message, mid = self.pending_request()
+        self.b._reply(mid, "b", "manual", "Checked")
+        receiver = self.open_b(retry_unanswered=False)
+        before = receiver._db.read_bytes()
+        with self.assertRaises(ValueError):
+            receiver.record_verified_answer(message, self.verified_answer(message))
+        self.assertEqual(receiver._db.read_bytes(), before)
+
+    def test_record_verified_answer_respects_active_work_and_write_guard(self):
+        _, request = self.a.prepare("one", "First?")
+        message = request.message
+        receiver = self.open_b(retry_unanswered=False)
+        answer = self.verified_answer(message)
+
+        def interrupted(_):
+            with self.assertRaises(TimeoutError):
+                receiver.record_verified_answer(message, answer)
+            raise RuntimeError("Interrupted")
+
+        with self.assertRaisesRegex(RuntimeError, "Interrupted"):
+            receiver.receive(message, interrupted)
+        closed = Mock(side_effect=PermissionError)
+        reopened = self.open_b(retry_unanswered=False, write_guard=closed)
+        with self.assertRaises(PermissionError):
+            reopened.record_verified_answer(message, answer)
+        self.assertIsNone(receiver.stored_answer(message))
+        self.assertFalse(receiver.record_verified_answer(message, answer)["duplicate"])
 
     def test_skill_cannot_wait_for_its_own_request(self):
         _, request = self.a.prepare("one", "Question")
