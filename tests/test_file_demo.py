@@ -181,6 +181,23 @@ class FileDemoTest(unittest.TestCase):
         self.assertEqual(len(waiters), 1)
         self.assertIsNotNone(waiters[0].returncode)
 
+    def test_peer_demo_checks_the_recovered_id_before_packing(self):
+        peer = file_demo._peer
+        actions = []
+
+        def changed(root, action, folder, rid=None):
+            actions.append(action)
+            result = peer(root, action, folder, rid)
+            if action == "pack-status":
+                self.assertIsNone(rid)
+                self.assertFalse((folder / "reply.json").exists())
+                return dict(result, id=2)
+            return result
+
+        with patch("file_demo._peer", changed):
+            self.assert_failed("pack-status", file_demo.run_peer_demo)
+        self.assertNotIn("pack", actions)
+
     def test_shared_folder_does_not_report_success_with_an_extra_file(self):
         export = file_demo._export
 

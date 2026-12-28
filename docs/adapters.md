@@ -446,9 +446,9 @@ The demo creates a private temporary home and SQLite mailbox for each side. It c
 {"scope":"temporary","sender":{"question":1,"reply":2},"reviewer":{"question":2,"reply":3},"receipt":"matched","retry":"deduplicated","duplicate_replies":0}
 ```
 
-The sender acknowledges reply 2. The reviewer checks the receipt against reply 3. A fresh process then [recovers the same reply ID](#how-can-the-reviewer-check-an-offline-receipt) from the files and mailbox. Retrying `receive`, `pack`, `collect` and `receipt` leaves one answer. Add `--explain` for English or `--explain zh` for Chinese.
+In both this demo and the shared-folder demo, the reviewer [looks up reply 3 with `pack-status`](#how-can-i-recover-the-reviewers-reply-id-before-packing) before packing it. The sender acknowledges reply 2. The reviewer checks the receipt against reply 3. A fresh process then [recovers the same reply ID](#how-can-the-reviewer-check-an-offline-receipt) from the files and mailbox. Retrying `receive`, `pack`, `collect` and `receipt` leaves one answer. Add `--explain` for English or `--explain zh` for Chinese.
 
-If `file_demo_failed` reports `setup`, check that `file_demo.py` matches `link.py`. For `receive`, `stage-reply`, `receipt`, `stage-receipt`, `verify` or `recover`, check for an older `file_peer.py`. Retry from a clean directory containing one complete revision. On [separate computers](#how-do-i-exchange-a-review-between-two-computers), transfer the files manually and verify the other person's identity separately.
+If `file_demo_failed` reports `setup`, check that `file_demo.py` matches `link.py`. For `receive`, `pack-status`, `stage-reply`, `receipt`, `stage-receipt`, `verify` or `recover`, check for an older `file_peer.py`. Retry from a clean directory containing one complete revision. On [separate computers](#how-do-i-exchange-a-review-between-two-computers), transfer the files manually and verify the other person's identity separately.
 
 ## Can two local mailboxes exchange files without copying them?
 
@@ -538,7 +538,7 @@ This saves `question.json` in `folder_b` and imports the question into B's mailb
 
 On failure, read `stage` on stderr. For `incoming`, inspect the source file. For `receive`, check B's mailbox, room and roles. For `publish`, check hard-link support and look for a conflicting question, reply or receipt. Use a fresh folder for a different review.
 
-**B · Read and answer.** Keep the roles in the order `lead reviewer` when calling [file_peer.py](../file_peer.py). Use the ID from `receive` for the question (2 here) and the ID from `reply` for `--reply-id` (3 here).
+**B · Read and answer.** Keep the roles in the order `lead reviewer` when calling [file_peer.py](../file_peer.py). Use the ID from `receive` for the question (2 here) and the ID from `reply` for `--reply-id` (3 here). If you lose it, [look up the reply ID before packing](#how-can-i-recover-the-reviewers-reply-id-before-packing).
 
 ```sh
 python3 link.py --db "$b" inbox review --as reviewer --only 2
@@ -661,6 +661,24 @@ python3 file_peer.py --db "$a" receipt-status review lead reviewer "$folder_a"
 Here A's reply 2 belongs to question 1. `ready` means the reply was handled and the folder currently has no receipt. To [prepare one](#how-can-the-reviewer-check-an-offline-receipt), run `receipt` on A with `--reply-id 2`. A matching local receipt gives `already_prepared`. Neither status confirms delivery. After manual transfer, the reviewer runs `stage-receipt` and `verify` on B.
 
 The lookup matches the folder, ticket, room, roles and `question.json` against the export. The reply in `reply.json` must match the mailbox reply saved under the file key. A missing question or reply, a pending reply, a mismatch or a conflicting receipt stops the check. The lookup never marks a reply read, writes files or transfers anything.
+
+### How can I recover the reviewer's reply ID before packing?
+
+If you closed the terminal after answering on B, you can recover both local IDs. Set `b` to your existing mailbox and `folder_b` to the folder containing the original `question.json`. Omit `--reply-id`, `--wait` and `--from-file`.
+
+```sh
+python3 file_peer.py --db "$b" pack-status review lead reviewer "$folder_b"
+```
+
+```json
+{"id":3,"reply_to":2,"status":"ready"}
+```
+
+`ready` means you have one direct reply to the imported question and no `reply.json` yet. To pack reply 3, run `python3 file_peer.py --db "$b" pack review lead reviewer "$folder_b" --reply-id 3`. If an existing `reply.json` matches exactly one reply, even among several different answers, the lookup returns its ID and `already_prepared`. Neither status proves delivery.
+
+If several answers exist before packing, the command stops with `reason=multiple_replies` and the local question ID in `reply_to`. For question 2, run `python3 link.py --db "$b" statuses review 2 --as reviewer --own-replies` to [list only your direct reply IDs](protocol.md#which-questions-did-my-role-answer). Choose the intended ID yourself. Two replies with identical text remain ambiguous even after packing.
+
+The lookup reads only the local mailbox and handoff files. It never imports the question again, writes files or sends a reply. For `stage=question`, check the original `question.json`. For `stage=selection`, check the room, roles, imported question and any reply or receipt files. A missing or ambiguous answer stops the lookup.
 
 ## File-capable assistants
 

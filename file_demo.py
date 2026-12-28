@@ -327,7 +327,12 @@ def run_peer_demo(*, shared=False):
                 "--if-unanswered",
                 body=answer,
             )
-            rid = _expect(reply, id=3, duplicate=False)["id"]
+            _expect(reply, id=3, duplicate=False)
+            # Recover the reviewer's local ID in a fresh process before
+            # explicitly selecting the answer for publication.
+            stage = "pack-status"
+            ready = _peer(b, stage, incoming)
+            rid = _expect(ready, id=3, reply_to=local, status="ready")["id"]
             stage = "pack"
             for state in ("prepared", "already_prepared"):
                 _expect(
