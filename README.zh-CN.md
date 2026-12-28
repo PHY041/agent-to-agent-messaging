@@ -151,6 +151,8 @@ python a2a_local.py
 
 **如何避免重复执行高成本任务？** 在每个 Python 接收端创建 `MailPair` 时设置 [`retry_unanswered=False`](docs/adapters.md#how-do-i-stop-an-a2a-retry-from-running-the-skill-again)。重试时，有匹配的回信就取回原答复。只存了问题、没有回信时，接收端会抛出 `SkillOutcomeUnknown`，留给应用核对上次执行结果。默认仍允许重新计算。
 
+**任务已完成，回信还没保存就退出了怎么办？** 从独立的任务记录核实请求编号、会话编号和结果后，接收端可用 [`record_verified_answer`](docs/adapters.md#how-do-i-recover-a-confirmed-result-without-rerunning-the-skill) 补写原题的答复。发起端重试原请求即可取回，不会重新执行任务。无法核实时保留待核对状态。
+
 运行 `python -B bench_a2a_replay.py`，让[同一进程中的 24 个接收实例同时处理同一个请求](docs/adapters.md#how-can-i-measure-a-burst-of-a2a-retries)。接收端在同一个 SQLite 只读快照里核对原信、两条回执和已有回信。检查 `completed` 为 24、`timeouts` 为 0、`skill_calls` 和 `stored_replies` 均为 1。
 
 当前只验证了已配对地址的能力发现和直接文本回复。公网服务、任意第三方接入、长期凭据和异步任务仍待验证。详见[配对与兼容范围](docs/adapters.md#paired-a2a-agents-on-loopback)。

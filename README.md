@@ -186,6 +186,8 @@ Both agents retry the same A2A 1.0 JSON-RPC request and verify a single reply ti
 
 **How can I avoid repeating expensive work?** Set [`retry_unanswered=False`](docs/adapters.md#how-do-i-stop-an-a2a-retry-from-running-the-skill-again) on every receiving Python `MailPair`. A retry reuses a verified answer. If only the question was saved, the receiver raises `SkillOutcomeUnknown` so you can check the first attempt before running the skill again.
 
+**The job finished but its reply was lost.** If an independent record confirms the result and original request IDs, the guarded receiver can [record the verified answer](docs/adapters.md#how-do-i-recover-a-confirmed-result-without-rerunning-the-skill). The next retry returns that answer without running the job again.
+
 Run `python -B bench_a2a_replay.py` to [try 24 simultaneous deliveries of one request](docs/adapters.md#how-can-i-measure-a-burst-of-a2a-retries). Each receiver checks the question, both receipts and any stored answer in one SQLite snapshot. Look for 24 completions, one skill call and one stored reply.
 
 **What if MCP answers while an A2A skill is running?** Use `if_unanswered: true` on MCP replies. The paired A2A adapter checks both when it saves the skill result and when the sender saves the returned answer. If another key already answered for that role in that mailbox, the late write stops. On retry, the receiver refuses to return a local reply under a different key. [Reproduce the race offline](docs/adapters.md#which-answer-can-an-a2a-peer-reuse).

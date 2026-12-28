@@ -896,6 +896,35 @@ python -B -m unittest \
   tests.test_a2a_mail.MailPairTests.test_overlapping_retry_waits_for_storage_and_recovers_a_lost_result
 ```
 
+### How do I recover a confirmed result without rerunning the skill?
+
+Suppose a worker finished a calculation and saved the result in a separate job log, then exited before saving its A2A reply. The [guarded receiver](#how-do-i-stop-an-a2a-retry-from-running-the-skill-again) now raises `SkillOutcomeUnknown`. If you can independently confirm the result, call `record_verified_answer` in the trusted receiving application. This local Python method requires `retry_unanswered=False`.
+
+Keep the original SDK request `message`. Take the request ID, context ID and answer text from the **confirmed job record**. Never infer a match from the question text or fill in missing identifiers from the request you want to repair.
+
+```python
+from a2a.types import Message, Part, Role
+from a2a_mail import reply_id
+
+answer = Message(
+    role=Role.ROLE_AGENT,
+    message_id=reply_id(job["request_id"]),
+    context_id=job["context_id"],
+    parts=[Part(text=job["result"])],
+)
+receipt = receiver.record_verified_answer(message, answer)
+```
+
+The method checks the pairing, original message ID and text, then checks the answer ID and context. The question must already exist. The mailbox checks for competing replies and saves the result in one transaction. The receipt contains the receiver's local reply `id` and `duplicate`. Recording the same result again returns the same ID with `duplicate=True`. A different result or a reply saved under another key stops recovery.
+
+The method sends nothing. When the sender retries the **original** request, `receive` returns the stored reply without invoking the skill. If a worker is still active, wait for it to finish and check `stored_answer` again. Keep the result unresolved if you cannot verify it. The mailbox cannot establish whether an external action happened.
+
+Run this offline test with the [A2A dependencies](../requirements-a2a.txt). It uses different local IDs, reopens the mailbox and checks both ends of the exchange.
+
+```sh
+python -B -m unittest tests.test_a2a_mail.MailPairTests.test_record_verified_answer_recovers_after_restart_without_repeating_work
+```
+
 ### How can I measure a burst of A2A retries?
 
 On macOS or Linux with the [A2A dependencies](../requirements-a2a.txt), run the [offline benchmark](../bench_a2a_replay.py) from the checkout.
