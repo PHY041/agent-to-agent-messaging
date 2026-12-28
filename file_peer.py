@@ -69,6 +69,10 @@ def _incoming_message(args, question, key):
     )
 
 
+class _MultipleReplies(Exception):
+    """The reviewer needs to choose which direct reply to pack."""
+
+
 def _selected_reply(args, question, key, *, recovery_text=None, timeout=5.0):
     # Local IDs can overlap across mailboxes. Bind the selected answer to
     # the imported question, including its exact text and both local roles.
@@ -81,6 +85,10 @@ def _selected_reply(args, question, key, *, recovery_text=None, timeout=5.0):
         require(len(questions) == 1, "Expected one imported question")
         parent = questions[0][0]
         require(type(parent) is int and parent > 0, "Invalid question ID")
+        require(
+            recipients(db, parent) == {args.reviewer: "answered"},
+            "Unexpected question receipt",
+        )
         rid, text = args.reply_id, recovery_text
         if rid is not None:
             row = db.execute(
@@ -90,23 +98,25 @@ def _selected_reply(args, question, key, *, recovery_text=None, timeout=5.0):
             ).fetchone()
             require(row, "Select a direct reply")
             text = row[0]
-        require(_note(text), "Invalid reply")
-        if args.action in ("stage-receipt", "verify"):
-            # Even a supplied ID cannot disambiguate two identical replies.
-            # The receipt binds the content, never the reviewer's local ID.
+        if args.action in ("pack-status", "stage-receipt", "verify"):
+            # Before packing, only a sole direct reply can be recovered.
+            # A packed file narrows the match by text, never by a remote ID.
+            require(text is not None or args.action == "pack-status", "Missing reply")
             matches = db.execute(
-                """SELECT id FROM messages WHERE room=? AND reply_to=?
-                   AND source=? AND body=? LIMIT 2""",
-                (args.room, parent, args.reviewer, text),
+                """SELECT id, body FROM messages WHERE room=? AND reply_to=?
+                   AND source=? AND (? IS NULL OR body=?) LIMIT 2""",
+                (args.room, parent, args.reviewer, text, text),
             ).fetchall()
+            if text is None and len(matches) > 1:
+                raise _MultipleReplies(parent)
             require(len(matches) == 1, "Expected one matching reply")
             require(rid is None or rid == matches[0][0], "Wrong local reply")
-            rid = matches[0][0]
+            rid, text = matches[0]
+        require(_note(text), "Invalid reply")
         require(type(rid) is int and rid > parent, "Invalid reply ID")
         targets = recipients(db, rid)
         require(
-            recipients(db, parent) == {args.reviewer: "answered"}
-            and set(targets) == {args.sender}
+            set(targets) == {args.sender}
             and targets[args.sender] in ("pending", "acknowledged", "answered"),
             "Unexpected receipts",
         )
@@ -233,20 +243,45 @@ def _same_entry(path, original):
 def _place_question(folder, question):
     require(not folder.is_symlink() and folder.is_dir(), "Use a private folder")
     original = folder.lstat()
-    reply, receipt = folder / "reply.json", folder / RECEIPT_FILE
     if not _present(folder / "question.json"):
         require(
-            not _present(reply) and not _present(receipt),
+            not _present(folder / "reply.json") and not _present(folder / RECEIPT_FILE),
             "Previous handoff needs its original question",
         )
         _publish(folder, question)
     _same_entry(folder, original)
+    _existing_reply(folder, question)
+
+
+def _existing_reply(folder, question):
+    """Return the packed reply only if all existing handoff files agree."""
+    reply, receipt = folder / "reply.json", folder / RECEIPT_FILE
     require(_question(folder) == question, "Conflicting question")
     if _present(reply):
         answer = _packed_answer(reply, question)
         _receipt_present(receipt, _receipt_data(question, answer))
-    else:
-        require(not _present(receipt), "Receipt needs its original reply")
+        return answer
+    require(not _present(receipt), "Receipt needs its original reply")
+    return None
+
+
+def _pack_status(args, question, key):
+    folder = args.directory.lstat()
+    mailbox = args.db.lstat()
+    packed = _existing_reply(args.directory, question)
+    try:
+        parent, rid, answer = _selected_reply(
+            args, question, key, recovery_text=packed["reply"] if packed else None
+        )
+    finally:
+        # Also recheck before disclosing a parent ID for manual selection.
+        _same_entry(args.db, mailbox)
+        _same_entry(args.directory, folder)
+        require(_existing_reply(args.directory, question) == packed, "Reply changed")
+    if packed is not None:
+        require(answer == packed, "Wrong local reply")
+    status = "already_prepared" if packed else "ready"
+    return dict(id=rid, reply_to=parent, status=status)
 
 
 def _publish(folder, question, answer=None, *, receipt=None):
@@ -302,6 +337,7 @@ def main():
         "action",
         choices=[
             "receive",
+            "pack-status",
             "pack",
             "stage-reply",
             "receipt-status",
@@ -309,7 +345,8 @@ def main():
             "stage-receipt",
             "verify",
         ],
-        help="The reviewer uses receive and pack. The sender checks the returned "
+        help="The reviewer uses receive and pack. Use pack-status to look up "
+        "a reply ID without writing a file. The sender checks the returned "
         "file with stage-reply before collection. After handling the reply, the "
         "sender can look up local IDs with receipt-status and prepare a receipt "
         "with receipt. The reviewer uses stage-receipt and verify.",
@@ -355,12 +392,12 @@ def main():
     if args.wait is not None and args.action != "verify":
         parser.error("only verify accepts --wait")
     if (
-        args.action in ("receive", "stage-reply", "receipt-status")
+        args.action in ("receive", "pack-status", "stage-reply", "receipt-status")
         and args.reply_id is not None
     ):
         parser.error(f"omit --reply-id for {args.action}")
     if args.action == "pack" and args.reply_id is None:
-        parser.error("pack requires --reply-id")
+        parser.error("pack requires --reply-id. Use pack-status to look it up.")
     if args.action == "receipt" and args.reply_id is None:
         parser.error("receipt requires --reply-id. Use receipt-status to look it up.")
 
@@ -422,6 +459,9 @@ def main():
                 stage = "publish"
                 status = _publish(args.directory, question, answer, receipt=receipt)
                 result = dict(id=rid, reply_to=parent, status=status, receipt="handled")
+        elif args.action == "pack-status":
+            stage = "selection"
+            result = _pack_status(args, question, key)
         elif args.action == "pack":
             stage = "selection"
             parent, rid, answer = _selected_reply(args, question, key)
@@ -486,6 +526,19 @@ def main():
                     raise _ReceiptMissing("receipt_pending")
                 sleep(min(0.15, _remaining(deadline)))
             result = dict(id=rid, reply_to=parent, status="matched", receipt="handled")
+    except _MultipleReplies as exc:
+        sys.exit(
+            json.dumps(
+                dict(
+                    code="file_peer_failed",
+                    stage="selection",
+                    reason="multiple_replies",
+                    reply_to=exc.args[0],
+                    hint="Use statuses with --own-replies for this question. "
+                    "Choose the intended reply with pack --reply-id.",
+                )
+            )
+        )
     except _ReceiptMissing as exc:
         reason = str(exc)
         hint = (
@@ -509,6 +562,11 @@ def main():
             "publish": "Check the private folder and inspect any existing output before retrying.",
             "verify": "Check handoff-receipt.json against the selected reply and both original files. Confirm with the sender before retrying.",
         }
+        if args.action == "pack-status":
+            hints["selection"] = (
+                "Check the imported question, reviewer and existing files. "
+                "A packed reply must match exactly one direct answer."
+            )
         sys.exit(
             json.dumps(dict(code="file_peer_failed", stage=stage, hint=hints[stage]))
         )

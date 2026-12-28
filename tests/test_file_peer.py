@@ -108,17 +108,27 @@ class FilePeerTest(unittest.TestCase):
         self.assertNotEqual(saved["id"], local)
         return saved["id"], local
 
-    def receipt_status(self, *, rejected=None):
+    def read_status(self, action, db, folder, **kwargs):
         def snapshot():
             return {
                 path: (path.stat().st_mtime_ns, path.read_bytes())
-                for path in (self.address[0], *self.box.iterdir())
+                for path in (db, *folder.iterdir())
             }
 
         before = snapshot()
-        result = self.command("receipt-status", rejected=rejected)
+        result = self.command(action, **kwargs)
         self.assertEqual(snapshot(), before)
         return result
+
+    def receipt_status(self, *, rejected=None):
+        return self.read_status(
+            "receipt-status", self.address[0], self.box, rejected=rejected
+        )
+
+    def pack_status(self, **kwargs):
+        return self.read_status(
+            "pack-status", self.peer / "demo.db", self.folder, **kwargs
+        )
 
     def manual_reply(self):
         return self.sender(
@@ -767,6 +777,90 @@ class FilePeerTest(unittest.TestCase):
             self.command("stage-reply", options=("--from-file", self.reply)), staged
         )
         self.assertEqual(read_file(target), read_file(self.reply))
+
+    def test_pack_status_selects_only_a_reply_to_the_imported_question(self):
+        self.answer(self.other, "private-value")
+        self.pack_status(rejected="selection")
+        rid = self.answer(self.local_id, "private-value")
+        self.pack_status(reviewer="observer", rejected="selection")
+        expected = dict(id=rid, reply_to=self.local_id, status="ready")
+        self.assertEqual(self.pack_status(), expected)
+        self.command("pack", rejected="usage")
+        self.pack_status(rid=rid, rejected="usage")
+        self.pack_status(options=("--wait", "1"), rejected="usage")
+        self.pack_status(options=("--from-file", self.note), rejected="usage")
+        self.assertFalse(self.reply.exists())
+        self.command("pack", rid)
+        self.assertEqual(self.pack_status(), dict(expected, status="already_prepared"))
+
+    def test_pack_status_never_guesses_among_drafts(self):
+        first = self.draft("first", "private-value")
+        later = self.draft("later", "Different answer")
+        error = self.pack_status(rejected="selection")
+        self.assertEqual(error["reason"], "multiple_replies")
+        self.assertEqual(error["reply_to"], self.local_id)
+        self.assertNotIn("id", error)
+        statuses = self.receiver(
+            "statuses",
+            "desk",
+            str(error["reply_to"]),
+            "--as",
+            "editor",
+            "--own-replies",
+        )
+        self.assertEqual(statuses["statuses"][0]["reply_ids"]["editor"], [first, later])
+        wrong = self.pack_status(reviewer="observer", rejected="selection")
+        self.assertNotIn("reply_to", wrong)
+        self.command("pack", first)
+        self.assertEqual(
+            self.pack_status(),
+            dict(id=first, reply_to=self.local_id, status="already_prepared"),
+        )
+        self.draft("same", "private-value")
+        self.assertNotIn("reply_to", self.pack_status(rejected="selection"))
+
+    def test_pack_status_checks_the_question_and_existing_reply(self):
+        self.command("pack", self.answer(self.local_id, "private-value"))
+        packed = read_file(self.reply)
+        for data in (
+            b"{",
+            json.dumps(dict(packed, reply="Different answer")).encode(),
+            json.dumps(dict(packed, ticket="other")).encode(),
+        ):
+            self.reply.write_bytes(data)
+            self.pack_status(rejected="selection")
+        self.reply.unlink()
+        changed = dict(read_file(self.note), question="Different question")
+        shutil.copyfile(self.new_download(), self.note)
+        self.pack_status(rejected="selection")
+        self.note.write_text(json.dumps(changed), encoding="utf8")
+        self.pack_status(rejected="selection")
+        self.note.write_bytes(b"{")
+        self.pack_status(rejected="question")
+
+    def test_pack_status_checks_returned_receipts_and_rejects_orphans(self):
+        rid = self.prepare_receipt()
+        shutil.copyfile(self.receipt, self.returned)
+        self.assertEqual(
+            self.pack_status(),
+            dict(id=rid, reply_to=self.local_id, status="already_prepared"),
+        )
+        changed = dict(read_file(self.returned), status="pending")
+        self.returned.write_text(json.dumps(changed), encoding="utf8")
+        self.pack_status(rejected="selection")
+        shutil.copyfile(self.receipt, self.returned)
+        self.reply.unlink()
+        self.pack_status(rejected="selection")
+
+    def test_pack_status_rejects_a_symlink_to_the_matching_reply(self):
+        self.command("pack", self.answer(self.local_id, "private-value"))
+        original = self.reply.rename(self.peer / "saved.json")
+        try:
+            self.reply.symlink_to(original)
+        except (OSError, NotImplementedError):
+            self.skipTest("File symlinks are unavailable")
+        self.pack_status(rejected="selection")
+        self.assertTrue(self.reply.is_symlink())
 
     def test_pack_requires_the_selected_parent_and_its_local_reviewer(self):
         correct = self.answer(self.local_id, "Assigned answer")
