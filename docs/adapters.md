@@ -150,13 +150,14 @@ After the SDK is found, a failed batch check exits with status 1, leaves stdout 
 | `create_mailbox`, `cleanup` | Temporary directory access and open database handles. Try `python link.py demo` separately. |
 | `open_session` | Verify the [MCP dependencies](../requirements-mcp.txt) in the same interpreter. Try `python link.py check`. |
 | `key_schema` | Check that the server lists `status.keys` as an optional array of 1–100 distinct strings. Restart with matching server and CLI files. |
-| `send_questions`, `reply`, `retry_reply` | Run `python link.py check --write` to isolate one exchange. A retry with the same key should return the original reply ID. |
+| `send_questions`, `reply` | Run `python link.py check --write` to isolate one exchange. A new write should return an integer ID and `duplicate: false`. |
+| `retry_reply` | Check for the original integer reply ID and `duplicate: true`. A client that turns `5` into `5.0` or `true` into `1` fails the check before any acknowledgment. |
 | `own_replies` | Check that `status` accepts `message_ids` with `own_replies=true` and returns both reviewer receipts in the requested order. The reply retry has yet to run. |
 | `recover_replies` | Each question should have one distinct reply. Check the sender, recipient, text and original ID before acknowledging. |
 | `acknowledge` | Check whether the first acknowledgment reached both selected replies and left the note pending. |
 | `recover_after_ack` | The receipts are stored. Look up both replies by their question IDs and verify their contents before repeating the acknowledgment. |
 | `recover_by_keys` | The first acknowledgment was stored. Compare the replies found by key with the two replies found by ID. The reviewer's note must stay out of the results. |
-| `retry_ack` | Compare the returned receipts with the selected reply IDs and check that pending work stayed the same. |
+| `retry_ack` | Both acknowledgment calls have run. Check the integer IDs in `receipts` against the selected replies in request order. Pending work should stay the same. |
 | `verify_storage` | Check the question sender’s direct reply IDs and the reviewer’s delivery states before and after retrying. |
 
 The stage identifies the active step. Several failures can stop the same step. The check reports `batch_check_timeout` when its overall async deadline or a local mailbox subprocess times out. A missing SDK still returns `missing_mcp_sdk` with `check=not_run`. The diagnostic omits message bodies, paths and server logs. Rerunning the command creates a new disposable mailbox.
