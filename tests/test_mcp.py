@@ -1926,6 +1926,57 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         state = mailbox(self.db, "status", "desk", "4")
         self.assertEqual(state["recipients"], {"editor": "pending"})
 
+    async def test_ack_by_responder_checks_even_handled_replies(self):
+        def send(role, key, targets, parent=None):
+            note = SimpleNamespace(room="desk", role=role, key=key, text="Ready")
+            return post(db, note, targets, parent)["id"]
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            question = send("editor", "q", ["reviewer", "observer"])
+            first = send("reviewer", "a", ["editor"], question)
+            other = send("observer", "b", ["editor"], question)
+            last = send("reviewer", "c", ["editor"], question)
+
+        scope = dict(replies_to=question, replies_from="reviewer")
+        before = self.db.read_bytes()
+        async with self.client("editor", "--reply-only") as editor:
+            tools = (await editor.list_tools()).tools
+            ack = next(t for t in tools if t.name == "acknowledge")
+            spec = ack.inputSchema["properties"]["replies_from"]
+            self.assertEqual(spec["type"], "string")
+            for args in (
+                dict(scope, message_id=other),
+                dict(scope, message_ids=[first, other]),
+                dict(message_id=first, replies_from="reviewer"),
+                *(
+                    dict(scope, message_id=first, replies_from=bad)
+                    for bad in (None, False, 1, "", " ", "x" * 65)
+                ),
+            ):
+                with self.subTest(args=args):
+                    error = await editor.call_tool("acknowledge", args)
+                    self.assertTrue(error.isError)
+                    self.assertIsNone(error.structuredContent)
+            self.assertEqual(self.db.read_bytes(), before)
+            batch = dict(scope, message_ids=[last, first])
+            result = await editor.call_tool("acknowledge", batch)
+            receipts = [
+                dict(id=mid, role="editor", status="acknowledged")
+                for mid in (last, first)
+            ]
+            self.assertEqual(result.structuredContent, dict(receipts=receipts))
+        async with self.client("editor", "--write") as restarted:
+            retry = await restarted.call_tool("acknowledge", batch)
+            self.assertEqual(retry.structuredContent, result.structuredContent)
+            single = await restarted.call_tool(
+                "acknowledge", dict(scope, message_id=first)
+            )
+            self.assertEqual(single.structuredContent, receipts[1])
+            mixed = dict(scope, replies_from="observer", message_ids=[other, first])
+            self.assertTrue((await restarted.call_tool("acknowledge", mixed)).isError)
+        state = mailbox(self.db, "status", "desk", str(other))
+        self.assertEqual(state["recipients"], {"editor": "pending"})
+
     async def test_batch_acknowledge_is_atomic_and_preserves_answers_on_retry(self):
         def send(key, target="reviewer"):
             note = SimpleNamespace(room="desk", role="editor", key=key, text=key)

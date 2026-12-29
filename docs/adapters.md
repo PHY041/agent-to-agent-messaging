@@ -406,6 +406,8 @@ Once you have saved the replies, a client with `--reply-only` or `--write` can c
 
 To restrict an acknowledgment to [one parent](protocol.md#how-can-i-acknowledge-replies-to-just-one-question), check that `acknowledge` lists the optional integer `replies_to` in `tools/list`. In that separate example, use `{"message_ids":[3,5],"replies_to":1}` or `{"message_id":3,"replies_to":1}`. If any selected ID belongs to another question, the call fails without changing any delivery. Recheck the IDs before retrying. Keep the guard on every attempt.
 
+For [one reviewer](protocol.md#how-do-i-acknowledge-replies-from-one-reviewer), check for the optional string `replies_from` on `acknowledge` as well. If `inbox` used `{"replies_to_key":"review","replies_from":"dev","pending_replies":true}`, save each reply's `id` and check its `reply_to`. In that example, call `acknowledge` with `{"message_ids":[2,4],"replies_to":1,"replies_from":"dev"}`. Reply 3 from `docs` stays pending. Acknowledging just reply 2 uses `{"message_id":2,"replies_to":1,"replies_from":"dev"}`. Always pair `replies_from` with the numeric `replies_to` when acknowledging, including on retry.
+
 ## Can an agent answer an older question while new mail arrives?
 
 Yes. Suppose a reviewer receives two questions before answering the first. The file adapter and the local Poppy responder use `inbox --only ID` to load the selected question. The second question stays pending. Poppy's event poll still uses a cursor so the sender can discover both answers as they arrive.

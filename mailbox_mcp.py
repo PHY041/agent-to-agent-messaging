@@ -658,18 +658,24 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         message_id: MessageID | None = None,
         message_ids: MessageIDs | None = None,
         replies_to: MessageID = Field(default_factory=int),
+        replies_from: ReplyAuthor = Field(default_factory=str),
     ) -> dict[str, Any]:
         """Record receipt for one message_id or 1-100 distinct message_ids.
 
         A batch returns receipts in request order. All IDs must be in this
         inbox or none are changed. Retries preserve answered deliveries.
         Set replies_to to require every ID to be a direct reply to that
-        message you sent. Keep the same parent and IDs on retry.
+        message you sent. Add replies_from to accept replies from just one
+        recipient of that message. Keep the same filters and IDs on retry.
         A receipt does not mean the requested work is done.
         """
         if (message_id is None) == (message_ids is None):
             raise ValueError("Choose either message_id or message_ids.")
         extra = ("--replies-to", str(replies_to)) if replies_to else ()
+        if replies_from:
+            if not replies_to:
+                raise ValueError("Set replies_to with replies_from.")
+            extra += ("--replies-from", name(replies_from))
         if message_ids is not None:
             return mailbox(
                 db, "ack-many", room, *map(str, message_ids), "--as", role, *extra

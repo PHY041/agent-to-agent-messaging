@@ -419,6 +419,14 @@ def cli():
                 help="Require every selected ID to be a direct reply to this message "
                 "you sent. A mismatch leaves all deliveries unchanged.",
             )
+            cmd.add_argument(
+                "--replies-from",
+                action=_SingleSelector,
+                hint="Choose one responder or omit --replies-from for several responders.",
+                metavar="ROLE",
+                help="With --replies-to, require every reply to come from this role. "
+                "Keep both filters on retry.",
+            )
         if action in ("send", "reply"):
             cmd.add_argument(
                 "--key",
@@ -1091,10 +1099,13 @@ def read_messages(db, args):
     return result
 
 
-def _addressed_states(db, room, ids, marks, role, *, kind=None, replies_to=None):
+def _addressed_states(
+    db, room, ids, marks, role, *, kind=None, replies_to=None, replies_from=None
+):
     """Verify the entire selection in the caller's read or write transaction."""
     condition = ""
     params = (room, role, *ids)
+    mismatch = "Message not in this inbox"
     if kind == "originals":
         condition = "AND m.reply_to IS NULL"
     elif kind == "replies":
@@ -1111,6 +1122,12 @@ def _addressed_states(db, room, ids, marks, role, *, kind=None, replies_to=None)
         )
         condition += " AND m.reply_to=?"
         params += (replies_to,)
+        mismatch = "Select only direct replies to the specified parent in this inbox"
+    if replies_from is not None:
+        require(replies_to is not None, "Use --replies-from with --replies-to")
+        condition += " AND m.source=?"
+        params += (name(replies_from),)
+        mismatch = "Select only direct replies from the specified role to this parent"
     states = dict(
         db.execute(
             f"""SELECT m.id, d.status FROM messages AS m
@@ -1119,12 +1136,7 @@ def _addressed_states(db, room, ids, marks, role, *, kind=None, replies_to=None)
             params,
         )
     )
-    require(
-        len(states) == len(ids),
-        "Select only direct replies to the specified parent in this inbox"
-        if replies_to is not None
-        else "Message not in this inbox",
-    )
+    require(len(states) == len(ids), mismatch)
     return states
 
 
@@ -1217,10 +1229,18 @@ def acknowledge(db, args):
     ids = args.ids if batch else [args.id]
     marks = id_placeholders(ids)
     parent = getattr(args, "replies_to", None)
-    if parent is not None:
+    responder = getattr(args, "replies_from", None)
+    if parent is not None or responder is not None:
         # Check handled IDs too. A retry cannot silently skip a mismatched ID.
         states = _addressed_states(
-            db, args.room, ids, marks, args.role, kind="replies", replies_to=parent
+            db,
+            args.room,
+            ids,
+            marks,
+            args.role,
+            kind="replies",
+            replies_to=parent,
+            replies_from=responder,
         )
     else:
         states = dict(
@@ -1505,7 +1525,8 @@ def _wait_for_replies(args):
 
 def run_mailbox_command(args):
     wait = getattr(args, "wait", None)
-    responder = getattr(args, "replies_from", None)
+    # Acknowledgments check the responder under the write lock, not in a read snapshot.
+    responder = getattr(args, "replies_from", None) if args.action == "inbox" else None
     pending = getattr(args, "pending_replies", False)
     pending_page = pending and (
         args.replies_to is not None or args.replies_to_key is not None
