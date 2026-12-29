@@ -211,6 +211,50 @@ class RoomTest(unittest.TestCase):
         self.assertEqual(self.call("ack work 7 --as dev --replies-to 3")["id"], 7)
         self.assertEqual(self.call("ack work 4 --as lead --replies-to 2")["id"], 4)
 
+    def test_ack_by_responder_keeps_the_inbox_filter_on_retry(self):
+        self.call("send work --from lead --to dev docs --key q", "Review?")
+        for role, key in (("dev", "a"), ("docs", "a"), ("dev", "b")):
+            self.call(f"reply work 1 --as {role} --key {key}", "Ready")
+        page = self.call(
+            "inbox work --as lead --replies-to-key q --replies-from dev --pending-replies"
+        )
+        self.assertEqual([m["id"] for m in page["messages"]], [2, 4])
+        self.call("send work --from lead --to dev --key next", "Review?")
+        self.call("reply work 5 --as dev --key c", "Ready")
+        guard = "--as lead --replies-to 1 --replies-from dev"
+        before = self.path.read_bytes()
+        for command in (
+            f"ack work 3 {guard}",
+            f"ack-many work 2 3 {guard}",
+            f"ack-many work 2 6 {guard}",
+            "ack work 2 --as lead --replies-from dev",
+            "ack-many work 2 4 --as lead --replies-from dev",
+            "ack work 2 --as lead --replies-to 1 --replies-from extra",
+            "ack work 2 --as lead --replies-to 1 --replies-from DEV",
+            "ack work 2 --as lead --replies-to 1 --replies-from bad/role",
+        ):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                self.call(command)
+        with self.assertRaises(link.CliError) as repeated:
+            self.call(f"ack work 3 {guard} --replies-from docs")
+        self.assertEqual(repeated.exception.report["code"], "repeated_selector")
+        self.assertEqual(self.path.read_bytes(), before)
+
+        command = f"ack-many work 4 2 {guard}"
+        batch = self.call(command)
+        self.assertEqual([r["id"] for r in batch["receipts"]], [4, 2])
+        self.assertEqual(self.call(command), batch)
+        self.call("reply work 2 --as lead --key follow", "When?")
+        self.assertEqual(self.call(f"ack work 2 {guard}")["status"], "answered")
+        for handled in (2, 4):
+            with self.assertRaises(ValueError):
+                self.call(
+                    f"ack-many work 3 {handled} --as lead --replies-to 1 --replies-from docs"
+                )
+        self.assertEqual(self.call("status work 3")["recipients"], {"lead": "pending"})
+        docs = self.call("ack work 3 --as lead --replies-to 1 --replies-from docs")
+        self.assertEqual(docs["status"], "acknowledged")
+
     def test_ack_by_parent_requires_a_valid_delivery_chain_in_the_same_room(self):
         self.call("send work --from lead --to dev --key q", "Review?")
         self.call("reply work 1 --as dev --key a", "Ready")

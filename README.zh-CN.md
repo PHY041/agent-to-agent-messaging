@@ -268,7 +268,7 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 保存回信后，用 `ack-many review 5 3 --as lead` 或给 MCP 的 `acknowledge` 传入 `{"message_ids":[5,3]}`，一次确认两封。任何一个编号无效，整批状态保持不变。[断线后用相同编号重试](docs/protocol.md#how-do-i-retry-several-acknowledgments-after-a-disconnect)，已回复的消息仍显示 `answered`。只读客户端没有确认权限。
 
-**两道问题内容一样，怎么避免签错回信？** 给 `ack` 或 `ack-many` 加上 `--replies-to 原信编号`，或在 MCP 的 `acknowledge` 中指定 `replies_to`。只要混入一封不属于这条原信的回信，整批都不会签收。[用两道同文问题复测](docs/protocol.md#how-can-i-acknowledge-replies-to-just-one-question)。
+**同一个问题发给多人，怎么只签收开发的回信？** 给 `ack` 或 `ack-many` 加上 `--replies-to 1 --replies-from 开发`，或在 MCP 的 `acknowledge` 中指定 `replies_to` 和 `replies_from`。只要有一封回信的原信编号或答复者不符，整批都不会签收。[用两位答复者复测](docs/protocol.md#how-do-i-acknowledge-replies-from-one-reviewer)。要一起签收[同一问题下多人的回信](docs/protocol.md#how-can-i-acknowledge-replies-to-just-one-question)，只指定原信编号即可。
 
 **为什么房间有新回复，自己的收件箱却是空的？** 沿用上面的信箱，运行 `python3 link.py --db "$db" inbox 发布 --as 开发 --after 1`，结果为空。复核只回复了原发件人。运行 `python3 link.py --db "$db" thread 发布 --after 1` 则能看到第 2 条回信。收件箱在 SQLite 查询中筛选收件人，群发信仍按原顺序列出所有收件人。能读取数据库的用户也能查看整个房间。
 
