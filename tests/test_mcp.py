@@ -1862,6 +1862,120 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 "1",
             )
 
+    async def test_guarded_ack_checks_status_after_losing_the_commit_result(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            question = SimpleNamespace(
+                room="desk", role="editor", key="q", text="Ready?"
+            )
+            answer = SimpleNamespace(room="desk", role="reviewer", key="a", text="Yes")
+            parent = post(db, question, ["reviewer"])["id"]
+            mid = post(db, answer, ["editor"], parent)["id"]
+
+        app = build(self.db, "desk", "editor", True)
+        run = subprocess.run
+
+        def discard_output(*args, **kwargs):
+            child = run(*args, **kwargs)
+            self.assertEqual(child.returncode, 0)
+            child.stdout = ""
+            return child
+
+        args = dict(message_id=mid, replies_to=parent)
+        with patch("file_drop.subprocess.run", side_effect=discard_output) as child:
+            await self.assert_ack_error(app, args, "ack_unconfirmed")
+            child.assert_called_once()
+        before = self.db.read_bytes()
+        reader = build(self.db, "desk", "editor", False)
+        receipt = await reader.call_tool(
+            "status", dict(message_id=mid, own_replies=True)
+        )
+        self.assertEqual(
+            receipt.structuredContent["recipients"], {"editor": "acknowledged"}
+        )
+        self.assertEqual(self.db.read_bytes(), before)
+
+    async def test_guarded_ack_does_not_guess_the_outcome_from_partial_output(self):
+        app = build(self.db, "desk", "editor", True)
+        args = dict(message_id=2, replies_to=1)
+        private = "private-child-output"
+
+        def child(code, out, err=""):
+            return subprocess.CompletedProcess([], code, out, err)
+
+        # Obtain the exact diagnostic from an actual rejected selection.
+        failure = await app.call_tool("acknowledge", args)
+        self.assertTrue(failure.isError)
+        self.assertEqual(failure.structuredContent["code"], "ack_selection_mismatch")
+        mismatch = json.dumps(failure.structuredContent) + "\n"
+        receipt = dict(id=2, role="editor", status="acknowledged")
+        for response in (
+            child(1, "", private + mismatch),
+            child(1, private, mismatch),
+            child(2, "", mismatch),
+            child(0, mismatch),
+            child(0, private),
+            child(0, json.dumps(receipt), private),
+            child(0, json.dumps(dict(receipt, id=2.0))),
+            child(0, json.dumps(dict(receipt, role=private))),
+            child(0, json.dumps(dict(receipt, status="pending"))),
+            child(0, json.dumps(dict(receipt, text=private))),
+            OSError(private),
+            subprocess.TimeoutExpired([private], 20),
+        ):
+            with (
+                self.subTest(response=response),
+                patch("file_drop.subprocess.run", side_effect=[response]) as command,
+            ):
+                result = await app.call_tool("acknowledge", args)
+                command.assert_called_once()
+                self.assertTrue(result.isError)
+                self.assertEqual(result.structuredContent["code"], "ack_unconfirmed")
+                self.assertNotIn(private, str(result))
+
+        second = dict(receipt, id=3, status="answered")
+        for parent in (2, 3):
+            with (
+                self.subTest(parent=parent),
+                patch("mailbox_mcp.mailbox", return_value=receipt),
+            ):
+                result = await app.call_tool(
+                    "acknowledge", dict(message_id=2, replies_to=parent)
+                )
+                self.assertTrue(result.isError)
+                self.assertEqual(result.structuredContent["code"], "ack_unconfirmed")
+        for rows in (
+            [receipt],
+            [second, receipt],
+            [receipt, receipt],
+            [receipt, second, second],
+        ):
+            with (
+                self.subTest(rows=rows),
+                patch("mailbox_mcp.mailbox", return_value=dict(receipts=rows)),
+            ):
+                result = await app.call_tool(
+                    "acknowledge", dict(message_ids=[2, 3], replies_to=1)
+                )
+                self.assertTrue(result.isError)
+                self.assertEqual(result.structuredContent["code"], "ack_unconfirmed")
+
+    async def assert_ack_error(self, client, args, code="ack_selection_mismatch"):
+        result = await client.call_tool("acknowledge", args)
+        self.assertTrue(result.isError)
+        data = result.structuredContent
+        self.assertIsInstance(data, dict)
+        self.assertEqual(set(data), {"code", "error", "hint"})
+        self.assertEqual(data["code"], code)
+        for field in ("error", "hint"):
+            self.assertIsInstance(data[field], str)
+            self.assertTrue(data[field].strip())
+        self.assertEqual(len(result.content), 1)
+        self.assertEqual(json.loads(result.content[0].text), data)
+        private = ("desk", "editor", "observer", "Review?", "Ready", "Traceback")
+        for value in (*private, self.db.name, self.db.parent.name):
+            self.assertNotIn(value, str(result.model_dump()))
+        return data
+
     async def test_ack_by_parent_checks_all_ids_in_the_bound_room(self):
         for key in ("a", "b"):
             mailbox(
@@ -1895,20 +2009,27 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 ack.inputSchema["properties"]["replies_to"]["type"], "integer"
             )
-            for args in (
-                dict(message_ids=[3, 4], replies_to=1),
-                dict(message_id=3, replies_to=2),
-                *(
-                    dict(message_id=3, replies_to=bad)
-                    for bad in (None, True, 1.0, "1", 0, 2**63)
-                ),
-            ):
-                with self.subTest(args=args):
+            mixed = dict(message_ids=[3, 4], replies_to=1)
+            mismatch = await self.assert_ack_error(editor, mixed)
+            for mid in (3, 99):
+                args = dict(message_id=mid, replies_to=2)
+                failed = await self.assert_ack_error(editor, args)
+                self.assertEqual(failed, mismatch)
+            for bad in (None, True, 1.0, "1", 0, 2**63):
+                with self.subTest(bad=bad):
+                    args = dict(message_id=3, replies_to=bad)
                     error = await editor.call_tool("acknowledge", args)
                     self.assertTrue(error.isError)
                     self.assertIsNone(error.structuredContent)
             self.assertEqual(self.db.read_bytes(), before)
             selection = dict(message_ids=[5, 3], replies_to=1)
+            parked = self.db.rename(self.db.with_suffix(".offline"))
+            try:
+                await self.assert_ack_error(editor, selection, "ack_unconfirmed")
+                self.assertFalse(self.db.exists())
+            finally:
+                parked.replace(self.db)
+            self.assertEqual(self.db.read_bytes(), before)
             result = await editor.call_tool("acknowledge", selection)
             self.assertFalse(result.isError)
             self.assertEqual(
@@ -1944,13 +2065,15 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             ack = next(t for t in tools if t.name == "acknowledge")
             spec = ack.inputSchema["properties"]["replies_from"]
             self.assertEqual(spec["type"], "string")
+            wrong = dict(scope, message_id=other)
+            mismatch = await self.assert_ack_error(editor, wrong)
+            mixed = dict(scope, message_ids=[first, other])
+            self.assertEqual(await self.assert_ack_error(editor, mixed), mismatch)
             for args in (
-                dict(scope, message_id=other),
-                dict(scope, message_ids=[first, other]),
                 dict(message_id=first, replies_from="reviewer"),
                 *(
                     dict(scope, message_id=first, replies_from=bad)
-                    for bad in (None, False, 1, "", " ", "x" * 65)
+                    for bad in (None, False, 1, "", " ", "bad/role", "x" * 65)
                 ),
             ):
                 with self.subTest(args=args):
@@ -1973,7 +2096,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(single.structuredContent, receipts[1])
             mixed = dict(scope, replies_from="observer", message_ids=[other, first])
-            self.assertTrue((await restarted.call_tool("acknowledge", mixed)).isError)
+            self.assertEqual(await self.assert_ack_error(restarted, mixed), mismatch)
         state = mailbox(self.db, "status", "desk", str(other))
         self.assertEqual(state["recipients"], {"editor": "pending"})
 

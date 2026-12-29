@@ -408,6 +408,21 @@ To restrict an acknowledgment to [one parent](protocol.md#how-can-i-acknowledge-
 
 For [one reviewer](protocol.md#how-do-i-acknowledge-replies-from-one-reviewer), check for the optional string `replies_from` on `acknowledge` as well. If `inbox` used `{"replies_to_key":"review","replies_from":"dev","pending_replies":true}`, save each reply's `id` and check its `reply_to`. In that example, call `acknowledge` with `{"message_ids":[2,4],"replies_to":1,"replies_from":"dev"}`. Reply 3 from `docs` stays pending. Acknowledging just reply 2 uses `{"message_id":2,"replies_to":1,"replies_from":"dev"}`. Always pair `replies_from` with the numeric `replies_to` when acknowledging, including on retry.
 
+### Did my acknowledgment change any receipts?
+
+Suppose the lead saves replies 2 and 4 from `dev` in the [two-reviewer example](protocol.md#how-do-i-acknowledge-replies-from-one-reviewer). The client calls `acknowledge` with `replies_to` and gets an error. Check `isError` and `structuredContent.code` before doing more work.
+
+| Result | What happened | Next read |
+| --- | --- | --- |
+| `ack_selection_mismatch` | The mailbox rejected the entire selection before writing. This attempt changed no receipts. | Reopen `inbox` with `{"replies_to":1,"replies_from":"dev"}`. Check the saved IDs against the replies you actually reviewed. |
+| `ack_unconfirmed` | The server could not verify the result. A write may have committed before the response was lost. | Restore access and call `status` with `{"message_ids":[2,4],"own_replies":true}` for those exact IDs. This read needs no message text or write permission. |
+
+For example, selecting 2 and 3 with those filters gives `ack_selection_mismatch`. Reply 3 belongs to `docs`. Missing or inaccessible IDs produce the same mismatch without identifying another role or message. Correct the selection only after checking it.
+
+If the correct request for 2 and 4 loses its result, inspect each receipt for the bound role. Stop if both are `acknowledged` or `answered`. If some are still `pending`, verify the selection and retry only the acknowledgment with the same IDs and filters. If status is unavailable, wait and check again. Do not resend the question or reply.
+
+These codes apply to acknowledgments with `replies_to`. Invalid arguments can fail before the call. A client timeout or missing response gives no assurance about writes. Use the same status check in that case.
+
 ## Can an agent answer an older question while new mail arrives?
 
 Yes. Suppose a reviewer receives two questions before answering the first. The file adapter and the local Poppy responder use `inbox --only ID` to load the selected question. The second question stays pending. Poppy's event poll still uses a cursor so the sender can discover both answers as they arrive.

@@ -67,6 +67,16 @@ def mailbox(db, *args, body="", env=None, cwd=None):
         encoding="utf8",
         timeout=20,
     )
+    if args[:1] in (("ack",), ("ack-many",)) and "--replies-to" in args:
+        if result.returncode == 1 and result.stdout == "":
+            from link import ACK_SELECTION_MISMATCH, CliError
+
+            # A partial response could follow a commit. Only accept the exact
+            # pre-write rejection for a guarded acknowledgment.
+            if result.stderr == json.dumps(ACK_SELECTION_MISMATCH) + "\n":
+                raise CliError(ACK_SELECTION_MISMATCH)
+        if result.stderr:
+            raise MailboxRejected(result)
     if result.returncode:
         if (
             args[:1] == ("reply",)

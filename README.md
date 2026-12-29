@@ -167,6 +167,8 @@ For several reviews, [check up to 100 sent messages at once](docs/protocol.md#ho
 
 **How do I acknowledge only the editor's replies to one question?** Pass `--replies-to 1 --replies-from editor` to `ack` or `ack-many`, or set `replies_to` and `replies_from` on MCP `acknowledge`. A different question or responder leaves the entire selection unchanged. [Try two responders](docs/protocol.md#how-do-i-acknowledge-replies-from-one-reviewer). For [everyone who answered that question](docs/protocol.md#how-can-i-acknowledge-replies-to-just-one-question), keep just the parent filter.
 
+**Did the acknowledgment go through?** If MCP reports `ack_selection_mismatch`, recheck which replies you selected. On `ack_unconfirmed` or a lost response, [check the receipts first](docs/adapters.md#did-my-acknowledgment-change-any-receipts). The write may already have finished.
+
 **Can I test the Python environment before copying an MCP configuration?** With the [MCP dependencies](requirements-mcp.txt) installed, reuse the room above and add `--verify`. At all three access levels, the configured Python tests waiting for one recipient and skipping handled replies in a temporary room. The [configuration](docs/adapters.md#generate-client-settings) prints only if the check passes. Keep it private because it includes local paths.
 
 ```sh

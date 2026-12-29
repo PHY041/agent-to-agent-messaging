@@ -16,7 +16,14 @@ from mcp.types import CallToolResult, TextContent
 from pydantic import Field, StrictBool
 
 from file_drop import AddressOption, CollectionError, mailbox, valid_lookup
-from link import CliError, LOOKUP_NOT_FOUND, LOOKUP_UNAVAILABLE, check_address, name
+from link import (
+    ACK_SELECTION_MISMATCH,
+    CliError,
+    LOOKUP_NOT_FOUND,
+    LOOKUP_UNAVAILABLE,
+    check_address,
+    name,
+)
 
 
 MessageID = Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
@@ -88,6 +95,29 @@ def lookup_error(exc=None):
     if isinstance(exc, CliError) and exc.report == LOOKUP_NOT_FOUND:
         return tool_result(LOOKUP_NOT_FOUND, error=True)
     return tool_result(LOOKUP_UNAVAILABLE, error=True)
+
+
+def valid_ack(data, ids, role, parent, *, batch):
+    """Confirm every requested receipt before returning any of them."""
+    if batch:
+        if not isinstance(data, dict) or set(data) != {"receipts"}:
+            return False
+        rows = data["receipts"]
+    else:
+        rows = [data]
+    return (
+        isinstance(rows, list)
+        and len(rows) == len(ids)
+        and all(
+            isinstance(row, dict)
+            and set(row) == {"id", "role", "status"}
+            and type(row["id"]) is int
+            and row["id"] == mid > parent
+            and row["role"] == role
+            and row["status"] in ("acknowledged", "answered")
+            for mid, row in zip(ids, rows)
+        )
+    )
 
 
 def valid_own_replies(data, mid, role):
@@ -659,7 +689,7 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         message_ids: MessageIDs | None = None,
         replies_to: MessageID = Field(default_factory=int),
         replies_from: ReplyAuthor = Field(default_factory=str),
-    ) -> dict[str, Any]:
+    ) -> Annotated[CallToolResult, dict[str, Any]]:
         """Record receipt for one message_id or 1-100 distinct message_ids.
 
         A batch returns receipts in request order. All IDs must be in this
@@ -667,6 +697,8 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         Set replies_to to require every ID to be a direct reply to that
         message you sent. Add replies_from to accept replies from just one
         recipient of that message. Keep the same filters and IDs on retry.
+        On ack_selection_mismatch, recheck the inbox and correct the IDs.
+        On ack_unconfirmed, check status with own_replies=true before retrying.
         A receipt does not mean the requested work is done.
         """
         if (message_id is None) == (message_ids is None):
@@ -676,11 +708,29 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
             if not replies_to:
                 raise ValueError("Set replies_to with replies_from.")
             extra += ("--replies-from", name(replies_from))
-        if message_ids is not None:
-            return mailbox(
-                db, "ack-many", room, *map(str, message_ids), "--as", role, *extra
+        batch = message_ids is not None
+        ids = message_ids if batch else [message_id]
+        if len(set(ids)) != len(ids):
+            raise ValueError("Use distinct message IDs.")
+        action = "ack-many" if batch else "ack"
+        try:
+            result = mailbox(db, action, room, *map(str, ids), "--as", role, *extra)
+        except (OSError, subprocess.SubprocessError, ValueError, RecursionError) as exc:
+            if not replies_to:
+                raise
+            if isinstance(exc, CliError) and exc.report == ACK_SELECTION_MISMATCH:
+                return tool_result(ACK_SELECTION_MISMATCH, error=True)
+            result = None
+        if replies_to and not valid_ack(result, ids, role, replies_to, batch=batch):
+            return tool_result(
+                {
+                    "code": "ack_unconfirmed",
+                    "error": "Could not confirm the acknowledgment.",
+                    "hint": "Restore access and check status for the same IDs with own_replies=true. Retry only if needed, keeping the same IDs and filters.",
+                },
+                error=True,
             )
-        return mailbox(db, "ack", room, str(message_id), "--as", role, *extra)
+        return tool_result(result)
 
     @app.tool()
     def reply(

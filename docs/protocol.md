@@ -378,7 +378,7 @@ printf '%s\n' 'Ready.' | python3 link.py --db "$review_db" reply review 1 --as d
 python3 link.py --db "$review_db" inbox review --as lead --replies-to-key review --replies-from dev --pending-replies
 ```
 
-The read returns 2 and 4. Try including 3 from `docs` by mistake. This command should exit 1 and leave all three replies pending.
+The read returns 2 and 4. Try including 3 from `docs` by mistake. This command should exit 1 with `ack_selection_mismatch` on stderr and leave all three replies pending.
 
 ```sh
 python3 link.py --db "$review_db" ack-many review 2 3 --as lead --replies-to 1 --replies-from dev
@@ -392,6 +392,12 @@ python3 link.py --db "$review_db" resume review --as lead
 ```
 
 Only reply 3 remains in `replies`. Keep both filters on retry. The mailbox checks even previously handled IDs against the same parent and role. For a single reply, use `ack review 2 --as lead --replies-to 1 --replies-from dev`. Omit `--replies-from` to accept selected replies from multiple reviewers.
+
+If the terminal closed after you submitted the correct pair, check the existing receipts without writing. Both should say `acknowledged` in this example. A missing response alone cannot tell you whether the write completed. [MCP clients can distinguish a rejected selection from an unconfirmed result](adapters.md#did-my-acknowledgment-change-any-receipts).
+
+```sh
+python3 link.py --db "$review_db" statuses review 2 4 --as lead --own-replies
+```
 
 ### How can I read a busy inbox in batches?
 

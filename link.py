@@ -55,6 +55,11 @@ REPLY_TIMEOUT = {
     "error": "No matching reply was returned before the wait ended.",
     "hint": "Check again with the same parent and cursor. A reply may still arrive.",
 }
+ACK_SELECTION_MISMATCH = {
+    "code": "ack_selection_mismatch",
+    "error": "The selected IDs do not all match the requested direct replies.",
+    "hint": "This attempt changed no receipts. Check the inbox for the same parent and any specified responder before selecting IDs again.",
+}
 
 
 def require(condition, error):
@@ -1105,7 +1110,6 @@ def _addressed_states(
     """Verify the entire selection in the caller's read or write transaction."""
     condition = ""
     params = (room, role, *ids)
-    mismatch = "Message not in this inbox"
     if kind == "originals":
         condition = "AND m.reply_to IS NULL"
     elif kind == "replies":
@@ -1122,12 +1126,10 @@ def _addressed_states(
         )
         condition += " AND m.reply_to=?"
         params += (replies_to,)
-        mismatch = "Select only direct replies to the specified parent in this inbox"
     if replies_from is not None:
         require(replies_to is not None, "Use --replies-from with --replies-to")
         condition += " AND m.source=?"
         params += (name(replies_from),)
-        mismatch = "Select only direct replies from the specified role to this parent"
     states = dict(
         db.execute(
             f"""SELECT m.id, d.status FROM messages AS m
@@ -1136,7 +1138,11 @@ def _addressed_states(
             params,
         )
     )
-    require(len(states) == len(ids), mismatch)
+    if len(states) != len(ids):
+        if replies_to is not None:
+            # Only this pre-write check can guarantee no receipt changed.
+            raise CliError(ACK_SELECTION_MISMATCH)
+        raise ValueError("Message not in this inbox")
     return states
 
 
