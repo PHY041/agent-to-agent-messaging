@@ -14,7 +14,7 @@ from time import monotonic
 
 from connection import ACCESS_FLAGS, PYTHON_ARGS, server
 from file_drop import CollectionError, mailbox
-from link import require
+from link import MAX_ID, require
 
 
 class MissingMcpSdk(ValueError):
@@ -805,8 +805,17 @@ async def round_trip(root, access, progress=None):
     return report
 
 
+def _new_review_id(result):
+    mid = result["id"]
+    require(
+        type(mid) is int and 0 < mid <= MAX_ID and result["duplicate"] is False,
+        "Expected a new message",
+    )
+    return mid
+
+
 def _review_reply_ids(rows, ids):
-    require([r["id"] for r in rows] == ids, "Unexpected status order")
+    require(_same_json([r["id"] for r in rows], ids), "Unexpected status order")
     require(
         all(r["recipients"] == {"reviewer": "answered"} for r in rows),
         "Unanswered review",
@@ -814,6 +823,12 @@ def _review_reply_ids(rows, ids):
     groups = [r["reply_ids"]["reviewer"] for r in rows]
     require(all(len(group) == 1 for group in groups), "Missing or duplicate reply")
     selected = [group[0] for group in groups]
+    require(
+        all(
+            type(rid) is int and mid < rid <= MAX_ID for mid, rid in zip(ids, selected)
+        ),
+        "Invalid reply ID",
+    )
     require(len(set(selected)) == len(ids), "One answer matched multiple questions")
     return selected
 
@@ -830,11 +845,8 @@ async def _recover_replies(lead, reviews):
     state = await call(lead, "status", message_ids=ids, details=True)
     selected = _review_reply_ids(state["statuses"], ids)
     inbox = await call(lead, "inbox", only=selected)
-    require(
-        inbox["messages"]
-        == [_review_answer(reviews, mid, rid) for rid, mid in zip(selected, ids)],
-        "Recovered the wrong answers",
-    )
+    expected = [_review_answer(reviews, mid, rid) for rid, mid in zip(selected, ids)]
+    require(_same_json(inbox["messages"], expected), "Recovered the wrong answers")
     return selected
 
 
@@ -910,11 +922,11 @@ class BatchCheckFailed(CheckFailed):
         "send_questions": "Run python link.py check --write to test sending one question first.",
         "reply": "Check that both questions have one stored answer before retrying.",
         "own_replies": "Check that status supports message_ids with own_replies=true and returns this role's reply IDs in the requested question order.",
-        "retry_reply": "Check that retrying the same reply key returns the original reply ID.",
+        "retry_reply": "Check for the original integer reply ID and the JSON boolean true in duplicate.",
         "recover_replies": "Compare status reply_ids with each reply_to. No acknowledgment was requested.",
         "acknowledge": "Check both stored receipts before retrying and verify the unrelated note stays pending.",
         "recover_after_ack": "Receipts were stored. Look up the replies by question ID again before repeating the acknowledgment.",
-        "retry_ack": "Compare receipts and outstanding work before and after reconnecting.",
+        "retry_ack": "Check the integer receipt IDs in request order and verify that outstanding work stayed the same.",
         "verify_storage": "Compare CLI reply IDs and delivery states before and after the retries.",
         "cleanup": "Check temporary directory permissions and whether a child still holds the database.",
     }
@@ -968,29 +980,27 @@ async def batch_round_trip(root, progress):
                 for key, (question, _) in zip(tokens, cases)
             )
         )
-    reviews = {item["id"]: case for item, case in zip(sent, cases)}
-    require(
-        len(reviews) == len(cases) and not any(item["duplicate"] for item in sent),
-        "Expected distinct review questions",
-    )
+    ids = [_new_review_id(item) for item in sent]
+    reviews = dict(zip(ids, cases))
+    require(len(reviews) == len(cases), "Expected distinct review questions")
     earlier, later = sorted(reviews)
     # gather returns results in submission order, which can differ from ID order.
-    keys = {item["id"]: key for item, key in zip(sent, tokens)}
+    keys = dict(zip(ids, tokens))
 
     async with progress.session(root, room("reviewer", "write"), "reply") as reviewer:
         requests = await call(reviewer, "inbox", only=[later, earlier])
+        expected = [
+            dict(
+                id=mid,
+                source="lead",
+                to=["reviewer"],
+                text=reviews[mid][0],
+                reply_to=None,
+            )
+            for mid in (later, earlier)
+        ]
         require(
-            requests["messages"]
-            == [
-                dict(
-                    id=mid,
-                    source="lead",
-                    to=["reviewer"],
-                    text=reviews[mid][0],
-                    reply_to=None,
-                )
-                for mid in (later, earlier)
-            ],
+            _same_json(requests["messages"], expected),
             "Selected the wrong review questions",
         )
         answer = dict(message_id=later, key="first-answer", text=reviews[later][1])
@@ -1007,7 +1017,7 @@ async def batch_round_trip(root, progress):
             key="last-answer",
             text=reviews[earlier][1],
         )
-        require(not note["duplicate"] and not last["duplicate"], "Unexpected retry")
+        note_id, last_id = _new_review_id(note), _new_review_id(last)
 
     # Observe the database from independent CLI processes before each retry.
     # A retry that performed the first successful write must not pass this test.
@@ -1017,7 +1027,7 @@ async def batch_round_trip(root, progress):
     saved = await asyncio.to_thread(read_answers)
     stored = _review_reply_ids(saved["statuses"], [earlier, later])
     require(
-        stored[1] < note["id"] < stored[0] == last["id"],
+        stored[1] < note_id < stored[0] == last_id,
         "Expected two replies and an intervening note",
     )
 
@@ -1030,16 +1040,15 @@ async def batch_round_trip(root, progress):
             restarted, "status", message_ids=[later, earlier], own_replies=True
         )
         require(
-            own == {"statuses": saved["statuses"][::-1]}
-            and all(
-                type(row["id"]) is int and type(row["reply_ids"]["reviewer"][0]) is int
-                for row in own["statuses"]
-            ),
+            _same_json(own, {"statuses": saved["statuses"][::-1]}),
             "Recipient batch did not match the sender's records",
         )
         progress.stage = "retry_reply"
         retry = await call(restarted, "reply", **answer)
-        require(retry == dict(id=stored[1], duplicate=True), "Reply retry mismatch")
+        require(
+            _same_json(retry, dict(id=stored[1], duplicate=True)),
+            "Reply retry mismatch",
+        )
 
     lead_config = room("lead", "reply-only")
     async with progress.session(root, lead_config, "recover_replies") as restored:
@@ -1047,10 +1056,10 @@ async def batch_round_trip(root, progress):
         selected = await _recover_replies(restored, reviews)
         require(selected == stored, "Wrong direct replies")
         before = await call(restored, "resume")
-        pending = [dict(id=note["id"], source="reviewer", status="pending")]
+        pending = [dict(id=note_id, source="reviewer", status="pending")]
         require(
-            [r["id"] for r in before["replies"]] == selected
-            and before["incoming"] == pending,
+            _same_json([r["id"] for r in before["replies"]], selected)
+            and _same_json(before["incoming"], pending),
             "Unexpected pending replies",
         )
         progress.stage = "acknowledge"
@@ -1058,25 +1067,22 @@ async def batch_round_trip(root, progress):
 
     # The reviewer sent the replies and note. The lead's resume alone cannot
     # distinguish an acknowledged reply from an answered one.
-    deliveries = [*selected, note["id"]]
+    deliveries = [*selected, note_id]
     read_receipts = partial(
         local, "statuses", "demo", *map(str, deliveries), "--as", "reviewer"
     )
     receipts = await asyncio.to_thread(read_receipts)
-    require(
-        receipts["statuses"]
-        == [dict(id=rid, recipients={"lead": "acknowledged"}) for rid in selected]
-        + [dict(id=note["id"], recipients={"lead": "pending"})],
-        "Unexpected stored receipts",
-    )
+    expected = [dict(id=rid, recipients={"lead": "acknowledged"}) for rid in stored]
+    expected.append(dict(id=note_id, recipients={"lead": "pending"}))
+    require(_same_json(receipts["statuses"], expected), "Unexpected stored receipts")
 
     async with progress.session(root, lead_config, "recover_after_ack") as returning:
         await _check_batch_reader(returning, progress)
         after = await call(returning, "resume")
         require(
-            after["incoming"] == pending
-            and not after["replies"]
-            and not after["waiting_on"],
+            _same_json(after["incoming"], pending)
+            and after["replies"] == []
+            and after["waiting_on"] == [],
             "Unexpected work after acknowledgment",
         )
 
@@ -1090,18 +1096,18 @@ async def batch_round_trip(root, progress):
         await _check_key_recovery(returning, "reply-only", pairs)
         progress.stage = "retry_ack"
         replay = await call(returning, "acknowledge", message_ids=recovered)
+        expected = [dict(id=rid, role="lead", status="acknowledged") for rid in stored]
         require(
-            replay["receipts"]
-            == [dict(id=rid, role="lead", status="acknowledged") for rid in recovered]
-            and await call(returning, "resume") == after,
+            _same_json(replay, dict(receipts=expected))
+            and _same_json(await call(returning, "resume"), after),
             "Receipt retry changed the mailbox",
         )
 
     progress.stage = "verify_storage"
     final = await asyncio.to_thread(read_answers)
-    require(final == saved, "Stored answers changed on retry")
+    require(_same_json(final, saved), "Stored answers changed on retry")
     final_receipts = await asyncio.to_thread(read_receipts)
-    require(final_receipts == receipts, "Stored receipts changed on retry")
+    require(_same_json(final_receipts, receipts), "Stored receipts changed on retry")
     count = sum(len(row["reply_ids"]["reviewer"]) for row in final["statuses"])
     return dict(
         questions=len(reviews),

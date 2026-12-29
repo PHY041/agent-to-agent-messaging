@@ -107,6 +107,8 @@ python link.py check --reply-only
 
 如果演示启动后失败，查看[标准错误中的 `stage` 和 `hint`](docs/adapters.md#why-did-the-batch-check-stop)。停在 `open_session` 时，先检查 MCP 运行环境。停在 `recover_replies` 时，先核对回信与原信的编号对应关系。此时还没发出任何确认请求。
 
+停在 `retry_reply` 时，先看重试结果。回信编号必须保留原整数，`duplicate` 必须是布尔值 `true`。把 `5` 转成 `5.0` 或把 `true` 转成 `1`，都会让自检在签收前停止。停在 `retry_ack` 时，两次签收请求均已发出，请按请求顺序核对回执里的整数编号。
+
 在 macOS 上，可另行运行 `python link.py check --dsh --reply-only`，启动一个隔离的 DSH 会话，查看它能列出哪些工具。
 
 | 看哪里 | 能确认什么 |

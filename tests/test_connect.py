@@ -1285,6 +1285,57 @@ class CheckTest(unittest.TestCase):
                 self.assertNotIn("Tests passed.", str(report))
                 self.assertNotIn("batch_mcp", report)
 
+    @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
+    def test_batch_check_rejects_equal_numbers_of_the_wrong_type_on_retry(self):
+        call = mail_check.call
+        for field, stage, expected_acks in (
+            ("reply_id", "retry_reply", 0),
+            ("duplicate", "retry_reply", 0),
+            ("receipt_id", "retry_ack", 2),
+        ):
+            acks = changes = 0
+
+            async def substitute(session, operation, **arguments):
+                nonlocal acks, changes
+                data = await call(session, operation, **arguments)
+                if operation == "reply" and data["duplicate"] is True:
+                    if field == "reply_id":
+                        data["id"] = float(data["id"])
+                        changes += 1
+                    if field == "duplicate":
+                        data["duplicate"] = 1
+                        changes += 1
+                if operation == "acknowledge":
+                    acks += 1
+                    if field == "receipt_id" and acks == 2:
+                        row = data["receipts"][-1]
+                        row["id"] = float(row["id"])
+                        changes += 1
+                return data
+
+            with self.subTest(field=field), patch("mail_check.call", new=substitute):
+                with self.assertRaises(link.CliError) as caught:
+                    run("check", "--write", "--batch")
+                self.assertEqual((changes, acks), (1, expected_acks))
+                report = caught.exception.report
+                self.assertEqual(report["code"], "batch_check_failed")
+                self.assertEqual(report["stage"], stage)
+                self.assertNotIn("batch_mcp", report)
+
+    def test_new_batch_messages_need_integer_ids_and_a_boolean_flag(self):
+        new = dict(id=1, duplicate=False)
+        self.assertEqual(mail_check._new_review_id(new), 1)
+        for wrong in (
+            dict(id=True),
+            dict(id=1.0),
+            dict(id=0),
+            dict(id=2**63),
+            dict(duplicate=0),
+            dict(duplicate=True),
+        ):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                mail_check._new_review_id(new | wrong)
+
     def test_batch_check_rejects_ambiguous_ids_and_incorrect_answers(self):
         reviews = {1: ("First?", "One"), 2: ("Second?", "Two")}
 
@@ -1298,7 +1349,7 @@ class CheckTest(unittest.TestCase):
                 for mid, ids in ((1, group), (2, [3]))
             ]
 
-        for group in ([], [5, 6], [3]):
+        for group in ([], [5, 6], [3], [5.0], [True], [1], [2**63]):
             with (
                 self.subTest(ids=group),
                 patch(
@@ -1313,7 +1364,13 @@ class CheckTest(unittest.TestCase):
 
         first = dict(id=5, source="reviewer", to=["lead"], text="One", reply_to=1)
         second = dict(first, id=3, text="Two", reply_to=2)
-        for wrong in (dict(reply_to=2), dict(text="Two"), dict(source="other")):
+        for wrong in (
+            dict(reply_to=2),
+            dict(reply_to=True),
+            dict(id=5.0),
+            dict(text="Two"),
+            dict(source="other"),
+        ):
             pages = [
                 dict(statuses=statuses([5])),
                 dict(messages=[dict(first, **wrong), second]),
