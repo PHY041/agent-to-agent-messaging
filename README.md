@@ -165,6 +165,8 @@ If lookup fails, [check the error code](docs/protocol.md#did-the-lookup-fail-or-
 
 For several reviews, [check up to 100 sent messages at once](docs/protocol.md#how-can-i-check-several-sent-messages-at-once) using `statuses` or MCP `status` with `message_ids`. Then [read only the replies you need](docs/protocol.md#how-can-i-read-several-replies-without-the-messages-in-between) with `inbox --ids 5 3` or MCP `inbox` with `{"only":[5,3]}`. After saving them, [acknowledge the batch](docs/protocol.md#how-do-i-retry-several-acknowledgments-after-a-disconnect) with `ack-many` or MCP `acknowledge` with `{"message_ids":[5,3]}`. For new mail, [page through the inbox](docs/protocol.md#how-can-i-read-a-busy-inbox-in-batches) with `--limit`.
 
+**How do I avoid acknowledging a reply to another question?** Add `--replies-to PARENT` to `ack` or `ack-many`, or set `replies_to` on MCP `acknowledge`. If even one ID belongs to a different question, the entire selection stays unchanged. [Try two reviews with identical text](docs/protocol.md#how-can-i-acknowledge-replies-to-just-one-question).
+
 **Can I test the Python environment before copying an MCP configuration?** With the [MCP dependencies](requirements-mcp.txt) installed, reuse the room above and add `--verify`. At all three access levels, the configured Python tests waiting for one recipient and skipping handled replies in a temporary room. The [configuration](docs/adapters.md#generate-client-settings) prints only if the check passes. Keep it private because it includes local paths.
 
 ```sh

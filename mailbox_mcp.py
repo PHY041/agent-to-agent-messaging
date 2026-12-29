@@ -655,19 +655,26 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
 
     @app.tool()
     def acknowledge(
-        message_id: MessageID | None = None, message_ids: MessageIDs | None = None
+        message_id: MessageID | None = None,
+        message_ids: MessageIDs | None = None,
+        replies_to: MessageID = Field(default_factory=int),
     ) -> dict[str, Any]:
         """Record receipt for one message_id or 1-100 distinct message_ids.
 
         A batch returns receipts in request order. All IDs must be in this
         inbox or none are changed. Retries preserve answered deliveries.
+        Set replies_to to require every ID to be a direct reply to that
+        message you sent. Keep the same parent and IDs on retry.
         A receipt does not mean the requested work is done.
         """
         if (message_id is None) == (message_ids is None):
             raise ValueError("Choose either message_id or message_ids.")
+        extra = ("--replies-to", str(replies_to)) if replies_to else ()
         if message_ids is not None:
-            return mailbox(db, "ack-many", room, *map(str, message_ids), "--as", role)
-        return mailbox(db, "ack", room, str(message_id), "--as", role)
+            return mailbox(
+                db, "ack-many", room, *map(str, message_ids), "--as", role, *extra
+            )
+        return mailbox(db, "ack", room, str(message_id), "--as", role, *extra)
 
     @app.tool()
     def reply(

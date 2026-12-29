@@ -404,6 +404,8 @@ To read [several direct replies](protocol.md#how-can-i-read-several-replies-with
 
 Once you have saved the replies, a client with `--reply-only` or `--write` can call `acknowledge` with `{"message_ids":[5,3]}`. This [records both receipts in one transaction](protocol.md#how-do-i-retry-several-acknowledgments-after-a-disconnect). An invalid selection changes nothing. Retry the same IDs after reconnecting to get their current states in order. For the original single-receipt result, pass `{"message_id":5}` instead. Read-only clients have no acknowledgment tool.
 
+To restrict an acknowledgment to [one parent](protocol.md#how-can-i-acknowledge-replies-to-just-one-question), check that `acknowledge` lists the optional integer `replies_to` in `tools/list`. In that separate example, use `{"message_ids":[3,5],"replies_to":1}` or `{"message_id":3,"replies_to":1}`. If any selected ID belongs to another question, the call fails without changing any delivery. Recheck the IDs before retrying. Keep the guard on every attempt.
+
 ## Can an agent answer an older question while new mail arrives?
 
 Yes. Suppose a reviewer receives two questions before answering the first. The file adapter and the local Poppy responder use `inbox --only ID` to load the selected question. The second question stays pending. Poppy's event poll still uses a cursor so the sender can discover both answers as they arrive.
