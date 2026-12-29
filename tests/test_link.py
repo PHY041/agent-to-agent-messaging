@@ -180,9 +180,20 @@ class RoomTest(unittest.TestCase):
         self.call("reply work 1 --as docs --key a", "Ready")
         self.call("send work --from docs --to lead --key note", "Ready")
         before = self.path.read_bytes()
-        for command in ("ack work 4", "ack-many work 3 4", "ack-many work 5 6"):
-            with self.subTest(command=command), self.assertRaises(ValueError):
-                self.call(command + " --as lead --replies-to 1")
+        reports = []
+        for command in (
+            "ack work 4",
+            "ack-many work 3 4",
+            "ack-many work 5 6",
+            "ack work 99",
+        ):
+            with self.subTest(command=command):
+                with self.assertRaises(link.CliError) as error:
+                    self.call(command + " --as lead --replies-to 1")
+                reports.append(error.exception.report)
+        self.assertEqual(reports, [reports[0]] * 4)
+        self.assertEqual(reports[0]["code"], "ack_selection_mismatch")
+        self.assertEqual(set(reports[0]), {"code", "error", "hint"})
         for parent in (0, -1, 2**63, 99):
             with self.subTest(parent=parent), self.assertRaises(ValueError):
                 self.call(f"ack work 3 --as lead --replies-to {parent}")

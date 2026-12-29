@@ -270,6 +270,8 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **同一个问题发给多人，怎么只签收开发的回信？** 给 `ack` 或 `ack-many` 加上 `--replies-to 1 --replies-from 开发`，或在 MCP 的 `acknowledge` 中指定 `replies_to` 和 `replies_from`。只要有一封回信的原信编号或答复者不符，整批都不会签收。[用两位答复者复测](docs/protocol.md#how-do-i-acknowledge-replies-from-one-reviewer)。要一起签收[同一问题下多人的回信](docs/protocol.md#how-can-i-acknowledge-replies-to-just-one-question)，只指定原信编号即可。
 
+**签收后没看到结果，要再点一次吗？** MCP 返回 `ack_selection_mismatch` 时，这次没有改动回执，重新核对选中的回信。遇到 `ack_unconfirmed` 或连接中断，签收可能已经生效，先[查询原编号的回执](docs/adapters.md#did-my-acknowledgment-change-any-receipts)，不用重发问题或答案。
+
 **为什么房间有新回复，自己的收件箱却是空的？** 沿用上面的信箱，运行 `python3 link.py --db "$db" inbox 发布 --as 开发 --after 1`，结果为空。复核只回复了原发件人。运行 `python3 link.py --db "$db" thread 发布 --after 1` 则能看到第 2 条回信。收件箱在 SQLite 查询中筛选收件人，群发信仍按原顺序列出所有收件人。能读取数据库的用户也能查看整个房间。
 
 **积压了很多信，怎样分批查收？** 使用 `inbox 发布 --as 负责人 --limit 20` 或 MCP 的 `inbox(limit=20)`。若返回 `next_after`，处理完本批后把该数字传给下一次的 `--after` 或 `after`，并保留条数限制。末批不带这个字段，下次轮询用最后处理完的消息编号。空批次保留原编号。分批期间可能收到新信，读取不会自动确认。可选范围是 1 到 100 封，普通收件箱未指定条数时返回游标后的全部来信。[跨编号查收示例](docs/protocol.md#how-can-i-read-a-busy-inbox-in-batches)
