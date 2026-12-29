@@ -901,6 +901,80 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(caught.exception.report["stage"], "pending_replies")
         self.assertNotIn(page["messages"][0]["text"], str(caught.exception.report))
 
+    def test_acknowledgment_must_match_the_exact_question_and_role(self):
+        question = dict(
+            id=1, recipients={"reader": "pending"}, reply_ids={"reader": []}
+        )
+        expected = dict(id=1, role="reader", status="acknowledged")
+        for wrong in (
+            dict(id=2),
+            dict(id=True),
+            dict(id=1.0),
+            dict(role="other"),
+            dict(status="pending"),
+        ):
+            local = Mock()
+            with (
+                self.subTest(wrong=wrong),
+                patch("mail_check.call", return_value=expected | wrong) as ack,
+                self.assertRaisesRegex(ValueError, "Unexpected acknowledgment"),
+            ):
+                asyncio.run(mail_check._check_acknowledgment(None, local, question, []))
+            ack.assert_awaited_once_with(None, "acknowledge", message_id=1)
+            local.assert_not_called()
+
+    @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
+    def test_acknowledgment_must_change_only_the_question_before_reply(self):
+        call = mail_check.call
+        for mode, extra in (("--reply-only", False), ("--write", True)):
+            attempts = []
+            pending = []
+            written = []
+
+            async def misdirect(session, operation, **args):
+                if operation == "reply":
+                    attempts.append("reply")
+                if operation == "acknowledge":
+                    attempts.append("ack")
+                    mid = args["message_id"]
+                    if not extra:
+                        # A subsequent reply could hide this missing write.
+                        return dict(id=mid, role="reader", status="acknowledged")
+                    result = await call(
+                        session, operation, message_ids=[mid, pending[-1]]
+                    )
+                    target, other = result["receipts"]
+                    written.append(other)
+                    return target
+                result = await call(session, operation, **args)
+                if (
+                    operation == "inbox"
+                    and args.get("pending_replies")
+                    and args.get("wait")
+                ):
+                    pending.append(result["messages"][0]["id"])
+                return result
+
+            with (
+                self.subTest(mode=mode),
+                patch("mail_check.call", new=misdirect),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                with self.assertRaises(link.CliError) as caught:
+                    link.main(["check", mode])
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(attempts, ["ack"])
+                self.assertTrue(pending)
+                if extra:
+                    self.assertEqual(
+                        written,
+                        [dict(id=pending[-1], role="reader", status="acknowledged")],
+                    )
+                report = caught.exception.report
+                self.assertEqual(report["stage"], "acknowledge")
+                self.assertEqual(report["code"], "mcp_check_failed")
+                self.assertNotIn("Test question", str(report))
+
     def test_recipient_wait_checks_timeout_both_selectors_and_receipts(self):
         answer = dict(id=6, reply_to=4, source="docs", to=["reader"], text="Docs ready")
         data = dict(room="demo", role="reader", access="read", messages=[answer])
@@ -996,11 +1070,12 @@ class CheckTest(unittest.TestCase):
             )
             local = Mock(side_effect=[dict(id=9), dict(statuses=[old, latest])])
             with patch("mail_check.monotonic", side_effect=[0, elapsed]):
-                asyncio.run(
+                snapshot = asyncio.run(
                     mail_check._check_pending_recipient_wait(
                         session, "read", local, 4, [old]
                     )
                 )
+            self.assertEqual(snapshot, [old, new])
             local.assert_called_with(
                 "statuses", "demo", "5", "9", "--as", "reader", "--own-replies"
             )

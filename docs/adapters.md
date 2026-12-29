@@ -88,7 +88,8 @@ When the independent check fails, the CLI exits with status 1, leaves stdout emp
 | `key_schema` | Inspect `status` in `tools/list`. Check that `keys` is optional and accepts 1–100 distinct strings of 1–128 characters each. Use matching server and CLI files. |
 | `key_scope` | Check that the CLI supports `lookup-many`. The reader must get two `lookup_not_found` rows in order, including for the key used only by the sender. |
 | `send_question`, `retry_send` | Check the question ID. Retrying with the same key and content should return that ID. |
-| `acknowledge`, `reply`, `retry_reply`, `verify_reply` | Run `python link.py check --reply-only`. The reader should acknowledge the question, answer it and recover the same reply ID after reconnecting. |
+| `acknowledge` | Check the integer question ID, reader role and `acknowledged` state. A separate CLI process checks that only the target changed. The reader stops before sending its answer if either check fails. |
+| `reply`, `retry_reply`, `verify_reply` | Run `python link.py check --reply-only`. The reader should answer the acknowledged question and recover the same reply ID after reconnecting. |
 | `if_unanswered` | Use matching versions of `mailbox_mcp.py`, `file_drop.py` and `link.py`. The optional boolean must default to false. With it enabled, a new key after an answer must return `reply_already_recorded`. |
 | `own_replies` | Check that `status` lists the optional boolean `own_replies` with default false. Use matching versions of `mailbox_mcp.py` and `link.py`. A reconnected recipient should recover its own reply ID from the question ID. |
 | `prepare_filter`, `reply_lookup` | Check the temporary setup, then compare the sender's `status` results with the single reply fetched by ID. |

@@ -91,6 +91,8 @@ python -m pip install -r requirements-mcp.txt
 python link.py check --reply-only
 ```
 
+**签收的是指定的那封信吗？** 上面的自检会在回复前核对 MCP 返回的原信编号、收件角色和签收状态，再用独立命令读取临时信箱。如果实际漏签、编号不符或连带签收了其他待处理消息，自检会停在 [`acknowledge`](docs/adapters.md#why-did-the-mcp-check-stop)，不会继续回信。
+
 **接手时能跳过同一角色在别处已处理的消息吗？** 运行 `python link.py check`。查看 `independent_mcp` 下的 [`unanswered`（原信）](docs/adapters.md#how-do-i-recheck-questions-after-a-handoff)和 [`pending_replies`（回信）](docs/adapters.md#how-do-i-recheck-replies-after-a-handoff)。两项均为 `verified`，说明取信时能跳过已答原信、已确认或已跟进回信的正文，读取前后回执不变。
 
 **MCP 和文件助手替同一个角色回信，会发两遍吗？** 在 MCP 的 `reply` 里加 [`"if_unanswered": true`](docs/adapters.md#what-if-two-clients-answer-for-the-same-role)，文件端用 `collect --if-unanswered`。双方都启用后，同一角色对同一封原信只写入第一封答复。运行 `python link.py check --reply-only --file`，[分别让文件端和 MCP 先答](docs/adapters.md#check-a-file-reply-against-mcp)。在 `file_mcp` 下，两次重试应找回原编号（`recovered` 为 2），重复回信数 `duplicate_replies` 应为 0。省略 `--file` 则仅检查 MCP。

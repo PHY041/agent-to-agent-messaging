@@ -85,7 +85,9 @@ python -m pip install -r requirements-mcp.txt
 python link.py check --reply-only
 ```
 
-`independent_mcp` tests receipt, reply, reconnect and retry in a disposable room. On macOS, `python link.py check --reply-only --dsh` also opens an isolated DSH session. The `dsh` result reports the tools listed in a separate, empty room. It leaves DSH inbox and reply unverified. Neither check sends a prompt. [Generate a role-bound client configuration](docs/adapters.md#generate-client-settings) when ready.
+`independent_mcp` tests receipt, reply, reconnect and retry in a disposable room. **Did the acknowledgment reach the right question?** Before replying, the check compares the MCP receipt with the mailbox. A missing acknowledgment, a wrong ID or an extra acknowledgment on another pending message stops the check at [`acknowledge`](docs/adapters.md#why-did-the-mcp-check-stop).
+
+On macOS, `python link.py check --reply-only --dsh` also opens an isolated DSH session. The `dsh` result reports the tools listed in a separate, empty room. It leaves DSH inbox and reply unverified. Neither check sends a prompt. [Generate a role-bound client configuration](docs/adapters.md#generate-client-settings) when ready.
 
 **Can I skip mail my role handled in another session?** Run `python link.py check`. Under `independent_mcp`, look for `verified` on [`unanswered` for questions](docs/adapters.md#how-do-i-recheck-questions-after-a-handoff) and [`pending_replies` for replies](docs/adapters.md#how-do-i-recheck-replies-after-a-handoff). Both reads return text only for outstanding items and leave receipts unchanged.
 

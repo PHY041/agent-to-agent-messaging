@@ -577,7 +577,19 @@ async def _check_pending_recipient_wait(session, access, local, parent, receipts
         require(_same_json(page, expected), "Unexpected pending recipient reply")
 
     latest = dict(id=mid, recipients={"reader": "pending"}, reply_ids={"reader": []})
-    await _check_reply_receipts(local, [*receipts, latest])
+    snapshot = [*receipts, latest]
+    await _check_reply_receipts(local, snapshot)
+    return snapshot
+
+
+async def _check_acknowledgment(reader, local, question, controls):
+    """Check the write before a reply can change the same state to answered."""
+    mid = question["id"]
+    ack = await call(reader, "acknowledge", message_id=mid)
+    expected = dict(id=mid, role="reader", status="acknowledged")
+    require(_same_json(ack, expected), "Unexpected acknowledgment")
+    acknowledged = dict(question, recipients={"reader": "acknowledged"})
+    await _check_reply_receipts(local, [acknowledged, *controls])
 
 
 async def round_trip(root, access, progress=None):
@@ -668,8 +680,9 @@ async def round_trip(root, access, progress=None):
             reader, access, local, first_id, pending
         )
         progress.stage = "pending_recipient_wait"
-        await _check_pending_recipient_wait(
-            reader, access, local, pending["reply_to"], receipts
+        # Include the original question first in the last read before the write.
+        question, *controls = await _check_pending_recipient_wait(
+            reader, access, local, pending["reply_to"], [*expected_receipts, *receipts]
         )
         report = dict(
             tools=names,
@@ -688,8 +701,7 @@ async def round_trip(root, access, progress=None):
         if access == "read":
             return report
         progress.stage = "acknowledge"
-        ack = await call(reader, "acknowledge", message_id=mid)
-        require(ack["status"] == "acknowledged", "Missing acknowledgment")
+        await _check_acknowledgment(reader, local, question, controls)
         progress.stage = "reply"
         response = dict(
             message_id=mid, text="Test answer", key="answer", if_unanswered=True
@@ -874,7 +886,7 @@ class CheckFailed(ValueError):
         "cleanup": "Check temporary directory permissions and whether a child still holds the database.",
     }
     reply = {
-        "acknowledge": "Check that acknowledging the question changes its receipt from pending to acknowledged.",
+        "acknowledge": "Check the question ID and reader role. Only that question should change from pending to acknowledged. No reply was requested.",
         "reply": "Run python link.py check --reply-only and check the reply references the original question.",
         "retry_reply": "Check that retrying the same reply key and text returns the original reply ID.",
         "if_unanswered": "Use matching mailbox_mcp.py, file_drop.py and link.py files. With if_unanswered=true a second key must return reply_already_recorded.",
