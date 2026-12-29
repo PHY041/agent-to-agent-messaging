@@ -33,8 +33,8 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 | `inbox ROOM --as ROLE --unanswered --ids ID [ID ...]` | [Rechecks selected originals](handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer) in one read-only snapshot. Use `--only ID` in place of `--ids` for one original. |
 | `inbox ROOM --as ROLE --pending-replies --ids ID [ID ...]` | [Rechecks selected replies](handoff.md#which-replies-still-need-review) in one read-only snapshot. Use `--only ID` for one reply. |
 | `thread ROOM [--after N]` | Returns all room messages, including replies between other roles. An inbox is a filter, not a privacy boundary. |
-| `ack ROOM ID --as ROLE` | Marks that recipient acknowledged. Repeated acknowledgments preserve the current state. |
-| `ack-many ROOM ID [ID ...] --as ROLE` | Acknowledges 1–100 distinct addressed IDs in one transaction. Returns `receipts` in request order, each with the same fields as `ack`. If any ID is invalid, missing, outside the room or addressed only to others, no delivery changes. |
+| `ack ROOM ID --as ROLE [--replies-to PARENT]` | Marks that recipient acknowledged. Repeated acknowledgments preserve the current state. With a parent, accepts only a direct reply to that message. |
+| `ack-many ROOM ID [ID ...] --as ROLE [--replies-to PARENT]` | Acknowledges 1–100 distinct addressed IDs in one transaction. Returns `receipts` in request order. An invalid selection or [a reply to another parent](#how-can-i-acknowledge-replies-to-just-one-question) with the optional guard leaves the whole selection unchanged. |
 | `reply ROOM ID --as ROLE --key KEY [--if-unanswered]` | Stores a reply and marks the parent delivery answered in one transaction. Additional replies require fresh keys and omission of the flag. |
 | `sent-replies ROOM --as ROLE [--limit N] [--before ID]` | [Find sent replies without an ID or key](#how-do-i-find-replies-i-sent-without-an-id-or-key). Returns reply and parent IDs, recipients and receipts, newest first. |
 | `lookup ROOM --as SENDER --key KEY [--details]` | Finds a sent message or reply by its exact retry key. Returns `id`, `reply_to` and `recipients`. Add `--details` for direct `reply_ids`. No text or key is returned. |
@@ -331,6 +331,38 @@ The first command returns the following result in this example. Both replies lea
 ```
 
 Only pending deliveries for the named role change. If you answered a message between attempts, the next receipt reports `answered`. Acknowledging a question leaves it in `resume.incoming` until you answer. The transaction covers recording receipts in SQLite. Save or process the messages separately.
+
+### How can I acknowledge replies to just one question?
+
+Two identical questions can get identical answers. If you are reviewing question 1, pass `--replies-to 1` along with the exact reply IDs you saved. The mailbox checks every ID under the same write lock, including any already handled by another session. A mismatch rejects the entire request.
+
+Start in a fresh mailbox. Replies 3 and 5 belong to question 1. Reply 4 belongs to question 2.
+
+```sh
+review_db="$(mktemp -d)/review.db"
+python3 link.py --db "$review_db" create review lead dev docs
+printf '%s\n' 'Ready?' | python3 link.py --db "$review_db" send review --from lead --to dev docs --key a
+printf '%s\n' 'Ready?' | python3 link.py --db "$review_db" send review --from lead --to dev docs --key b
+printf '%s\n' 'Yes' | python3 link.py --db "$review_db" reply review 1 --as dev --key a
+printf '%s\n' 'Yes' | python3 link.py --db "$review_db" reply review 2 --as docs --key b
+printf '%s\n' 'Yes' | python3 link.py --db "$review_db" reply review 1 --as docs --key a
+python3 link.py --db "$review_db" inbox review --as lead --replies-to 1 --pending-replies
+```
+
+Try the wrong pair. This command should exit 1 and leave all three replies pending.
+
+```sh
+python3 link.py --db "$review_db" ack-many review 3 4 --as lead --replies-to 1
+```
+
+After saving the two answers, acknowledge them and check what remains.
+
+```sh
+python3 link.py --db "$review_db" ack-many review 3 5 --as lead --replies-to 1
+python3 link.py --db "$review_db" resume review --as lead
+```
+
+Only reply 4 remains in `replies`. For one ID use `ack review 3 --as lead --replies-to 1`. On retry, keep the parent and reply IDs. An answered delivery stays answered. A nested follow-up belongs to its immediate parent. Omit the guard when intentionally acknowledging across questions.
 
 ### How can I read a busy inbox in batches?
 

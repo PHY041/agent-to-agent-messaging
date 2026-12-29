@@ -172,6 +172,66 @@ class RoomTest(unittest.TestCase):
         rows = self.call("statuses work 1 2 --as lead")["statuses"]
         self.assertEqual([row["recipients"]["dev"] for row in rows], ["pending"] * 2)
 
+    def test_ack_by_parent_rejects_the_whole_mixed_selection_even_on_retry(self):
+        for key in ("a", "b"):
+            self.call(f"send work --from lead --to docs dev --key {key}", "Review?")
+        self.call("reply work 1 --as dev --key a", "Ready")
+        self.call("reply work 2 --as dev --key b", "Ready")
+        self.call("reply work 1 --as docs --key a", "Ready")
+        self.call("send work --from docs --to lead --key note", "Ready")
+        before = self.path.read_bytes()
+        for command in ("ack work 4", "ack-many work 3 4", "ack-many work 5 6"):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                self.call(command + " --as lead --replies-to 1")
+        for parent in (0, -1, 2**63, 99):
+            with self.subTest(parent=parent), self.assertRaises(ValueError):
+                self.call(f"ack work 3 --as lead --replies-to {parent}")
+        with self.assertRaises(link.CliError) as repeated:
+            self.call("ack work 3 --as lead --replies-to 2 --replies-to 1")
+        self.assertEqual(repeated.exception.report["code"], "repeated_selector")
+        self.assertEqual(self.path.read_bytes(), before)
+
+        command = "ack-many work 5 3 --as lead --replies-to 1"
+        result = self.call(command)
+        self.assertEqual([r["id"] for r in result["receipts"]], [5, 3])
+        self.assertEqual(self.call(command), result)
+        self.call("reply work 3 --as lead --key follow", "Thanks")
+        retry = self.call(command)
+        self.assertEqual(
+            [r["status"] for r in retry["receipts"]], ["acknowledged", "answered"]
+        )
+        before = self.path.read_bytes()
+        for command in (
+            "ack-many work 4 3 --as lead --replies-to 2",
+            "ack work 7 --as dev --replies-to 1",
+        ):
+            with self.assertRaises(ValueError):
+                self.call(command)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.call("ack work 7 --as dev --replies-to 3")["id"], 7)
+        self.assertEqual(self.call("ack work 4 --as lead --replies-to 2")["id"], 4)
+
+    def test_ack_by_parent_requires_a_valid_delivery_chain_in_the_same_room(self):
+        self.call("send work --from lead --to dev --key q", "Review?")
+        self.call("reply work 1 --as dev --key a", "Ready")
+        self.call("create side lead dev")
+        for change in (
+            "UPDATE messages SET room='side' WHERE id=1",
+            "UPDATE messages SET source='docs' WHERE id=1",
+            "UPDATE messages SET source='extra' WHERE id=2",
+            "UPDATE deliveries SET status='pending' WHERE message=1",
+        ):
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute(change)
+            before = self.path.read_bytes()
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.call("ack work 2 --as lead --replies-to 1")
+            self.assertEqual(self.path.read_bytes(), before)
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute("UPDATE messages SET room='work', source='lead' WHERE id=1")
+                db.execute("UPDATE messages SET source='dev' WHERE id=2")
+                db.execute("UPDATE deliveries SET status='answered' WHERE message=1")
+
     def test_resume_on_old_mailbox_before_and_after_create(self):
         def index_columns():
             with closing(sqlite3.connect(self.path)) as db:

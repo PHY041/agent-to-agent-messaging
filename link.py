@@ -409,6 +409,16 @@ def cli():
             )
         if action in ("inbox", "reply", "ack", "ack-many"):
             _add_role(cmd)
+        if action in ("ack", "ack-many"):
+            cmd.add_argument(
+                "--replies-to",
+                action=_SingleSelector,
+                hint="Choose one parent ID. Acknowledge each parent's replies separately.",
+                type=_selector_id,
+                metavar="PARENT",
+                help="Require every selected ID to be a direct reply to this message "
+                "you sent. A mismatch leaves all deliveries unchanged.",
+            )
         if action in ("send", "reply"):
             cmd.add_argument(
                 "--key",
@@ -1081,9 +1091,10 @@ def read_messages(db, args):
     return result
 
 
-def _addressed_states(db, room, ids, marks, role, *, kind=None):
-    """Check the whole selection before reading any reply IDs in this snapshot."""
+def _addressed_states(db, room, ids, marks, role, *, kind=None, replies_to=None):
+    """Verify the entire selection in the caller's read or write transaction."""
     condition = ""
+    params = (room, role, *ids)
     if kind == "originals":
         condition = "AND m.reply_to IS NULL"
     elif kind == "replies":
@@ -1093,15 +1104,27 @@ def _addressed_states(db, room, ids, marks, role, *, kind=None):
             WHERE parent.id=m.reply_to AND parent.room=m.room AND parent.source=d.role
                 AND sent.status='answered' AND m.source<>d.role
         )"""
+    if replies_to is not None:
+        require(
+            kind == "replies" and type(replies_to) is int and 1 <= replies_to <= MAX_ID,
+            "Invalid parent ID",
+        )
+        condition += " AND m.reply_to=?"
+        params += (replies_to,)
     states = dict(
         db.execute(
             f"""SELECT m.id, d.status FROM messages AS m
             JOIN deliveries AS d ON d.message=m.id
             WHERE m.room=? AND d.role=? AND m.id IN ({marks}) {condition}""",
-            (room, role, *ids),
+            params,
         )
     )
-    require(len(states) == len(ids), "Message not in this inbox")
+    require(
+        len(states) == len(ids),
+        "Select only direct replies to the specified parent in this inbox"
+        if replies_to is not None
+        else "Message not in this inbox",
+    )
     return states
 
 
@@ -1193,16 +1216,23 @@ def acknowledge(db, args):
     batch = args.action == "ack-many"
     ids = args.ids if batch else [args.id]
     marks = id_placeholders(ids)
-    states = dict(
-        db.execute(
-            f"""SELECT m.id, d.status FROM messages AS m
-                LEFT JOIN deliveries AS d ON d.message=m.id AND d.role=?
-                WHERE m.room=? AND m.id IN ({marks})""",
-            (args.role, args.room, *ids),
+    parent = getattr(args, "replies_to", None)
+    if parent is not None:
+        # Check handled IDs too. A retry cannot silently skip a mismatched ID.
+        states = _addressed_states(
+            db, args.room, ids, marks, args.role, kind="replies", replies_to=parent
         )
-    )
-    require(len(states) == len(ids), "Unknown message in room")
-    require(None not in states.values(), "Message was not addressed to this role")
+    else:
+        states = dict(
+            db.execute(
+                f"""SELECT m.id, d.status FROM messages AS m
+                    LEFT JOIN deliveries AS d ON d.message=m.id AND d.role=?
+                    WHERE m.room=? AND m.id IN ({marks})""",
+                (args.role, args.room, *ids),
+            )
+        )
+        require(len(states) == len(ids), "Unknown message in room")
+        require(None not in states.values(), "Message was not addressed to this role")
     require(
         set(states.values()) <= {"pending", "acknowledged", "answered"},
         "Unexpected delivery state",
