@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+from threading import Event
 from typing import Annotated, Any
 
 from anyio import CancelScope, fail_after
@@ -31,7 +32,9 @@ from link import (
     LOOKUP_UNAVAILABLE,
     MAX_ID,
     check_address,
+    handle,
     name,
+    read_snapshot,
     saved_reply_matches,
 )
 
@@ -99,6 +102,35 @@ def tool_result(data, *, error=False):
         structuredContent=data,
         content=[TextContent(type="text", text=text)],
     )
+
+
+_READ_ERRORS = (
+    OSError,
+    sqlite3.Error,
+    ValueError,
+    TypeError,
+    OverflowError,
+    RecursionError,
+)
+
+
+async def _read_receipts(db, room, role, action, **options):
+    """Use the CLI's room and role checks in a fresh read-only transaction."""
+    args = argparse.Namespace(action=action, room=room, role=role, **options)
+    stopped = Event()
+
+    def read():
+        with read_snapshot(db) as conn:
+            # Cancelling the await alone would leave a long query running.
+            conn.set_progress_handler(stopped.is_set, 1000)
+            return handle(conn, args)
+
+    try:
+        # Keep the CLI call budget without blocking other MCP requests on a lock.
+        with fail_after(20):
+            return await asyncio.to_thread(read)
+    finally:
+        stopped.set()
 
 
 def lookup_error(exc=None):
@@ -561,7 +593,7 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         return tool_result(result)
 
     @app.tool()
-    def status(
+    async def status(
         message_id: MessageID | None = None,
         details: StrictBool = False,
         message_ids: MessageIDs | None = None,
@@ -638,16 +670,17 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
             if len(ids) != len(set(ids)):
                 raise ValueError("Use distinct message IDs.")
             try:
-                data = mailbox(
+                data = await _read_receipts(
                     db,
-                    "statuses" if batch else "status",
                     room,
-                    *map(str, ids),
-                    "--as",
                     role,
-                    "--own-replies",
+                    "statuses" if batch else "status",
+                    id=message_id,
+                    ids=message_ids,
+                    own_replies=True,
+                    details=False,
                 )
-            except (OSError, subprocess.SubprocessError, ValueError):
+            except _READ_ERRORS:
                 return lookup_error()
             valid = (
                 valid_own_reply_batch(data, ids, role)
@@ -676,8 +709,10 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         elif key:
             validate_key(key)
             try:
-                data = mailbox(db, "lookup", room, "--as", role, f"--key={key}", *extra)
-            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                data = await _read_receipts(
+                    db, room, role, "lookup", key=key, details=details
+                )
+            except _READ_ERRORS as exc:
                 return lookup_error(exc)
             if not valid_lookup(data, members, details):
                 return lookup_error()

@@ -221,7 +221,7 @@ python3 link.py --db "$db" statuses review 2 1 --as docs --own-replies
 }
 ```
 
-Question 2 still needs an answer from `docs`. Question 1 has reply 4 from `docs`. QA's reply 3 stays outside this result. The [MCP call](adapters.md#how-do-i-find-my-own-replies-after-a-restart) reads the same snapshot through one CLI process. The questions can come from different senders. If any ID is repeated, missing, in another room or outside this role's inbox, the whole request fails without partial results.
+Question 2 still needs an answer from `docs`. Question 1 has reply 4 from `docs`. QA's reply 3 stays outside this result. The [MCP call](adapters.md#how-do-i-find-my-own-replies-after-a-restart) runs the same reader inside the server, with one read-only snapshot per batch. The questions can come from different senders. If any ID is repeated, missing, in another room or outside this role's inbox, the whole request fails without partial results.
 
 ### How do I read direct replies to one question?
 
