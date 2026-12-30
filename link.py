@@ -1617,7 +1617,10 @@ def mailbox_transaction(args):
             pass
     require(path.is_file(), "Create the room database first")
     write = args.action in ("create", "send", "ack", "ack-many", "reply")
-    with closing(sqlite3.connect(path)) as db, db:
+    # If the file moves after is_file(), neither reads nor writes may recreate it.
+    # Only the exclusive open above can create a new mailbox.
+    uri = path.as_uri() + ("?mode=rw" if write else "?mode=ro")
+    with closing(sqlite3.connect(uri, uri=True)) as db, db:
         db.execute("PRAGMA foreign_keys=ON")
         try:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
