@@ -125,6 +125,118 @@ class ConnectTest(unittest.TestCase):
 
             self.assertEqual(tomllib.loads(toml)["mcp_servers"]["agent_mail"], settings)
 
+    def test_pin_file_preserves_access_and_all_formats(self):
+        before = self.db.read_bytes()
+        expected = f"--expect-file={link.mailbox_file_id(self.db)}"
+        for flags in ([], ["--reply-only"], ["--write"]):
+            with self.subTest(flags=flags):
+                plain = json.loads(self.connect(*flags))["mcpServers"]["agent_mail"]
+                self.assertNotIn(expected, plain["args"])
+                options = ["--pin-file", *flags]
+                pinned = json.loads(self.connect(*options))["mcpServers"]["agent_mail"]
+                self.assertEqual(pinned["args"].count(expected), 1)
+                self.assertEqual(
+                    [a for a in pinned["args"] if a != expected], plain["args"]
+                )
+                acp = json.loads(self.connect(*options, "--format", "acp"))
+                self.assertEqual(
+                    acp["mcpServers"], [dict(pinned, name="agent_mail", env=[])]
+                )
+                for fmt, prefix in (("dsh-patch", "args: "), ("codex", "args = ")):
+                    rendered = self.connect(*options, "--format", fmt)
+                    line = next(
+                        s.strip()
+                        for s in rendered.splitlines()
+                        if s.strip().startswith(prefix)
+                    )
+                    self.assertEqual(
+                        json.loads(line.removeprefix(prefix)), pinned["args"]
+                    )
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_pin_file_needs_a_file_number(self):
+        info = SimpleNamespace(st_dev=1, st_ino=0, st_mode=self.db.stat().st_mode)
+        with (
+            patch.object(Path, "lstat", return_value=info),
+            patch("sqlite3.connect", side_effect=AssertionError),
+            self.assertRaisesRegex(ValueError, "file number"),
+        ):
+            self.connect("--pin-file")
+
+    def test_pin_file_withholds_settings_on_change_during_export(self):
+        original = self.db.read_bytes()
+        parked = self.root / "original.db"
+
+        def switch(*args):
+            self.db.rename(parked)
+            self.db.write_bytes(original)
+
+        for step in ("link.check_address", "mail_check.verify_runtime"):
+            with (
+                self.subTest(step=step),
+                patch("subprocess.Popen", side_effect=AssertionError),
+                patch(step, side_effect=switch),
+                redirect_stdout(io.StringIO()) as output,
+                self.assertRaises(link.CliError) as error,
+            ):
+                link.main([*self.reader, "--pin-file", "--verify"])
+            self.assertEqual(error.exception.report["code"], "mailbox_changed")
+            self.assertEqual(output.getvalue(), "")
+            parked.replace(self.db)
+
+    @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
+    def test_pin_file_rejects_a_valid_replacement_before_startup(self):
+        config = json.loads(self.connect("--pin-file", "--reply-only"))["mcpServers"][
+            "agent_mail"
+        ]
+        original = self.db.read_bytes()
+        old_id = link.mailbox_file_id(self.db)
+        parked = self.db.rename(self.root / "original.db")
+        self.db.write_bytes(original)
+        for suffix in ([], [f"--expect-file={link.mailbox_file_id(self.db)}"]):
+            failed = subprocess.run(
+                [config["command"], *config["args"], *suffix],
+                env=mail_check.isolated_env(self.root),
+                cwd=self.root,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=20,
+            )
+            self.assertFalse(failed.stdout)
+            self.assertEqual(failed.returncode, 2 if suffix else 1)
+            if not suffix:
+                self.assertEqual(json.loads(failed.stderr)["code"], "mailbox_changed")
+            for marker in (
+                old_id,
+                link.mailbox_file_id(self.db),
+                str(self.root),
+                "试验",
+                "reader",
+                "Traceback",
+            ):
+                self.assertNotIn(marker.encode(), failed.stderr)
+        self.assertEqual(parked.read_bytes(), original)
+        self.assertEqual(self.db.read_bytes(), original)
+
+    @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
+    def test_pin_file_rechecks_membership_without_a_traceback(self):
+        config = json.loads(self.connect("--pin-file"))["mcpServers"]["agent_mail"]
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE rooms SET roles=?", (json.dumps(["sender"]),))
+        failed = subprocess.run(
+            [config["command"], *config["args"]],
+            env=mail_check.isolated_env(self.root),
+            cwd=self.root,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=20,
+        )
+        self.assertEqual(failed.returncode, 1)
+        self.assertFalse(failed.stdout)
+        self.assertEqual(json.loads(failed.stderr)["code"], "mailbox_unavailable")
+        self.assertNotIn(b"reader", failed.stderr)
+        self.assertNotIn(str(self.root).encode(), failed.stderr)
+
     def test_connect_only_queries_membership_and_schema(self):
         statements = []
         connect = sqlite3.connect
@@ -139,6 +251,12 @@ class ConnectTest(unittest.TestCase):
             self.connect()
             with patch("mail_check.verify_runtime") as verify:
                 self.connect("--verify", "--reply-only")
+                verify.assert_called_once_with(sys.executable, "reply-only")
+            with patch("mail_check.verify_runtime") as verify:
+                options = ("--pin-file", "--reply-only")
+                self.assertEqual(
+                    self.connect(*options, "--verify"), self.connect(*options)
+                )
                 verify.assert_called_once_with(sys.executable, "reply-only")
         self.assertTrue(statements)
         for sql in statements:

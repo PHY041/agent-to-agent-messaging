@@ -33,6 +33,7 @@ from link import (
     LOOKUP_UNAVAILABLE,
     MAX_ID,
     check_address,
+    checked_mailbox_file,
     handle,
     mailbox_file_id,
     name,
@@ -484,16 +485,21 @@ async def _wait_for_page(db, room, role, selector, seconds, by_key):
     return json.loads(stdout.decode("utf-8"))
 
 
-def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
+def build(
+    db: Path,
+    room: str,
+    role: str,
+    writable: bool,
+    *,
+    reply_only=False,
+    expected_file=None,
+):
     if writable and reply_only:
         raise ValueError("Choose either full write or reply-only access.")
     db = db.absolute()
-    original = mailbox_file_id(db)
-    if original is None:
-        raise ValueError("Use an existing mailbox file")
+    original = checked_mailbox_file(db, expected_file, pin=expected_file is not None)
     members = check_address(db, room, role)
-    if mailbox_file_id(db) != original:
-        raise ValueError("Mailbox changed during startup")
+    checked_mailbox_file(db, original)
     expected = f"--expect-file={original}"
     access = "write" if writable else "reply-only" if reply_only else "read"
     app = MailboxMCP(
@@ -928,6 +934,7 @@ if __name__ == "__main__":
     parser.add_argument("--db", type=Path, action=AddressOption, required=True)
     parser.add_argument("--room", action=AddressOption, required=True)
     parser.add_argument("--as", dest="role", action=AddressOption, required=True)
+    parser.add_argument("--expect-file", action=AddressOption, help=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--reply-only", action="store_true", help="Enable acknowledge and reply only"
@@ -936,6 +943,22 @@ if __name__ == "__main__":
         "--write", action="store_true", help="Enable local send, acknowledge and reply"
     )
     args = parser.parse_args()
-    build(
-        args.db.absolute(), args.room, args.role, args.write, reply_only=args.reply_only
-    ).run(transport="stdio")
+    try:
+        app = build(
+            args.db,
+            args.room,
+            args.role,
+            args.write,
+            reply_only=args.reply_only,
+            expected_file=args.expect_file,
+        )
+    except CliError as exc:
+        parser.exit(1, json.dumps(exc.report) + "\n")
+    except _READ_ERRORS:
+        report = {
+            "code": "mailbox_unavailable",
+            "error": "Could not open the mailbox for this role.",
+            "hint": "Check file access, the selected room and current membership.",
+        }
+        parser.exit(1, json.dumps(report) + "\n")
+    app.run(transport="stdio")

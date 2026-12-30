@@ -232,7 +232,7 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **重开终端后找不到信箱怎么办？** 如果信箱在 SQLite 打开前一刻被移走，读写都会报错，原路径不会留下新建的空库。先[找到原信箱](docs/protocol.md#what-if-the-mailbox-file-is-missing)，用原来的房间和角色重新查收，避免重复发送。
 
-**两次代码评审的房间名和消息编号都一样，会回错信箱吗？** 如果两次调用之间原路径换成另一份信箱文件，运行中的 MCP 服务会返回 [`mailbox_changed`](docs/adapters.md#what-if-another-mailbox-replaces-the-file)。放回原文件后可以继续查收，重试前先核对回执。
+**两次代码评审的房间名和消息编号都一样，会回错信箱吗？** 运行中的 MCP 服务会检查两次调用之间有没有换文件。希望重启后也识别换库，生成配置时给 [`connect` 加上 `--pin-file`](docs/adapters.md#how-do-i-keep-the-same-mailbox-across-mcp-restarts)。遇到 `mailbox_changed` 时先放回原文件，核对回执再决定是否重试。
 
 **群发后怎么逐人核对？** 把所有收件人写在同一个 `--to` 后面，例如 `--to 开发 复核`。[重复写 `--to`](docs/protocol.md#why-did-the-cli-reject-a-repeated-option) 会停止发送。用上面的 `status 发布 1 --details` 查看 `recipients` 和 `reply_ids`。开发已确认收件（`acknowledged`），复核已回复（`answered`），回信编号为 2。能否发布还要看验收结果。
 
@@ -290,6 +290,8 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 python link.py --db "$db" connect 发布 --as 复核 --reply-only --format acp --verify
 python link.py --db "$db" connect 发布 --as 开发 --format codex
 ```
+
+**想让 Codex 重启后仍用同一个信箱？** 给第二条命令加上 `--pin-file`，确认文件正确后保存新配置。原文件照常收发不影响重连。换成另一份文件时，服务会在启动前拒绝连接。旧配置仍按路径打开。恢复备份或主动换库时，先核实文件，再重新生成配置。文件标识无法识别原地覆盖或编号复用，请将含本机路径和标识的配置留在本地。
 
 **为什么终端能导入 MCP，生成的服务却启动失败？** 服务忽略 `PYTHONPATH` 和用户目录的包。若验证返回 `missing_mcp_sdk`，请用已安装 [MCP 依赖](requirements-mcp.txt)的虚拟环境重新运行第一条命令。验证能确认独立客户端查收、回复和重连去重，实际助手是否已加载配置仍需另行确认。
 

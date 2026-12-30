@@ -91,7 +91,7 @@ def check_schema(db, *, create=False):
         db.execute(SCHEMA[-1])
 
 
-def mailbox_file_id(path: Path) -> str | None:
+def mailbox_file_id(path: Path, *, pin=False) -> str | None:
     """Identify a regular file without following a final symlink or opening SQLite."""
     try:
         info = path.lstat()
@@ -99,7 +99,24 @@ def mailbox_file_id(path: Path) -> str | None:
         return None
     if not stat.S_ISREG(info.st_mode):
         return None
+    if pin:
+        require(info.st_ino != 0, "Cannot pin a mailbox without a file number")
     return f"{info.st_dev}:{info.st_ino}"
+
+
+def checked_mailbox_file(path: Path, expected: str | None = None, *, pin=False) -> str:
+    """Check a saved file identity before opening the database at this path."""
+    current = mailbox_file_id(path, pin=pin)
+    if expected is not None and current != expected:
+        raise CliError(
+            {
+                "code": "mailbox_changed",
+                "error": "Mailbox changed or unavailable.",
+                "hint": "Restore the original file. To switch, verify the intended mailbox and run connect --pin-file again.",
+            }
+        )
+    require(current is not None, "Use an existing mailbox file")
+    return current
 
 
 def check_address(db: Path, room: str, role: str) -> list[str]:
@@ -250,6 +267,11 @@ def cli():
     _add_role(connect)
     connect.add_argument(
         "--format", choices=("mcp", "codex", "acp", "dsh-patch"), default="mcp"
+    )
+    connect.add_argument(
+        "--pin-file",
+        action="store_true",
+        help="Require this same local mailbox file when the MCP server restarts.",
     )
     connect.add_argument(
         "--verify",
@@ -1469,8 +1491,13 @@ def main(argv=None):
     if args.action == "connect":
         from connection import render, server
 
+        expected = checked_mailbox_file(args.db, pin=True) if args.pin_file else None
         check_address(args.db, args.room, args.role)
-        config = server(args.db, args.room, args.role, args.access)
+        if args.pin_file:
+            checked_mailbox_file(args.db, expected)
+        config = server(
+            args.db, args.room, args.role, args.access, expected_file=expected
+        )
         if args.verify:
             from mail_check import CheckFailed, MissingMcpSdk, verify_runtime
 
@@ -1485,6 +1512,8 @@ def main(argv=None):
                     "Use a virtual environment with MCP and rerun connect --verify."
                 )
                 raise CliError(report) from exc
+            if args.pin_file:
+                checked_mailbox_file(args.db, expected)
         print(render(config, args.format))
         return
     name(args.room)

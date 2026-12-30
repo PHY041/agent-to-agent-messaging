@@ -129,7 +129,7 @@ The fresh database gives the first question ID 1. In an existing room, use the I
 
 **Can't find the mailbox after reopening your terminal?** If the file disappears just before SQLite opens it, reads and writes fail without creating a replacement. [Find the original mailbox](docs/protocol.md#what-if-the-mailbox-file-is-missing) and check the original request before resending anything.
 
-**Two reviews share the same room name and message IDs.** If a different file takes the mailbox's place between calls, the running MCP server returns [`mailbox_changed`](docs/adapters.md#what-if-another-mailbox-replaces-the-file). Restore the original file and check the receipt before retrying.
+**Two reviews share the same room name and message IDs.** A running MCP server detects a different mailbox file between calls. To keep that check across restarts, add [`--pin-file` to `connect`](docs/adapters.md#how-do-i-keep-the-same-mailbox-across-mcp-restarts) when saving settings. On `mailbox_changed`, restore the original file and check the receipt before retrying.
 
 Run `python3 link.py --db "$db" resume launch --as planner --explain` to see who still owes a reply without reading message text. Append the editor's `inbox` command to `python3 link.py --db "$db"` to [wait up to 30 seconds for a pending reply](docs/handoff.md#how-do-i-wait-for-one-reviewer-after-a-handoff). It skips replies another planner session has acknowledged or answered. On `reply_timeout`, remove `--pending-replies --wait 30` to check the editor's history for question 1 before resending.
 
