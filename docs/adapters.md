@@ -272,6 +272,12 @@ If the reply result is missing, malformed or inconsistent with the saved exchang
 
 These checks confirm a local mailbox record. The sender may still need to open the answer.
 
+### Can I check a reply without starting another process?
+
+Yes. An open MCP session handles `status` with a single `key` and `status` with `own_replies=true` inside the server. Each call opens a fresh read-only SQLite snapshot and checks the room and role. You can see a reply committed between calls. To check up to 100 questions in one snapshot, [pass their IDs together](#how-do-i-find-my-own-replies-after-a-restart). A failed read gives no permission to resend.
+
+With the [MCP dependencies](#test-without-a-model) installed, run `python -B -m unittest tests.test_mcp -k status_recovery`. The tests block child process launches during the reads, commit a reply between calls, and check cancellation and failed reads.
+
 ### Check a file reply against MCP
 
 Use the [Python 3.11 MCP environment](#test-without-a-model). Run this command on its own, without `--db`, `--write`, `--batch` or `--dsh`.

@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -544,6 +545,37 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await sender.call_tool("status", request)).isError)
         self.assertEqual(before, self.db.read_bytes())
 
+    async def test_status_recovery_uses_fresh_read_only_snapshots_without_children(
+        self,
+    ):
+        app = build(self.db, "desk", "reviewer", False)
+        question = SimpleNamespace(room="desk", role="editor", key="q", text="Ready?")
+        answer = SimpleNamespace(room="desk", role="reviewer", key="a", text="Yes")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            mid = post(db, question, ["reviewer"])["id"]
+        by_id = dict(message_id=mid, own_replies=True)
+        with patch("file_drop.subprocess.run", side_effect=AssertionError) as child:
+            pending = await app.call_tool("status", by_id)
+            self.assertEqual(pending.structuredContent["reply_ids"], {"reviewer": []})
+            with closing(sqlite3.connect(self.db)) as db, db:
+                rid = post(db, answer, ["editor"], mid)["id"]
+            before = self.db.read_bytes()
+            found = await app.call_tool("status", dict(key="a"))
+            self.assertEqual(
+                found.structuredContent,
+                dict(id=rid, reply_to=mid, recipients={"editor": "pending"}),
+            )
+            single = await app.call_tool("status", by_id)
+            self.assertEqual(single.structuredContent["reply_ids"], {"reviewer": [rid]})
+            batch = await app.call_tool(
+                "status", dict(message_ids=[mid], own_replies=True)
+            )
+            self.assertEqual(
+                batch.structuredContent, dict(statuses=[single.structuredContent])
+            )
+            child.assert_not_called()
+            self.assertEqual(self.db.read_bytes(), before)
+
     async def test_status_own_replies_rejects_broader_or_inconsistent_results(self):
         app = build(self.db, "desk", "reviewer", False)
         data = dict(
@@ -564,13 +596,20 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         ):
             with (
                 self.subTest(invalid=invalid),
-                patch("mailbox_mcp.mailbox", return_value=invalid) as command,
+                patch("mailbox_mcp._read_receipts", return_value=invalid) as command,
             ):
                 result = await app.call_tool(
                     "status", dict(message_id=1, own_replies=True)
                 )
-                command.assert_called_once_with(
-                    self.db, "status", "desk", "1", "--as", "reviewer", "--own-replies"
+                command.assert_awaited_once_with(
+                    self.db,
+                    "desk",
+                    "reviewer",
+                    "status",
+                    id=1,
+                    ids=None,
+                    own_replies=True,
+                    details=False,
                 )
                 self.assertTrue(result.isError)
                 self.assertEqual(result.structuredContent["code"], "lookup_unavailable")
@@ -667,7 +706,69 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(self.db.read_bytes(), before)
 
-    async def test_lookup_never_infers_a_miss_from_untrusted_child_output(self):
+    async def test_status_recovery_cancels_an_inflight_read(self):
+        app = build(self.db, "desk", "reviewer", False)
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = Event()
+        finished = loop.create_future()
+
+        def slow_read(conn, args):
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(5):
+                raise TimeoutError
+            # Enough SQLite steps to trigger the query progress callback.
+            try:
+                conn.execute(
+                    """WITH RECURSIVE seq(n) AS (
+                        VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1000
+                    ) SELECT sum(n) FROM seq"""
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                loop.call_soon_threadsafe(finished.set_result, str(exc))
+            else:
+                loop.call_soon_threadsafe(finished.set_result, "completed")
+
+        with patch("mailbox_mcp.handle", side_effect=slow_read):
+            task = asyncio.create_task(app.call_tool("status", dict(key="missing")))
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            finally:
+                release.set()
+            self.assertEqual(await asyncio.wait_for(finished, 5), "interrupted")
+        result = await app.call_tool("status", dict(key="missing"))
+        self.assertEqual(result.structuredContent["code"], "lookup_not_found")
+
+    async def test_status_recovery_rejects_failed_reads_and_invalid_key_results(self):
+        app = build(self.db, "desk", "reviewer", False)
+        private = "private-error"
+        for failure in (
+            OSError(private),
+            sqlite3.OperationalError(private),
+            TimeoutError(private),
+            ValueError(private),
+            TypeError(private),
+            RecursionError(private),
+            dict(LOOKUP_NOT_FOUND),
+            dict(id=2, reply_to=1, recipients={"editor": private}),
+            dict(id=2, reply_to=1, recipients={"editor": "pending"}, text=private),
+        ):
+            for request in (dict(key="test-key"), dict(message_id=1, own_replies=True)):
+                with (
+                    self.subTest(request=request, failure=failure),
+                    patch("mailbox_mcp.handle", side_effect=[failure]),
+                ):
+                    result = await app.call_tool("status", request)
+                    self.assertTrue(result.isError)
+                    self.assertEqual(
+                        result.structuredContent["code"], "lookup_unavailable"
+                    )
+                    self.assertNotIn(private, str(result))
+
+    async def test_inbox_never_infers_a_miss_from_untrusted_child_output(self):
         app = build(self.db, "desk", "reviewer", False)
         miss = json.dumps(LOOKUP_NOT_FOUND) + "\n"
         private = "private-child-output"
@@ -682,12 +783,11 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             subprocess.TimeoutExpired([private], 20),
             OSError(private),
         ):
-            for tool, field in (("status", "key"), ("inbox", "replies_to_key")):
-                with patch("file_drop.subprocess.run", side_effect=[failure]):
-                    result = await app.call_tool(tool, {field: "test-key"})
-                self.assertTrue(result.isError)
-                self.assertEqual(result.structuredContent["code"], "lookup_unavailable")
-                self.assertNotIn(private, str(result))
+            with patch("file_drop.subprocess.run", side_effect=[failure]):
+                result = await app.call_tool("inbox", dict(replies_to_key="test-key"))
+            self.assertTrue(result.isError)
+            self.assertEqual(result.structuredContent["code"], "lookup_unavailable")
+            self.assertNotIn(private, str(result))
 
     async def test_recover_out_of_order_replies_by_keys_after_restart(self):
         async with self.client("editor", "--write") as writer:
@@ -993,7 +1093,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("my-answer", str(bad))
         self.assertEqual(before, self.db.read_bytes())
 
-    async def test_own_reply_batch_rejects_partial_or_misattributed_child_output(self):
+    async def test_own_reply_batch_rejects_partial_or_misattributed_rows(self):
         app = build(self.db, "desk", "reviewer", False)
         first = dict(
             id=2, recipients=dict(reviewer="answered"), reply_ids=dict(reviewer=[5])
@@ -1012,18 +1112,18 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         ):
             with (
                 self.subTest(data=data),
-                patch("mailbox_mcp.mailbox", return_value=data) as command,
+                patch("mailbox_mcp._read_receipts", return_value=data) as command,
             ):
                 result = await app.call_tool("status", args)
-                command.assert_called_once_with(
+                command.assert_awaited_once_with(
                     self.db,
-                    "statuses",
                     "desk",
-                    "2",
-                    "1",
-                    "--as",
                     "reviewer",
-                    "--own-replies",
+                    "statuses",
+                    id=None,
+                    ids=[2, 1],
+                    own_replies=True,
+                    details=False,
                 )
                 self.assertTrue(result.isError)
                 self.assertEqual(result.structuredContent["code"], "lookup_unavailable")
