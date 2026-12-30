@@ -2180,6 +2180,119 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         state = mailbox(self.db, "status", "desk", str(last))
         self.assertEqual(state["recipients"], {"reviewer": "answered"})
 
+    async def assert_reply_unconfirmed(self, app, args):
+        result = await app.call_tool("reply", args)
+        self.assertTrue(result.isError)
+        data = result.structuredContent
+        self.assertIsInstance(data, dict)
+        self.assertEqual(set(data), {"code", "error", "hint"})
+        self.assertEqual(data["code"], "reply_unconfirmed")
+        for field in ("error", "hint"):
+            self.assertIsInstance(data[field], str)
+            self.assertTrue(data[field].strip())
+        self.assertEqual(json.loads(result.content[0].text), data)
+        for marker in (args["text"], args["key"], "private-child", self.db.name):
+            self.assertNotIn(marker, str(result))
+
+    async def test_reply_rejects_malformed_and_misattributed_receipts(self):
+        def send(key):
+            note = SimpleNamespace(room="desk", role="editor", key=key, text="Ready?")
+            return post(db, note, ["reviewer"])["id"]
+
+        def reply(key, parent):
+            note = SimpleNamespace(
+                room="desk", role="reviewer", key=key, text="Private answer"
+            )
+            return post(db, note, ["editor"], parent)["id"]
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            first, second = send("one"), send("two")
+            other = reply("previous", first)
+            rid = reply("saved-key", second)
+            followup = reply("followup", second)
+
+        app = build(self.db, "desk", "reviewer", False, reply_only=True)
+        args = dict(message_id=second, text="Private answer", key="saved-key")
+        retry = await app.call_tool("reply", dict(args, if_unanswered=True))
+        self.assertEqual(retry.structuredContent, dict(id=rid, duplicate=True))
+
+        def child(stderr="", **fields):
+            data = {"id": rid, "duplicate": True, **fields}
+            return subprocess.CompletedProcess([], 0, json.dumps(data), stderr)
+
+        before = self.db.read_bytes()
+        for response in (
+            child(id=other),  # A later ID, but for a different question.
+            child(id=followup),  # Same question and text, different key.
+            child(id=second),
+            child(id=float(rid)),
+            child(duplicate=1),
+            child(duplicate="false"),
+            child(text="private-child"),
+            child(stderr="private-child"),
+            subprocess.CompletedProcess(
+                [], 1, "private-child", '{"error": "Unknown message in room"}\n'
+            ),
+            subprocess.CompletedProcess([], 0, "private-child", ""),
+            OSError("private-child"),
+            subprocess.TimeoutExpired(["private-child"], 20),
+        ):
+            for guarded in (False, True):
+                with (
+                    self.subTest(response=response, guarded=guarded),
+                    patch("file_drop.subprocess.run", side_effect=[response]),
+                ):
+                    await self.assert_reply_unconfirmed(
+                        app, dict(args, if_unanswered=guarded)
+                    )
+        self.assertEqual(self.db.read_bytes(), before)
+
+    async def test_reply_recovers_a_lost_commit_result_before_retry(self):
+        app = build(self.db, "desk", "reviewer", False, reply_only=True)
+        run = subprocess.run
+
+        def discard_output(*args, **kwargs):
+            child = run(*args, **kwargs)
+            self.assertEqual(child.returncode, 0)
+            child.stdout = ""
+            return child
+
+        for guarded, fail_read in ((False, False), (True, False), (True, True)):
+            key = f"lost-{guarded}-{fail_read}"
+            with closing(sqlite3.connect(self.db)) as db, db:
+                question = SimpleNamespace(
+                    room="desk", role="editor", key=key, text="Ready?"
+                )
+                mid = post(db, question, ["reviewer"])["id"]
+            args = dict(
+                message_id=mid, key=key, text="Private answer", if_unanswered=guarded
+            )
+            fault = (
+                patch(
+                    "link.read_snapshot",
+                    side_effect=sqlite3.OperationalError("private-child"),
+                )
+                if fail_read
+                else patch("file_drop.subprocess.run", side_effect=discard_output)
+            )
+            with fault:
+                await self.assert_reply_unconfirmed(app, args)
+
+            reader = build(self.db, "desk", "reviewer", False)
+            saved = (await reader.call_tool("status", dict(key=key))).structuredContent
+            self.assertEqual(saved["reply_to"], mid)
+            query = dict(message_id=mid, own_replies=True)
+            own = await reader.call_tool("status", query)
+            self.assertEqual(
+                own.structuredContent["reply_ids"], {"reviewer": [saved["id"]]}
+            )
+            retry = await app.call_tool("reply", args)
+            self.assertEqual(
+                retry.structuredContent, dict(id=saved["id"], duplicate=True)
+            )
+            after = await reader.call_tool("status", query)
+            self.assertEqual(after.structuredContent, own.structuredContent)
+
     async def test_busy_guarded_reply_returns_a_distinct_receipt(self):
         mid = mailbox(
             self.db,

@@ -549,6 +549,29 @@ def recipients(db, mid):
     )
 
 
+def saved_reply_matches(path, *, room, role, parent, key, text, mid):
+    """Confirm the reply and its only recipient in one read-only snapshot."""
+    with read_snapshot(path) as db:
+        sender = db.execute(
+            """SELECT p.source FROM messages AS r
+               JOIN messages AS p ON p.id=r.reply_to AND p.room=r.room
+               JOIN deliveries AS d ON d.message=p.id AND d.role=r.source
+               WHERE r.id=? AND r.room=? AND r.source=? AND r.token=?
+                 AND r.reply_to=? AND r.body=? AND d.status='answered'
+                 AND p.source<>r.source""",
+            (mid, room, role, key, parent, text),
+        ).fetchone()
+        if not sender:
+            return False
+        # The sender may already have acknowledged or answered this reply.
+        states = recipients(db, mid)
+        return len(states) == 1 and states.get(sender[0]) in (
+            "pending",
+            "acknowledged",
+            "answered",
+        )
+
+
 def post(db, args, targets, parent=None, *, delivery_status=None):
     params = (args.room, args.role, args.key)
     previous = db.execute(

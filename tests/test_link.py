@@ -57,6 +57,30 @@ class RoomTest(unittest.TestCase):
         self.assertEqual(self.call("inbox work --as docs")["messages"], [note])
         self.assertEqual(self.call("thread work")["messages"], [note, response])
 
+    def test_saved_reply_matches_only_the_original_exchange(self):
+        self.call("send work --from lead --to dev docs --key q", "Ready?")
+        self.call("reply work 1 --as dev --key a", "Ready")
+        self.call("reply work 1 --as docs --key a", "Ready")
+        args = dict(room="work", role="dev", parent=1, key="a", text="Ready", mid=2)
+
+        def matches(**changes):
+            return link.saved_reply_matches(self.path, **(args | changes))
+
+        before = self.path.read_bytes()
+        self.assertTrue(matches())
+        self.assertFalse(matches(mid=3))
+        self.assertFalse(matches(key="b"))
+        self.assertFalse(matches(text="Changed"))
+        self.assertFalse(matches(room="other"))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.call("ack work 2 --as lead")
+        self.assertTrue(matches())
+        self.call("reply work 2 --as lead --key next", "Thanks")
+        self.assertTrue(matches())
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("INSERT INTO deliveries(message,role) VALUES(2,'extra')")
+        self.assertFalse(matches())
+
     def test_conditional_reply_preserves_replay_and_other_recipients(self):
         self.call("send work --from lead --to docs dev --key question", "Ready?")
         self.call("ack work 1 --as docs")
