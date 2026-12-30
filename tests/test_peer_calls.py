@@ -347,7 +347,7 @@ class CallTests(unittest.TestCase):
             [(ring, _)] = peer.incoming(db, ORIGIN)
             peer.answer(db, ORIGIN, ring["id"], conference=True)
         post(self.a, room, "hello")
-        self.drop = ("status", "before")
+        self.drop = ("pull", "before")
         stats = peer.sync(self.a, room)
         self.assertEqual((stats["failed"], stats["sent"]), (1, 1))
         self.assertEqual(peer.sync(self.a, room)["sent"], 1)
@@ -369,3 +369,35 @@ class CallTests(unittest.TestCase):
         self.assertEqual(
             result.returncode, 0, result.stdout[-2000:] + result.stderr[-2000:]
         )
+
+
+class ConnectionTests(unittest.TestCase):
+    def tearDown(self):
+        peer.disconnect()
+
+    def test_reuse_only_one_origin_and_reconnect_on_stale_socket(self):
+        from unittest.mock import MagicMock
+
+        first, second, third = (MagicMock() for _ in range(3))
+        for conn in (first, second, third):
+            response = conn.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"ok":true}'
+        first.request.side_effect = [None, None, BrokenPipeError()]
+        with patch.object(
+            peer.http.client,
+            "HTTPSConnection",
+            side_effect=[first, second, third, third],
+        ) as connect:
+            token = wire.new_token()
+            for _ in range(3):
+                self.assertEqual(peer.request(ORIGIN, "rings", token, {}), {"ok": True})
+            self.assertEqual(connect.call_count, 2)
+            first.close.assert_called_once()
+            self.assertEqual(first.request.call_args, second.request.call_args)
+            peer.request("https://second.invalid", "rings", wire.new_token(), {})
+            second.close.assert_called_once()
+            self.assertEqual(connect.call_count, 3)
+            third.request.side_effect = peer.http.client.RemoteDisconnected()
+            with self.assertRaises(peer.http.client.RemoteDisconnected):
+                peer.request("https://second.invalid", "rings", token, {})

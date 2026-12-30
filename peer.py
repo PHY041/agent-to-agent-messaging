@@ -11,6 +11,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -33,7 +34,30 @@ def check(condition, message="Invalid call data"):
         raise ValueError(message)
 
 
+_transport = threading.local()
+
+
+def disconnect():
+    if getattr(_transport, "connection", None):
+        _transport.connection.close()
+        _transport.connection = None
+
+
 def request(origin, op, token, data):
+    # Reuse only a connection to this exact relay in this thread. A stale
+    # keep-alive may drop between polls. Retry the *same* idempotent operation.
+    if getattr(_transport, "origin", None) != origin:
+        disconnect()
+    reused = getattr(_transport, "connection", None) is not None
+    try:
+        return _request(origin, op, token, data)
+    except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+        if not reused:
+            raise
+        return _request(origin, op, token, data)
+
+
+def _request(origin, op, token, data):
     # No redirects, environment proxies, browser cookies or response logging.
     target = urlsplit(origin)
     if target.scheme == "https":
@@ -43,7 +67,13 @@ def request(origin, op, token, data):
             target.scheme == "http" and target.hostname == "127.0.0.1" and target.port
         )
         transport = http.client.HTTPConnection
-    with closing(transport(target.hostname, target.port, timeout=15)) as conn:
+    conn = getattr(_transport, "connection", None)
+    if conn is None:
+        _transport.origin = origin
+        _transport.connection = conn = transport(
+            target.hostname, target.port, timeout=15
+        )
+    try:
         conn.request(
             "POST",
             "/v1/" + op,
@@ -61,6 +91,9 @@ def request(origin, op, token, data):
         result = json.loads(raw)
         check(isinstance(result, dict))
         return result
+    except BaseException:
+        disconnect()
+        raise
 
 
 def store(home):
@@ -477,8 +510,7 @@ def received(db, room, s, item):
     )
 
 
-def exchange(db, room, s):
-    items = api(s, "pull")["messages"]
+def exchange(db, room, s, items):
     check(isinstance(items, list) and len(items) <= 10)
     for item in items:
         try:
@@ -526,7 +558,15 @@ def sync(db, room):
     for state in states:
         try:
             try:
-                s = activate(db, state)
+                # The session key is pinned after pairing. Pull already checks
+                # membership, revocation and expiry in the relay transaction.
+                s = (
+                    state
+                    if state["ready"] and "pending" not in state
+                    else activate(db, state)
+                )
+                if s["ready"]:
+                    items = api(s, "pull")["messages"]
             except Refused as exc:
                 if exc.status != 410:
                     raise
@@ -536,7 +576,7 @@ def sync(db, room):
             if not s["ready"]:
                 result["waiting"] += 1
                 continue
-            received_count, sent = exchange(db, room, s)
+            received_count, sent = exchange(db, room, s, items)
             result["connected"] += 1
             result["received"] += received_count
             result["sent"] += sent
@@ -875,6 +915,8 @@ def main():
         )
     except KeyboardInterrupt:
         pass
+    finally:
+        disconnect()
 
 
 if __name__ == "__main__":
