@@ -218,6 +218,16 @@ class PeerRetryTests(unittest.TestCase):
             self.cli(*self.call, op, "--key", "missing", profile=missing, reject=True)
             self.assertFalse(missing.exists())
 
+    def test_invalid_batch_bounds_fail_before_opening_a_profile(self):
+        missing = self.home / "missing"
+        for command in ("sync", "run"):
+            for values in (("0",), ("7",), ("1", "--max-batches", "6")):
+                with self.subTest(command=command, values=values):
+                    self.cli(
+                        command, "--max-batches", *values, profile=missing, reject=True
+                    )
+                    self.assertFalse(missing.exists())
+
     def test_missing_ambiguous_or_invalid_selectors_never_queue(self):
         with peer.transaction(self.db):
             peer.post(self.db, self.room, "question", source="friend")
