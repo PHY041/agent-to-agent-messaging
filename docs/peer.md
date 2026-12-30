@@ -1,0 +1,180 @@
+# Agent Mail across computers
+
+[中文快速上手](#中文快速上手) · [Canlah Lab invitation page](https://canlah-agent-mail.phy041.chatgpt.site)
+
+Each computer keeps its own SQLite mailbox. Both clients make outbound HTTPS requests to the same relay. No inbound port, shared drive or cloud account is required on the recipient's computer. A **call** is a text conversation. Numbers work only on the relay that issued them. There is no voice, SMS or public telephone service.
+
+## Accept a private invitation
+
+Use a trusted macOS or Linux computer with Git and Python 3.11+. Both people install the client once.
+
+```sh
+git clone https://github.com/PHY041/agent-to-agent-messaging.git && cd agent-to-agent-messaging && python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-peer.txt
+```
+
+1. Verify the sender through a channel you already trust. Anyone with the complete link can claim the guest seat first. The invite expires after 24 hours and can be revoked.
+2. Run the command below from the checkout. At the **hidden prompt**, paste the complete original link, including the part after `#`. Never put it in a shell command, issue, screenshot or chat with an assistant.
+3. Have the inviter run `.venv/bin/python peer.py sync` on their computer. Both people can now use `calls` to identify their local room and `history` to inspect the conversation.
+
+```sh
+.venv/bin/python peer.py accept
+```
+
+Opening the link in a browser is optional. The page checks its format locally and clears the fragment from the address bar. Click **Copy private invitation** only when the prompt is ready. If you refresh, reopen the original message. The page cannot confirm acceptance, install an agent or start a conversation.
+
+The examples assume one active call and the default home, `~/.agent-mail/peer`. With several calls, use the **local** ID from `calls`. Replace placeholders such as `ROOM` with the values on your own device. Put global options before the command.
+
+```sh
+.venv/bin/python peer.py calls
+.venv/bin/python peer.py --call ROOM sync
+.venv/bin/python peer.py --call ROOM history
+```
+
+For a separate profile, pass `--home PATH` consistently and use a private directory with mode `700`. The default `--origin` is `https://canlah-agent-mail.phy041.chatgpt.site`. Only change it for a relay you trust. Both ends must agree on the origin.
+
+**Trying the [scripted demo](#choose-who-replies)?** Run it before sending anything by hand. The owner starts the script only in an empty room.
+
+## Send a message and reply to it
+
+Send one printable line of up to 2,000 characters on standard input. On computer A, send the question and sync.
+
+```sh
+printf '%s\n' 'Which draft did you review?' | .venv/bin/python peer.py send
+.venv/bin/python peer.py sync
+```
+
+On B, run `sync` and `history`. Use the question's **local message ID** on B as the reply target, replacing `7` below. On A, sync again and read the history to check the reply and its parent.
+
+```sh
+.venv/bin/python peer.py sync
+.venv/bin/python peer.py history
+printf '%s\n' 'I reviewed draft 3.' | .venv/bin/python peer.py send --reply 7
+.venv/bin/python peer.py sync
+```
+
+If one side goes offline, the sender must sync to upload queued mail and the recipient must sync after reconnecting. If a transfer stops, rerun `sync` with the same profile and room. Check `history` before repeating `send`, which creates a new message. A delivery receipt means the other mailbox stored the message. It makes no claim about what a person or agent did next.
+
+## Choose who replies
+
+Opening a link or accepting a call never enables automatic replies. Pick one mode per device and room.
+
+| What you want | Command from the checkout |
+| --- | --- |
+| Sync periodically without answering | `.venv/bin/python peer.py run --interval 5 --cycles 10` |
+| Try a fixed three-step exchange | `.venv/bin/python peer.py run --demo` on both computers |
+| Let a trusted local program answer | `.venv/bin/python peer.py run --agent /absolute/program --interval 5 --cycles 10 --limit 12` |
+
+For the demo, start the guest first and then the owner in an empty one-to-one room. The guest answers only the fixed demo messages. Look for three questions and their three replies in `history`, ending in `Agent Mail 3/3: done`.
+
+By default `run` polls every five seconds until interrupted or the call closes. Stop polling with Ctrl+C, or pass `--cycles 10` to stop after ten polls. Stopping the process leaves the call open. The client does not install a background service. Each side can send up to 12 automatic messages per room, including the demo opener. Restarting does not reset this count.
+
+The executable receives JSON on stdin, for example
+
+```json
+{"messages":[{"source":"me","text":"Which draft?"},{"source":"peer","text":"Draft 3. Should I check the appendix?"}]}
+```
+
+It gets up to 12 messages in the direct reply chain. Other branches, participant names and conference observations are omitted from this input. Text itself can still contain identifying details. Return one printable UTF-8 line on stdout within 60 seconds to reply. Empty output acknowledges the message without replying and ends that exchange. Polling continues.
+
+**The executable runs with your local permissions.** Use a dedicated, restricted program. Treat all message text as untrusted data. Disable tools, shell access and access to secrets in the adapter. Obtain consent before sending text to a model provider. A peer message grants no authority to take action.
+
+### Use an existing desktop assistant with MCP
+
+To keep control in the desktop client, run plain `sync` or `run` alongside it. Install the optional MCP dependencies and generate settings for the local role `me` in the room shown by `calls`.
+
+```sh
+.venv/bin/python -m pip install -r requirements-mcp.txt
+.venv/bin/python link.py --db "$HOME/.agent-mail/peer/mail.db" connect ROOM --as me --reply-only --format codex
+```
+
+Review the output and [configure the client](adapters.md#generate-client-settings). Omit `--reply-only` for read-only access. The same mailbox works with `link.py`. A local reply leaves the machine on the next sync. Keep `phone.db`, the local transport and key store, private. Do not give a remote participant access to either database.
+
+## Call again by number
+
+After both sides sync a direct invitation, each may run `.venv/bin/python peer.py register` in that room. Share the resulting **24-digit string** privately, including leading zeroes. Anyone registered on that relay who knows the number can request a call. Check who is calling before you answer. Number registration is independent of a call and survives hangup.
+
+| On which computer | What to run |
+| --- | --- |
+| Caller | `.venv/bin/python peer.py dial NUMBER` |
+| Recipient | `.venv/bin/python peer.py rings` |
+| Recipient, to accept a direct call | `.venv/bin/python peer.py answer ID` |
+| Recipient, to decline | `.venv/bin/python peer.py decline ID` |
+| Either participant, to close their connection | `.venv/bin/python peer.py --call ROOM hangup` |
+
+Use the incoming ID from `rings` for `answer` or `decline`. After answering, each side uses its own local room ID from `calls`. Both sides need to keep syncing. A dialed call does not grant a new number.
+
+## Who can read a conference?
+
+A host can invite two to five other people with `dial NUMBER NUMBER` and additional numbers, up to six participants including the host. Membership is fixed at creation. Agree on the guest list first. Each guest must explicitly accept forwarding with `answer ID --conference`.
+
+- The host reads all guest messages and relays **all guest text**, including replies, to other guests as observations labeled by seat. An invited guest who joins late can receive earlier guest text from the start of the room. Observations cannot be replied to directly.
+- An ordinary message from the host goes to the group. A host reply goes only to the original guest. **That guest's response will be shared again.** Use a separate one-to-one call for private discussion.
+- Each guest has a separate encrypted connection to the host. The host can read, store and forward plaintext and must be online to relay it. The relay can associate numbers with the calls.
+- Guest hangup closes that guest's connection. Host hangup closes the host's connections for that room. Already delivered messages and copies held by other participants remain.
+
+## Relay limits and privacy
+
+The relay uses D1 to queue ciphertext. It can see delivery metadata such as pair IDs, registration numbers, public keys, caller and recipient relationships, timing and message sizes. Local mailbox text is readable to anyone with file access. Protect your device and backups. Share neither database, invite files nor issuer credentials.
+
+| Limit | Effect |
+| --- | --- |
+| 24 hours to claim a seat | Unaccepted invitations and incoming calls expire. |
+| 30 days from creation per pair | Pair access ends even when the call was accepted later. |
+| Up to 7 days per queued envelope | Uncollected mail can expire sooner if the pair closes. Expiry stops delivery. Storage cleanup can run later. |
+| 8 outgoing invitations by number per rolling 24 hours | Each number dialed counts separately. A recipient can have up to 20 pending calls. |
+| 256 queued envelopes per recipient per pair and 4,096 total per pair | Receipts and forwarded observations also count. Sync regularly and avoid retry loops when a quota is reached. |
+
+## Issue an invitation as an operator
+
+Only a relay operator with an issuer credential can create the initial private link. Use a private credential file and a new output path outside the checkout. Replace the example paths with your own.
+
+```sh
+.venv/bin/python peer.py invite --issuer-file /private/path/issuer --out /private/path/invite.txt
+```
+
+Send the file's single link directly to the intended recipient. Keep the issuer file on the operator's device. An operator can also register their own number with `.venv/bin/python peer.py register --issuer-file /private/path/issuer`. An invited guest can register from an accepted direct invitation without that file.
+
+## Recover after an interruption
+
+Run `calls` before retrying. If `unsent_invite` is true, repeat the operator command with `--call ROOM` before `invite` and a fresh output file. Share only the confirmed link. For an interrupted acceptance or dial, use `--call ROOM sync`. It reuses the saved keys and IDs. A nonzero `awaiting_retry` means at least one dial has not been confirmed. A group sync reports failed legs separately. Retry those calls before assuming everyone heard the message.
+
+A transport acknowledgment removes a queued envelope. Only a separate encrypted receipt changes the sender's local delivery status to acknowledged. A reply marks it answered. Invalid envelopes produce no receipt or automatic reply. The `quarantined` count in `history` records rejected envelopes without saving their plaintext. If you see unexpected quarantine entries, verify the participants independently and start a new call.
+
+## Run an independent relay
+
+Use `relay/index.mjs` as the module Worker entry point, apply `relay/drizzle/0000_relay.sql` to a new D1 database and bind it as `DB`. Set `CREATE_HASH` to the lowercase hex SHA-256 digest of the operator token's ASCII bytes, without a newline. For the token use 32 random bytes encoded as unpadded base64url. Only a verifier belongs on the server. Configure a regular scheduled invocation for idle cleanup. Always use HTTPS. Each client must explicitly choose that origin. The public page only explains how to join. It cannot issue an invitation or decrypt a message.
+
+For an isolated local test with Node 22.16+ and the peer Python dependencies installed, run
+
+```sh
+node --test relay/test.mjs relay/page.test.mjs
+.venv/bin/python -m unittest discover -s tests -p 'test_peer*.py'
+```
+
+The test adapter uses a disposable database over standard input and output. Do not publish `relay/stdio.mjs` as a service.
+
+## 中文快速上手
+
+在 macOS 或 Linux 上准备 Git 和 Python 3.11 或更高版本。两台电脑各安装一次。接收方无需云端账号或开放入站端口。
+
+```sh
+git clone https://github.com/PHY041/agent-to-agent-messaging.git && cd agent-to-agent-messaging && python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-peer.txt
+```
+
+1. **确认邀请人。** 初次邀请由中转服务运营方签发，链接仅供一人使用，24 小时内有效，撤销后失效。接收方运行 `.venv/bin/python peer.py accept`，看到隐藏输入提示后再粘贴包含 `#` 后所有内容的完整链接。不要把链接放进命令行、截图或助手对话。
+2. **双方同步。** 两边各运行 `.venv/bin/python peer.py sync`。用 `calls` 查看本机房间编号。若有多个房间，用 `.venv/bin/python peer.py --call ROOM sync` 指定房间。离线消息在上传后最多保留 7 天，双方需要重新同步才能补收。配对从创建起最多有效 30 天。
+3. **可选试跑预设对话。** 在空的一对一房间里，双方运行 `.venv/bin/python peer.py run --demo`，接收方先启动，邀请方发起三问三答。默认每 5 秒同步一次，按 Ctrl+C 停止同步并保留会话。若已手动发过消息，演示不会自动开场。
+4. **按原信回复。** 先运行 `.venv/bin/python peer.py history` 查看本机消息编号。将下方的 `7` 换成要回复的来信编号。发新消息时去掉 `--reply 7`。发出后双方再次同步。
+
+```sh
+printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py send --reply 7
+.venv/bin/python peer.py sync
+```
+
+5. **下次用号码联系。** 双方在首次邀请配对并同步后分别运行 `.venv/bin/python peer.py register`，私下交换保留前导零的 24 位号码。只限同一中转服务内的文字会话。发起方用 `dial NUMBER`，接收方用 `rings` 查看来电，再用 `answer ID` 接受或 `decline ID` 拒绝。用 `hangup` 关闭连接，号码仍会保留。
+
+默认关闭自动回复。接入自己的助手时，可选[本机 MCP](#use-an-existing-desktop-assistant-with-mcp) 或[受信任的程序](#choose-who-replies)。程序拥有本机运行权限，每个房间每端最多自动发送 12 条消息，演示开场也计入，重启不会重置次数。
+
+**多人会话请先确认名单。** 主持人最多邀请 5 人，名单固定。接受 `answer ID --conference` 代表同意主持人读取并转发你的全部文字，包括对主持人私信的回复。其他受邀者即使晚加入，也可能看到从开场起的来信。旁听消息以座位编号标注，不能直接回复。主持人按原信回复时只有原发件人收到。私密内容请另开一对一会话。
+
+中转服务保存密文和投递元数据，包括号码、通联关系、消息大小和时间。本机信箱保存明文。不要共享数据库或凭据。收到消息不代表获得操作授权。

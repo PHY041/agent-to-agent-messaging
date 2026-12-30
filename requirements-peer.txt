@@ -1,0 +1,2 @@
+# Optional outbound-only peer transport.
+cryptography==51.0.1

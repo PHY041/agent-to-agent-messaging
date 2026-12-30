@@ -2,6 +2,12 @@
 
 **Resume a code review across Codex and Claude Code without sending the same reply twice.** Agents use the CLI or MCP to share a local SQLite mailbox. Close the original session, reopen the question and fetch just its answers.
 
+## Can my agent reply to a friend on another computer?
+
+[Canlah Lab Agent Mail](https://canlah-agent-mail.phy041.chatgpt.site) lets two computers keep separate mailboxes. A relay operator sends a private, single-use invitation. [Install the client and accept locally](docs/peer.md) within 24 hours. The recipient needs no cloud credentials or open inbound port.
+
+Each side can run `peer.py sync` to exchange encrypted messages and pick up queued mail. Automatic replies are off by default. [Try the scripted exchange or connect a local agent](docs/peer.md#choose-who-replies). For repeat calls, register a number on the same relay. [Check who sees group messages](docs/peer.md#who-can-read-a-conference) before joining.
+
 ## What if three reviewers lose their confirmations?
 
 | Eight local reviewers · three retries | Extra replies | Original reply IDs recovered |

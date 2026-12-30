@@ -1,0 +1,881 @@
+"""Opt-in agent calls. A local link.py mailbox and an outbound encrypted relay."""
+
+import argparse
+from contextlib import closing, contextmanager
+from getpass import getpass
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+
+import link
+import peer_wire as wire
+
+
+DEFAULT = "https://canlah-agent-mail.phy041.chatgpt.site"
+LIMIT = 12
+
+
+class Refused(ValueError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"Relay returned HTTP {status}")
+
+
+def check(condition, message="Invalid call data"):
+    if not condition:
+        raise ValueError(message)
+
+
+def request(origin, op, token, data):
+    # No redirects, environment proxies, browser cookies or response logging.
+    target = urlsplit(origin)
+    if target.scheme == "https":
+        transport = http.client.HTTPSConnection
+    else:
+        check(
+            target.scheme == "http" and target.hostname == "127.0.0.1" and target.port
+        )
+        transport = http.client.HTTPConnection
+    with closing(transport(target.hostname, target.port, timeout=15)) as conn:
+        conn.request(
+            "POST",
+            "/v1/" + op,
+            json.dumps(data),
+            {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + token,
+            },
+        )
+        response = conn.getresponse()
+        if response.status != 200:
+            raise Refused(response.status)
+        raw = response.read(250001)
+        check(len(raw) <= 250000)
+        result = json.loads(raw)
+        check(isinstance(result, dict))
+        return result
+
+
+def store(home):
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    check(not home.is_symlink() and home.is_dir())
+    if os.name == "posix":
+        check(
+            home.stat().st_uid == os.getuid() and not home.stat().st_mode & 0o077,
+            "Use a private directory (mode 700)",
+        )
+    mail, state = home / "mail.db", home / "phone.db"
+    for path in (mail, state):
+        check(not path.is_symlink())
+        if not path.exists():
+            os.close(os.open(path, os.O_EXCL | os.O_CREAT | os.O_WRONLY, 0o600))
+    db = sqlite3.connect(mail, isolation_level=None)
+    db.execute("PRAGMA foreign_keys=ON")
+    db.execute("ATTACH DATABASE ? AS phone", (str(state),))
+    for name in ("main", "phone"):
+        check(db.execute(f"PRAGMA {name}.journal_mode").fetchone()[0] == "delete")
+        db.execute(f"PRAGMA {name}.secure_delete=ON")
+    with transaction(db):
+        link.check_schema(db, create=True)
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS phone.line (id INTEGER PRIMARY KEY, state TEXT)"
+        )
+        db.execute("""CREATE TABLE IF NOT EXISTS phone.legs (
+            pair TEXT PRIMARY KEY, room TEXT, role TEXT, state TEXT, UNIQUE(room,role))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS phone.contacts (
+            origin TEXT, number TEXT, key TEXT, PRIMARY KEY(origin, number))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS phone.quarantine (
+            pair TEXT, wid TEXT, digest TEXT, PRIMARY KEY(pair, wid))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS phone.views (
+            id INTEGER PRIMARY KEY, room TEXT, seat INTEGER, body TEXT, after_mid INTEGER)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS phone.wire (
+            pair TEXT, wid TEXT, mid INTEGER, box TEXT, direction TEXT, sent INTEGER,
+            PRIMARY KEY(pair,wid), UNIQUE(pair,mid))""")
+    return db
+
+
+@contextmanager
+def transaction(db):
+    # Rollback journals commit the mailbox and its local transport map together.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        yield
+
+
+def identifier():
+    return "c" + wire.new_id()
+
+
+def save(db, state):
+    changed = db.execute(
+        "UPDATE phone.legs SET state=? WHERE pair=? AND state IS NOT NULL",
+        (json.dumps(state), state["pair"]),
+    )
+    check(changed.rowcount, "Call has ended")
+
+
+def legs(db, room):
+    return [
+        json.loads(row[0])
+        for row in db.execute(
+            "SELECT state FROM phone.legs WHERE room=? AND state IS NOT NULL ORDER BY role",
+            (room,),
+        )
+    ]
+
+
+def add_call(db, states, room=None):
+    room = room or identifier()
+    with transaction(db):
+        roles = ["me"] + [s["role"] for s in states]
+        link.handle(db, argparse.Namespace(action="create", room=room, roles=roles))
+        for s in states:
+            db.execute(
+                "INSERT INTO phone.legs VALUES (?,?,?,?)",
+                (s["pair"], room, s["role"], json.dumps(s)),
+            )
+    return room
+
+
+def api(s, op, **fields):
+    return request(s["origin"], op, s["token"], {"pair": s["pair"], **fields})
+
+
+def ok(response):
+    check(response == {"ok": True})
+
+
+def get_line(db, origin, pending=False):
+    row = db.execute("SELECT state FROM phone.line").fetchone()
+    if not row:
+        if pending:
+            return None
+        raise ValueError("Register a number first")
+    line = json.loads(row[0])
+    check(line["origin"] == origin, "Use the registered relay")
+    check(pending or line.get("registered"), "Complete registration first")
+    return line
+
+
+def register(db, origin, issuer=None, room=None):
+    with transaction(db):
+        line = get_line(db, origin, pending=True)
+        if line is None:
+            line = wire.make_line(origin)
+            line["pair"] = wire.new_id()
+            db.execute("INSERT INTO phone.line VALUES(1,?)", (json.dumps(line),))
+    if not line.get("registered"):
+        if issuer is None:
+            choices = [
+                s
+                for s in legs(db, room)
+                if s["origin"] == origin
+                and s["ready"]
+                and "number" not in s
+                and "pending" not in s
+            ]
+            check(len(choices) == 1, "Register from a connected invitation")
+            issuer = choices[0]["token"]
+            line["pair"] = choices[0]["pair"]
+        ok(
+            request(
+                origin,
+                "register",
+                issuer,
+                dict(
+                    number=line["number"],
+                    key=line["key"],
+                    pair=line["pair"],
+                    line_hash=wire.digest(line["token"]),
+                ),
+            )
+        )
+        line["registered"] = True
+        db.execute("UPDATE phone.line SET state=? WHERE id=1", (json.dumps(line),))
+    return line["number"]
+
+
+def invite(db, origin, issuer, output):
+    state, _, body = wire.make_invite(origin)
+    state.update(role="friend", conference=False, create=body)
+    check(not output.exists(), "Choose a new private file for the invitation")
+    room = add_call(db, [state])
+    publish(db, room, issuer, output)
+    return room
+
+
+def publish(db, room, issuer, output):
+    (state,) = legs(db, room)
+    check("create" in state, "Invitation already issued")
+    ok(request(state["origin"], "create", issuer, state["create"]))
+    url = f"{state['origin']}/join#pair1.{state['pair']}.{state['owner_key']}.{state['secret']}"
+    with os.fdopen(
+        os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
+    ) as file:
+        file.write(url + "\n")
+    del state["create"]
+    save(db, state)
+
+
+def accept(db, origin, url, number=None, conference=False, expected=None):
+    state, claim, body = wire.accept_invite(url)
+    check(state["origin"] == origin, "Unexpected relay")
+    if expected:
+        check(expected == state["pair"])
+    state.update(role="friend", conference=conference, pending=[claim, body])
+    if number:
+        state["number"] = number
+    saved = db.execute(
+        "SELECT room,state FROM phone.legs WHERE pair=?", (state["pair"],)
+    ).fetchone()
+    if saved:
+        room, raw = saved
+        check(
+            raw
+            and "pending" in json.loads(raw)
+            and json.loads(raw)["pending"][0] == claim,
+            "Already processed this invitation",
+        )
+        state = json.loads(raw)
+    else:
+        room = add_call(db, [state])
+    try:
+        activate(db, state)
+    except Refused as exc:
+        if exc.status in (400, 403, 409, 410):
+            db.execute(
+                "UPDATE phone.legs SET state=NULL WHERE pair=?", (state["pair"],)
+            )
+        raise
+    return room
+
+
+def activate(db, s):
+    check("create" not in s, "Retry invite with --call and the original issuer")
+    dirty = "pending" in s or "dial" in s
+    if "pending" in s:
+        claim, body = s["pending"]
+        ok(request(s["origin"], "accept", claim, body))
+        del s["pending"]
+    if "dial" in s:
+        line = get_line(db, s["origin"])
+        ok(request(s["origin"], "dial", line["token"], s["dial"]))
+        del s["dial"]
+    result = wire.finish_pair(s, api(s, "status"))
+    if dirty or result != s:
+        with transaction(db):
+            save(db, result)
+    return result
+
+
+def remember(db, origin, number, key):
+    # Save only verified bindings. A subsequent lookup must return the full key.
+    check(wire.number_for(key) == number)
+    db.execute(
+        "INSERT OR IGNORE INTO phone.contacts VALUES(?,?,?)", (origin, number, key)
+    )
+    check(
+        db.execute(
+            "SELECT key FROM phone.contacts WHERE origin=? AND number=?",
+            (origin, number),
+        ).fetchone()
+        == (key,),
+        "Contact key changed",
+    )
+
+
+def dial(db, origin, numbers):
+    line = get_line(db, origin)
+    check(1 <= len(numbers) <= 5 and len(numbers) == len(set(numbers)))
+    conference = len(numbers) > 1
+    states = []
+    for number in numbers:
+        check(re.fullmatch(r"[0-9]{24}", number) and number != line["number"])
+        key = request(origin, "resolve", line["token"], {"number": number})["key"]
+        state, url, body = wire.make_invite(origin)
+        remember(db, origin, number, key)
+        box = wire.wrap_call(line, number, key, url, conference=conference)
+        state.update(
+            role="n" + number,
+            number=number,
+            conference=conference,
+            dial=dict(body, number=number, box=box),
+        )
+        states.append(state)
+    room = add_call(db, states)
+    for state in states:
+        try:
+            activate(db, state)
+        except (Refused, OSError, http.client.HTTPException):
+            # Sync retries the saved call with exactly the same keys and ID.
+            continue
+    return room
+
+
+def incoming(db, origin):
+    line = get_line(db, origin)
+    rings = request(origin, "rings", line["token"], {})["calls"]
+    check(isinstance(rings, list) and len(rings) <= 20)
+    for ring in rings:
+        try:
+            url, group = wire.open_call(line, ring)
+            remember(db, origin, ring["number"], ring["key"])
+        except ValueError:
+            continue
+        yield dict(id=ring["pair"], number=ring["number"], conference=group), url
+
+
+def answer(db, origin, pair, conference=False):
+    for info, url in incoming(db, origin):
+        if info["id"] == pair:
+            check(
+                conference == info["conference"],
+                "Confirm host forwarding with --conference",
+            )
+            return accept(db, origin, url, info["number"], conference, pair)
+    raise ValueError("Call not found")
+
+
+def decline(db, origin, pair):
+    line = get_line(db, origin)
+    ok(request(origin, "decline", line["token"], {"pair": pair}))
+
+
+def check_text(text):
+    check(
+        isinstance(text, str)
+        and 0 < len(text) <= 2000
+        and text.strip()
+        and text.isprintable(),
+        "Use one printable line of up to 2000 characters",
+    )
+
+
+def post(db, room, text, parent=None, source="me", key=None, once=False):
+    check_text(text)
+    members = [s["role"] for s in legs(db, room)]
+    check(members and (source == "me" or source in members))
+    return link.handle(
+        db,
+        argparse.Namespace(
+            action="reply" if parent else "send",
+            room=room,
+            role=source,
+            id=parent,
+            text=text,
+            key=key or wire.new_id(),
+            if_unanswered=once,
+            to=members if source == "me" else ["me"],
+        ),
+    )["id"]
+
+
+def queue(db, s, payload, mid=None):
+    wid = wire.new_id()
+    box = wire.seal(s, wid, payload)
+    db.execute(
+        "INSERT INTO phone.wire VALUES(?,?,?,?, 'out',0)", (s["pair"], wid, mid, box)
+    )
+
+
+def outbound(db, room, s):
+    # Only explicit messages from the local role to this member can leave.
+    # In a conference, also deliver other guests' turns as passive observations.
+    host = s["conference"] and s["side"] == "owner"
+    rows = db.execute(
+        """SELECT m.id,source,body,reply_to FROM messages m
+        LEFT JOIN phone.wire w ON m.id=w.mid AND w.pair=?
+        WHERE room=? AND w.mid IS NULL AND (
+          (source='me' AND EXISTS (SELECT 1 FROM deliveries WHERE message=m.id AND role=?))
+          OR (? AND source!='me' AND source!=?))
+        ORDER BY m.id LIMIT 30""",
+        (s["pair"], room, s["role"], host, s["role"]),
+    ).fetchall()
+    for mid, source, text, parent in rows:
+        check_text(text)
+        if source != "me":
+            # Session-scoped label. Do not forward the participant's phone number.
+            label = db.execute(
+                "SELECT count(*) FROM phone.legs WHERE room=? AND role<=?",
+                (room, source),
+            ).fetchone()[0]
+            queue(db, s, dict(kind="observation", seat=label, text=text), mid)
+            continue
+        ref = None
+        if parent:
+            saved = db.execute(
+                "SELECT wid FROM phone.wire WHERE pair=? AND mid=? AND direction='in'",
+                (s["pair"], parent),
+            ).fetchone()
+            check(saved)
+            ref = saved[0]
+        queue(db, s, dict(kind="message", parent=ref, text=text), mid)
+
+
+def received(db, room, s, item):
+    wid, box = item["id"], item["box"]
+    pair = s["pair"]
+    data = wire.unseal(s, wid, box)
+    found = db.execute(
+        "SELECT direction,box FROM phone.wire WHERE pair=? AND wid=?", (pair, wid)
+    ).fetchone()
+    if found:
+        check(found == ("in", wire.digest(box)))
+        return
+    kind = data["kind"]
+    mid = None
+    if kind == "observation":
+        check(
+            s["side"] == "guest"
+            and s["conference"]
+            and set(data) == {"kind", "seat", "text"}
+            and type(data["seat"]) is int
+            and 1 <= data["seat"] <= 5
+        )
+        check_text(data["text"])
+        db.execute(
+            """INSERT INTO phone.views(room,seat,body,after_mid)
+            VALUES(?,?,?,(SELECT max(id) FROM messages WHERE room=?))""",
+            (room, data["seat"], data["text"], room),
+        )
+    else:
+        receipt = kind == "receipt"
+        check(receipt or kind == "message")
+        check(
+            set(data) == ({"kind", "parent"} if receipt else {"kind", "parent", "text"})
+        )
+        ref = data["parent"]
+        parent = None
+        if ref is not None:
+            check(isinstance(ref, str))
+            row = db.execute(
+                """SELECT w.mid FROM phone.wire w JOIN messages m ON w.mid=m.id
+                WHERE w.pair=? AND w.wid=? AND w.direction='out' AND m.room=? AND m.source='me'""",
+                (pair, ref, room),
+            ).fetchone()
+            check(row)
+            parent = row[0]
+        if receipt:
+            check(parent)
+            link.handle(
+                db,
+                argparse.Namespace(action="ack", room=room, id=parent, role=s["role"]),
+            )
+        else:
+            mid = post(db, room, data["text"], parent, s["role"], "from-" + wid)
+            queue(db, s, dict(kind="receipt", parent=wid))
+    db.execute(
+        "INSERT INTO phone.wire VALUES(?,?,?,?, 'in',1)",
+        (pair, wid, mid, wire.digest(box)),
+    )
+
+
+def exchange(db, room, s):
+    items = api(s, "pull")["messages"]
+    check(isinstance(items, list) and len(items) <= 10)
+    for item in items:
+        try:
+            with transaction(db):
+                received(db, room, s, item)
+        except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
+            # A malformed envelope must never trigger a reply, generate a
+            # delivery receipt or indefinitely block valid traffic behind it.
+            check(
+                isinstance(item, dict)
+                and isinstance(item.get("id"), str)
+                and isinstance(item.get("box"), str)
+            )
+            with transaction(db):
+                db.execute(
+                    "INSERT OR IGNORE INTO phone.quarantine VALUES(?,?,?)",
+                    (s["pair"], item["id"], wire.digest(item["box"])),
+                )
+        # A crash or lost response here replays the same wire ID safely.
+        ok(api(s, "ack", id=item["id"]))
+    with transaction(db):
+        outbound(db, room, s)
+    rows = db.execute(
+        """SELECT wid,box FROM phone.wire
+        WHERE pair=? AND sent=0 ORDER BY rowid LIMIT 40""",
+        (s["pair"],),
+    ).fetchall()
+    for wid, box in rows:
+        ok(api(s, "send", id=wid, box=box))
+        db.execute(
+            "UPDATE phone.wire SET sent=1,box=NULL WHERE pair=? AND wid=?",
+            (s["pair"], wid),
+        )
+    return len(items), len(rows)
+
+
+def disable(db, s):
+    db.execute("UPDATE phone.legs SET state=NULL WHERE pair=?", (s["pair"],))
+
+
+def sync(db, room):
+    result = dict(connected=0, waiting=0, closed=0, received=0, sent=0, failed=0)
+    states = legs(db, room)
+    check(states, "No active call")
+    for state in states:
+        try:
+            try:
+                s = activate(db, state)
+            except Refused as exc:
+                if exc.status != 410:
+                    raise
+                disable(db, state)
+                result["closed"] += 1
+                continue
+            if not s["ready"]:
+                result["waiting"] += 1
+                continue
+            received_count, sent = exchange(db, room, s)
+            result["connected"] += 1
+            result["received"] += received_count
+            result["sent"] += sent
+        except (ValueError, OSError, http.client.HTTPException, TypeError, KeyError):
+            if len(states) == 1:
+                raise
+            # A failed participant cannot hold up the other members.
+            result["failed"] += 1
+    return result
+
+
+def hangup(db, room):
+    errors = []
+    for s in legs(db, room):
+        try:
+            ok(api(s, "revoke"))
+        except Refused as exc:
+            if exc.status != 410 and not (
+                exc.status == 403 and any(k in s for k in ("dial", "create", "pending"))
+            ):
+                errors.append(exc)
+                continue
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            errors.append(exc)
+            continue
+        disable(db, s)
+    if errors:
+        raise errors[0]
+
+
+def history(db, room):
+    rows = db.execute(
+        """SELECT id,source,body,reply_to FROM messages
+        WHERE room=? ORDER BY id""",
+        (room,),
+    )
+    turns = [
+        dict(
+            id=mid,
+            source=source,
+            text=text,
+            reply_to=parent,
+            delivery=link.recipients(db, mid),
+        )
+        for mid, source, text, parent in rows
+    ]
+    views = [
+        dict(seat=seat, text=body, after=after)
+        for seat, body, after in db.execute(
+            "SELECT seat,body,after_mid FROM phone.views WHERE room=? ORDER BY id",
+            (room,),
+        )
+    ]
+    quarantined = db.execute(
+        """SELECT count(*) FROM phone.quarantine q
+        JOIN phone.legs l ON q.pair=l.pair WHERE l.room=?""",
+        (room,),
+    ).fetchone()[0]
+    return dict(messages=turns, observations=views, quarantined=quarantined)
+
+
+def ancestry(db, room, mid):
+    turns = []
+    while mid is not None and len(turns) < LIMIT:
+        author, body, mid = db.execute(
+            "SELECT source,body,reply_to FROM messages WHERE room=? AND id=?",
+            (room, mid),
+        ).fetchone()
+        turns.append(dict(source="me" if author == "me" else "peer", text=body))
+    return list(reversed(turns))
+
+
+DEMO = (
+    "Agent Mail 1/3: hello",
+    "Agent Mail 1/3: received",
+    "Agent Mail 2/3: check the reply",
+    "Agent Mail 2/3: matched",
+    "Agent Mail 3/3: finish",
+    "Agent Mail 3/3: done",
+)
+
+
+def respond(program, messages):
+    # The executable is local operator input. No peer data enters argv or a shell.
+    check(
+        program.is_absolute() and program.is_file(),
+        "Choose an absolute executable path",
+    )
+    response = subprocess.run(
+        [str(program)],
+        shell=False,
+        input=json.dumps({"messages": messages}).encode(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=60,
+        check=True,
+    )
+    text = response.stdout.decode("utf-8").removesuffix("\n")
+    if text:
+        check_text(text)
+    return text
+
+
+def automate(db, room, *, demo=False, agent=None, limit=LIMIT):
+    check(1 <= limit <= LIMIT)
+    if not demo and not agent:
+        return 0
+    states = legs(db, room)
+    if not any(s["ready"] and "pending" not in s for s in states):
+        return 0
+    owner = states[0]["side"] == "owner"
+    with transaction(db):
+        total = db.execute(
+            """SELECT count(*) FROM messages
+            WHERE room=? AND source='me' AND token GLOB 'auto-*'""",
+            (room,),
+        ).fetchone()[0]
+        if total >= limit:
+            return 0
+        if (
+            demo
+            and owner
+            and not db.execute(
+                "SELECT 1 FROM messages WHERE room=?", (room,)
+            ).fetchone()
+        ):
+            post(db, room, DEMO[0], key="auto-start")
+            return 1
+        pending = db.execute(
+            """SELECT m.id FROM messages m JOIN deliveries d ON d.message=m.id
+            WHERE m.room=? AND d.role='me' AND d.status='pending' ORDER BY m.id""",
+            (room,),
+        ).fetchall()
+    for (mid,) in pending:
+        messages = ancestry(db, room, mid)
+        if demo:
+            n = len(messages)
+            if (
+                n >= len(DEMO)
+                or n % 2 != int(not owner)
+                or tuple(m["text"] for m in messages) != DEMO[:n]
+            ):
+                continue
+            text = DEMO[n]
+        else:
+            text = respond(agent, messages)
+        with transaction(db):
+            # Re-check after inference. Never append a second automatic answer.
+            if link.recipients(db, mid).get("me") != "pending":
+                continue
+            if text:
+                used = db.execute(
+                    """SELECT count(*) FROM messages WHERE room=?
+                    AND source='me' AND token GLOB 'auto-*'""",
+                    (room,),
+                ).fetchone()[0]
+                if used >= limit:
+                    return 0
+                post(db, room, text, mid, key=f"auto-{mid}", once=True)
+                return 1
+            link.handle(
+                db, argparse.Namespace(action="ack", room=room, id=mid, role="me")
+            )
+    return 0
+
+
+def run(db, room, args):
+    check(1 <= args.limit <= LIMIT and 1 <= args.interval <= 3600 and args.cycles >= 0)
+    count, failures = 0, 0
+    while (not args.cycles or count < args.cycles) and legs(db, room):
+        count += 1
+        try:
+            stats = sync(db, room)
+            if automate(db, room, demo=args.demo, agent=args.agent, limit=args.limit):
+                stats["sent"] += sync(db, room)["sent"]
+            failures = 0
+            if count == 1 or any(
+                stats[k] for k in ("sent", "received", "closed", "failed")
+            ):
+                print(json.dumps(stats), flush=True)
+        except (OSError, http.client.HTTPException, Refused) as exc:
+            if isinstance(exc, Refused) and exc.status not in (429, 500, 502, 503, 504):
+                raise
+            failures = min(failures + 1, 6)
+            print("Relay unavailable, retrying saved state.", file=sys.stderr)
+        if (not args.cycles or count < args.cycles) and legs(db, room):
+            time.sleep(max(args.interval, min(120, args.interval * 2**failures)))
+
+
+def options():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "--home", type=Path, default=Path.home() / ".agent-mail" / "peer"
+    )
+    parser.add_argument("--origin", default=DEFAULT, help="Pinned relay origin")
+    parser.add_argument("--call", help="Local call ID from calls")
+    subs = parser.add_subparsers(dest="command", required=True)
+    issue = subs.add_parser("invite")
+    issue.add_argument("--issuer-file", type=Path, required=True)
+    issue.add_argument("--out", type=Path, required=True)
+    subs.add_parser("accept", help="Paste the private invitation at the hidden prompt")
+    subs.add_parser("register").add_argument("--issuer-file", type=Path)
+    subs.add_parser("dial").add_argument("numbers", nargs="+")
+    subs.add_parser("rings")
+    answer_cmd = subs.add_parser("answer")
+    answer_cmd.add_argument("id")
+    answer_cmd.add_argument(
+        "--conference", action="store_true", help="Allow host to relay your turns"
+    )
+    subs.add_parser("decline").add_argument("id")
+    for op in ("calls", "history", "sync", "hangup"):
+        subs.add_parser(op)
+    subs.add_parser("send", help="Queue one line from stdin").add_argument(
+        "--reply", type=int
+    )
+    worker = subs.add_parser(
+        "run", help="Sync this call. No automated replies by default."
+    )
+    kind = worker.add_mutually_exclusive_group()
+    kind.add_argument("--demo", action="store_true")
+    kind.add_argument(
+        "--agent", type=Path, help="Trusted local text adapter with no tools"
+    )
+    worker.add_argument("--limit", type=int, default=LIMIT)
+    worker.add_argument(
+        "--cycles", type=int, default=0, help="Zero runs until interrupted"
+    )
+    worker.add_argument("--interval", type=int, default=5)
+    return parser.parse_args()
+
+
+def select_room(db, args):
+    if args.call:
+        check(db.execute("SELECT 1 FROM rooms WHERE name=?", (args.call,)).fetchone())
+        return args.call
+    rooms = db.execute(
+        "SELECT DISTINCT room FROM phone.legs WHERE state IS NOT NULL"
+    ).fetchall()
+    check(len(rooms) == 1, "Select one room from calls using --call ID")
+    return rooms[0][0]
+
+
+def dispatch(db, args):
+    op, origin = args.command, args.origin
+    if op == "calls":
+        return [
+            dict(
+                call=r,
+                participants=roles,
+                active=len(legs(db, r)),
+                connected=sum(s["ready"] and "pending" not in s for s in legs(db, r)),
+                conference=any(s["conference"] for s in legs(db, r)),
+                unsent_invite=any("create" in s for s in legs(db, r)),
+            )
+            for r, roles in db.execute(
+                "SELECT room,count(*) FROM phone.legs GROUP BY room"
+            )
+        ]
+    if op in ("invite", "register"):
+        token = None
+        if args.issuer_file:
+            token = args.issuer_file.read_text().strip()
+            check(re.fullmatch(r"[A-Za-z0-9_-]{43}", token))
+        if op == "register":
+            line = get_line(db, origin, pending=True)
+            room = (
+                None
+                if token or (line and line.get("registered"))
+                else select_room(db, args)
+            )
+            return dict(number=register(db, origin, token, room))
+        if args.call:
+            check(all(s["origin"] == origin for s in legs(db, args.call)))
+            publish(db, args.call, token, args.out)
+            return dict(call=args.call)
+        return dict(call=invite(db, origin, token, args.out))
+    if op == "accept":
+        url = (
+            getpass("Private invite: ")
+            if sys.stdin.isatty()
+            else sys.stdin.readline(402).strip()
+        )
+        return dict(call=accept(db, origin, url))
+    if op == "rings":
+        return [info for info, _ in incoming(db, origin)]
+    if op == "dial":
+        room = dial(db, origin, args.numbers)
+        return dict(call=room, awaiting_retry=sum("dial" in s for s in legs(db, room)))
+    if op == "answer":
+        return dict(call=answer(db, origin, args.id, args.conference))
+    if op == "decline":
+        decline(db, origin, args.id)
+        return dict(declined=True)
+    room = select_room(db, args)
+    if op == "history":
+        return history(db, room)
+    if op == "sync":
+        return sync(db, room)
+    if op == "send":
+        text = link.read_note()
+        check(args.reply is None or args.reply > 0)
+        with transaction(db):
+            return dict(queued=post(db, room, text, args.reply))
+    if op == "hangup":
+        hangup(db, room)
+        return dict(closed=True)
+    run(db, room, args)
+
+
+def main():
+    os.umask(0o077)
+    args = options()
+    try:
+        with closing(store(args.home)) as db:
+            result = dispatch(db, args)
+            if result is not None:
+                print(json.dumps(result, ensure_ascii=False))
+    except Refused as exc:
+        sys.exit(
+            f"Relay refused operation (HTTP {exc.status}). Check calls before retrying."
+        )
+    except (
+        OSError,
+        sqlite3.Error,
+        ValueError,
+        KeyError,
+        TypeError,
+        OverflowError,
+        http.client.HTTPException,
+        subprocess.SubprocessError,
+        RecursionError,
+    ):
+        sys.exit(
+            "Operation failed. Check calls, --call, relay, permissions and input. "
+            "Group calls require answer ID --conference. No secrets logged."
+        )
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,371 @@
+"""Exercise independent mailboxes against the real Node relay without sockets."""
+
+from argparse import Namespace
+from importlib.util import find_spec
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+if find_spec("cryptography") is None:
+    raise unittest.SkipTest("Optional cryptography dependency missing")
+
+import link
+import peer
+import peer_wire as wire
+
+
+NODE = shutil.which("node")
+SHIM = Path(__file__).resolve().parents[1] / "relay" / "stdio.mjs"
+ORIGIN = "https://relay.invalid"
+
+
+def post(db, room, text, parent=None):
+    with peer.transaction(db):
+        return peer.post(db, room, text, parent)
+
+
+def messages(db, room):
+    return db.execute(
+        "SELECT id,body,reply_to FROM messages WHERE room=? ORDER BY id", (room,)
+    ).fetchall()
+
+
+class CallTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if NODE:
+            version = subprocess.check_output(
+                [NODE, "--version"], text=True, timeout=10, env={}
+            )
+            if tuple(map(int, version.lstrip("v").split(".")[:2])) >= (22, 16):
+                return
+        raise unittest.SkipTest("Optional relay integration needs Node >= 22.16")
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.issuer = wire.new_token()
+        self.relay = subprocess.Popen(
+            [
+                NODE,
+                "--no-warnings",
+                SHIM,
+                self.root / "relay.db",
+                wire.digest(self.issuer),
+            ],
+            cwd=self.root,
+            env={},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        self.addCleanup(self.stop_relay)
+        self.drop = None
+        transport = patch.object(peer, "request", self.request)
+        transport.start()
+        self.addCleanup(transport.stop)
+        self.a, self.b, self.c = (self.phone(name) for name in ("a", "b", "c"))
+        self.path = self.root / "invite"
+
+    def stop_relay(self):
+        try:
+            self.relay.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.relay.kill()
+            self.relay.communicate()
+        self.assertEqual(self.relay.returncode, 0)
+
+    def request(self, origin, op, token, data):
+        self.assertEqual(origin, ORIGIN)
+        if self.drop == (op, "before"):
+            self.drop = None
+            raise TimeoutError("Request lost")
+        line = json.dumps(dict(op=op, token=token, data=data))
+        self.relay.stdin.write(line + "\n")
+        self.relay.stdin.flush()
+        response = json.loads(self.relay.stdout.readline())
+        if response["status"] != 200:
+            raise peer.Refused(response["status"])
+        if self.drop == (op, "after"):
+            self.drop = None
+            raise TimeoutError("Response lost")
+        return response["body"]
+
+    def phone(self, name):
+        db = peer.store(self.root / name)
+        self.addCleanup(db.close)
+        return db
+
+    def connect(self):
+        room = peer.invite(self.a, ORIGIN, self.issuer, self.path)
+        guest = peer.accept(self.b, ORIGIN, self.path.read_text().strip())
+        self.assertEqual(peer.sync(self.a, room)["connected"], 1)
+        return room, guest
+
+    def test_offline_delivery_and_reply_mapping_across_local_ids(self):
+        # Advance only A's local sequence. An ID copied across the relay would
+        # now attach the first reply to an unrelated room.
+        other = peer.invite(self.a, ORIGIN, self.issuer, self.root / "other")
+        post(self.a, other, "Never forward this")
+        room, guest = self.connect()
+        self.b.close()
+        original = post(self.a, room, "进度如何？")
+        self.assertEqual(peer.sync(self.a, room)["sent"], 1)
+        self.assertEqual(link.recipients(self.a, original), {"friend": "pending"})
+
+        self.b = self.phone("b")
+        self.assertEqual(peer.sync(self.b, guest)["received"], 1)
+        [(local, text, parent)] = messages(self.b, guest)
+        self.assertNotEqual(local, original)
+        self.assertEqual((text, parent), ("进度如何？", None))
+        peer.sync(self.a, room)
+        self.assertEqual(link.recipients(self.a, original), {"friend": "acknowledged"})
+
+        reply = post(self.b, guest, "已完成", local)
+        peer.sync(self.b, guest)
+        peer.sync(self.a, room)
+        _, (answer, text, parent) = messages(self.a, room)
+        self.assertEqual((text, parent), ("已完成", original))
+        status = link.handle(
+            self.a,
+            Namespace(action="status", role="me", room=room, id=original, details=True),
+        )
+        self.assertEqual(status["recipients"], {"friend": "answered"})
+        self.assertEqual(status["reply_ids"], {"friend": [answer]})
+        post(self.a, room, "收到", answer)
+        peer.sync(self.a, room)
+        peer.sync(self.b, guest)
+        self.assertEqual(messages(self.b, guest)[-1][1:], ("收到", reply))
+
+    def test_invite_is_single_use_and_unauthorized_requests_are_denied(self):
+        room = peer.invite(self.a, ORIGIN, self.issuer, self.path)
+        url = self.path.read_text().strip()
+        self.assertEqual(peer.sync(self.a, room)["waiting"], 1)
+        with self.assertRaisesRegex(ValueError, "Unexpected relay"):
+            peer.accept(self.b, "https://other.invalid", url)
+        guest = peer.accept(self.b, ORIGIN, url)
+        with self.assertRaisesRegex(peer.Refused, "409"):
+            peer.accept(self.c, ORIGIN, url)
+        [state] = peer.legs(self.a, room)
+        for op in ("status", "pull", "revoke"):
+            with self.assertRaisesRegex(peer.Refused, "403"):
+                peer.api(dict(state, token=wire.new_token()), op)
+        with self.assertRaisesRegex(peer.Refused, "403"):
+            peer.register(self.c, ORIGIN, wire.new_token())
+        self.assertEqual(peer.sync(self.b, guest)["connected"], 1)
+
+    def test_retry_after_lost_create_and_accept_reuses_the_same_invite(self):
+        self.drop = ("create", "after")
+        with self.assertRaises(TimeoutError):
+            peer.invite(self.a, ORIGIN, self.issuer, self.path)
+        self.assertFalse(self.path.exists())
+        self.a.close()
+        self.a = self.phone("a")
+        [(room,)] = self.a.execute("SELECT room FROM phone.legs").fetchall()
+        peer.publish(self.a, room, self.issuer, self.path)
+        url = self.path.read_text().strip()
+        self.drop = ("accept", "after")
+        with self.assertRaises(TimeoutError):
+            peer.accept(self.b, ORIGIN, url)
+        self.b.close()
+        self.b = self.phone("b")
+        [(guest,)] = self.b.execute("SELECT room FROM phone.legs").fetchall()
+        self.assertEqual(peer.accept(self.b, ORIGIN, url), guest)
+        self.assertEqual(peer.sync(self.b, guest)["connected"], 1)
+        self.assertFalse("pending" in peer.legs(self.b, guest)[0])
+        self.assertEqual(peer.sync(self.a, room)["connected"], 1)
+
+    def test_lost_send_and_ack_replay_without_duplicate_mail_or_receipts(self):
+        room, guest = self.connect()
+        original = post(self.a, room, "Only once")
+        self.drop = ("send", "after")
+        with self.assertRaises(TimeoutError):
+            peer.sync(self.a, room)
+        self.a.close()
+        # Lose the first ACK before the relay commits and the second response
+        # after it commits. Each restart must preserve the same local delivery.
+        for stage in ("before", "after"):
+            self.drop = ("ack", stage)
+            with self.assertRaises(TimeoutError):
+                peer.sync(self.b, guest)
+            self.b.close()
+            self.b = self.phone("b")
+            self.assertEqual(len(messages(self.b, guest)), 1)
+        self.assertEqual(peer.sync(self.b, guest)["sent"], 1)
+        self.a = self.phone("a")
+        retried = peer.sync(self.a, room)
+        self.assertEqual((retried["received"], retried["sent"]), (1, 1))
+        self.assertEqual(link.recipients(self.a, original), {"friend": "acknowledged"})
+        self.assertEqual(peer.sync(self.b, guest)["received"], 0)
+        self.assertEqual(peer.sync(self.a, room)["sent"], 0)
+        self.assertEqual(len(messages(self.b, guest)), 1)
+
+    def test_registered_number_decline_redial_and_hangup(self):
+        room, guest = self.connect()
+        a = peer.register(self.a, ORIGIN, room=room)
+        b = peer.register(self.b, ORIGIN, room=guest)
+        self.assertEqual(peer.register(self.b, ORIGIN), b)
+        self.assertNotEqual(a, b)
+        with self.assertRaises(ValueError):
+            peer.dial(self.a, ORIGIN, [a])
+        call = peer.dial(self.a, ORIGIN, [b])
+        [(ring, _)] = peer.incoming(self.b, ORIGIN)
+        self.assertEqual((ring["number"], ring["conference"]), (a, False))
+        with self.assertRaisesRegex(peer.Refused, "403"):
+            peer.decline(self.a, ORIGIN, ring["id"])
+        peer.decline(self.b, ORIGIN, ring["id"])
+        self.assertEqual(list(peer.incoming(self.b, ORIGIN)), [])
+        self.assertEqual(peer.sync(self.a, call)["closed"], 1)
+
+        call = peer.dial(self.a, ORIGIN, [b])
+        [(second, _)] = peer.incoming(self.b, ORIGIN)
+        self.assertNotEqual(ring["id"], second["id"])
+        answered = peer.answer(self.b, ORIGIN, second["id"])
+        post(self.a, call, "Hello again")
+        peer.sync(self.a, call)
+        peer.sync(self.b, answered)
+        self.assertEqual(messages(self.b, answered)[0][1], "Hello again")
+        peer.hangup(self.b, answered)
+        self.assertEqual(peer.sync(self.a, call)["closed"], 1)
+        self.assertEqual(peer.legs(self.a, call), [])
+        self.assertEqual(peer.legs(self.b, answered), [])
+        self.assertEqual(peer.sync(self.a, room)["connected"], 1)
+
+    def test_lost_dial_response_does_not_ring_twice(self):
+        peer.register(self.a, ORIGIN, self.issuer)
+        b = peer.register(self.b, ORIGIN, self.issuer)
+        self.drop = ("dial", "after")
+        room = peer.dial(self.a, ORIGIN, [b])
+        self.assertIsNone(self.drop)
+        [(ring, _)] = peer.incoming(self.b, ORIGIN)
+        self.a.close()
+        self.a = self.phone("a")
+        self.assertEqual(peer.sync(self.a, room)["waiting"], 1)
+        self.assertEqual([r for r, _ in peer.incoming(self.b, ORIGIN)], [ring])
+        peer.answer(self.b, ORIGIN, ring["id"])
+        self.assertEqual(peer.sync(self.a, room)["connected"], 1)
+        self.assertEqual(list(peer.incoming(self.b, ORIGIN)), [])
+
+    def test_conference_needs_opt_in_and_forwards_only_passive_observations(self):
+        a, b, c = (
+            peer.register(db, ORIGIN, self.issuer) for db in (self.a, self.b, self.c)
+        )
+        host = peer.dial(self.a, ORIGIN, [b, c])
+        rooms = []
+        for db in (self.b, self.c):
+            [(ring, _)] = peer.incoming(db, ORIGIN)
+            self.assertEqual((ring["number"], ring["conference"]), (a, True))
+            with self.assertRaisesRegex(ValueError, "conference"):
+                peer.answer(db, ORIGIN, ring["id"])
+            rooms.append(peer.answer(db, ORIGIN, ring["id"], conference=True))
+        left, right = rooms
+        question = post(self.a, host, "Any updates?")
+        self.assertEqual(peer.sync(self.a, host)["sent"], 2)
+        peer.sync(self.b, left)
+        peer.sync(self.c, right)
+        [(local, _, _)] = messages(self.b, left)
+        post(self.b, left, "Ready", local)
+        peer.sync(self.b, left)
+        # The destination leg can sort before or after the source leg.
+        peer.sync(self.a, host)
+        peer.sync(self.a, host)
+        self.assertEqual(peer.sync(self.c, right)["sent"], 0)
+        self.assertEqual(
+            link.recipients(self.a, question),
+            {"n" + b: "answered", "n" + c: "acknowledged"},
+        )
+        self.assertEqual(len(messages(self.c, right)), 1)
+        self.assertEqual(
+            self.c.execute(
+                "SELECT seat,body FROM phone.views WHERE room=?", (right,)
+            ).fetchall(),
+            [(sorted([b, c]).index(b) + 1, "Ready")],
+        )
+        self.assertEqual(
+            self.b.execute("SELECT count(*) FROM phone.views").fetchone(), (0,)
+        )
+
+    def test_automatic_replies_require_opt_in_and_stop_after_three_rounds(self):
+        room, guest = self.connect()
+        self.assertEqual(peer.automate(self.a, room), 0)
+        self.assertEqual(messages(self.a, room), [])
+        for _ in range(5):
+            for db, local in ((self.a, room), (self.b, guest)):
+                peer.sync(db, local)
+                peer.automate(db, local, demo=True)
+                peer.sync(db, local)
+        for db, local in ((self.a, room), (self.b, guest)):
+            result = messages(db, local)
+            self.assertEqual(tuple(text for _, text, _ in result), peer.DEMO)
+            self.assertEqual([r[2] for r in result], [None, 1, 2, 3, 4, 5])
+        post(self.a, room, "Other text is never a demo trigger")
+        peer.sync(self.a, room)
+        peer.sync(self.b, guest)
+        self.assertEqual(peer.automate(self.b, guest, demo=True), 0)
+        self.assertEqual(len(messages(self.b, guest)), 7)
+
+    def test_agent_receives_only_its_thread_with_a_durable_budget(self):
+        room, guest = self.connect()
+        post(self.a, room, "hello")
+        post(self.a, room, "different thread")
+        peer.sync(self.a, room)
+        peer.sync(self.b, guest)
+        with patch.object(peer, "respond", return_value="hello back") as run:
+            self.assertEqual(peer.automate(self.b, guest, agent="test", limit=1), 1)
+            run.assert_called_once_with("test", [{"source": "peer", "text": "hello"}])
+            self.b.close()
+            self.b = self.phone("b")
+            self.assertEqual(peer.automate(self.b, guest, agent="test", limit=1), 0)
+            self.assertEqual(run.call_count, 1)
+        self.assertEqual(messages(self.b, guest)[-1][2], 1)
+
+    def test_bad_envelope_cannot_trigger_auto_reply_or_block_next_message(self):
+        room, guest = self.connect()
+        [s] = peer.legs(self.a, room)
+        wid = wire.new_id()
+        encoded = wire.seal(s, wid, {"kind": "message", "text": "bad", "parent": 123})
+        peer.api(s, "send", id=wid, box=encoded)
+        post(self.a, room, "valid")
+        peer.sync(self.a, room)
+        peer.sync(self.b, guest)
+        self.assertEqual(peer.history(self.b, guest)["quarantined"], 1)
+        self.assertEqual(messages(self.b, guest), [(1, "valid", None)])
+        self.assertEqual(peer.sync(self.a, room)["received"], 1)
+
+    def test_one_offline_leg_does_not_block_other_participants(self):
+        peer.register(self.a, ORIGIN, self.issuer)
+        b = peer.register(self.b, ORIGIN, self.issuer)
+        c = peer.register(self.c, ORIGIN, self.issuer)
+        room = peer.dial(self.a, ORIGIN, [b, c])
+        for db in (self.b, self.c):
+            [(ring, _)] = peer.incoming(db, ORIGIN)
+            peer.answer(db, ORIGIN, ring["id"], conference=True)
+        post(self.a, room, "hello")
+        self.drop = ("status", "before")
+        stats = peer.sync(self.a, room)
+        self.assertEqual((stats["failed"], stats["sent"]), (1, 1))
+        self.assertEqual(peer.sync(self.a, room)["sent"], 1)
+        self.drop = ("revoke", "before")
+        with self.assertRaises(TimeoutError):
+            peer.hangup(self.a, room)
+        self.assertEqual(len(peer.legs(self.a, room)), 1)
+        peer.hangup(self.a, room)
+        self.assertEqual(peer.legs(self.a, room), [])
+
+    def test_worker_and_invitation_page(self):
+        result = subprocess.run(
+            [NODE, "--test", "test.mjs", "page.test.mjs"],
+            cwd=SHIM.parent,
+            env={},
+            capture_output=True,
+            timeout=45,
+        )
+        self.assertEqual(
+            result.returncode, 0, result.stdout[-2000:] + result.stderr[-2000:]
+        )
