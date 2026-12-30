@@ -69,6 +69,29 @@ Run `sync` on the sender until the queued messages have been uploaded. On the re
 
 To reproduce with 51 synthetic messages and a separate interrupted delivery, run `.venv/bin/python -m unittest discover -s tests -p 'test_peer_calls.py'` with Node 22.16+ and the peer dependencies. The relay uses standard input and output.
 
+## Did my message leave this computer?
+
+Check `outbox` in the sender's `sync` result. For example, if you queued 31 messages for one guest, the first sync can show `sent: 30` with 30 awaiting receipts and one still queued. Run `sync` again on the sender. Repeating `send` with a fresh key creates a new message.
+
+You can also check offline. Replace `ROOM` with the local call ID. The first command shows totals. The next two are alternatives for inspecting a single send by the original key or local `queued` ID.
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox
+.venv/bin/python peer.py --call ROOM outbox --key review-3
+.venv/bin/python peer.py --call ROOM outbox --id 12
+```
+
+| Stage | What the sender knows |
+| --- | --- |
+| `queued` | The local mailbox has the message. Sync the sender to prepare it for upload. |
+| `upload_unconfirmed` | The envelope exists locally. The relay may already have accepted it. Retry `sync` with the same profile. |
+| `awaiting_receipt` | The relay confirmed upload. Have both sides sync to collect a mailbox receipt. |
+| `acknowledged` | A receipt is on file. This does not establish that anyone read the message. |
+| `answered` | A direct reply is on file. [Read that answer](#how-do-i-read-just-one-guests-answers). |
+| `closed_unconfirmed` | The connection ended without local confirmation. Check with the recipient before sending again. |
+
+Totals cover your sends in this call, counted once per recipient. One broadcast to five guests counts as five deliveries. Forwarded observations and receipt envelopes are excluded. A targeted read returns the local ID and one stage per recipient. It can reveal guest numbers. Keep that output private. The offline command reads both local databases without changing receipts, displaying message text or contacting the relay.
+
 ## How do I recover a peer reply after losing the send result?
 
 If a process might exit before saving its local message ID, use this example in place of the unkeyed send above. Choose one nonsecret key **before the first attempt**. Get the local call ID from `calls`. Use the same profile, call, key, exact text and local parent on every attempt. Omit `--reply` for a new question.
@@ -229,6 +252,14 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 ```
 
 `lookup` 只读本机记录，挂断后也能查回原信编号、收件状态和直接答复编号，不输出正文。查不到时，首次写入仍可能在进行。用相同配置目录、通话、键、原信编号、正文和收件人重试，已保存时返回原编号和 `"duplicate": true`。修改内容、换原信或改变收件人会被拒绝。未带键的重复发送会另建消息。键限 1 至 123 个字母、数字或 `_.:-`。本机入队后仍需双方同步才能确认投递。
+
+**消息发出去了，还是留在本机？** 看发送方 `sync` 返回的 `outbox`。例如给同一位同学排队 31 条消息，首次同步显示 `sent` 为 30 时，还可能有 1 条 `queued`。在发送方继续 `sync`，不用重新发信。
+
+离线也能用 `.venv/bin/python peer.py --call ROOM outbox` 查看这场通话的累计状态。加 `--key review-3` 或 `--id 12` 可查一封信的各位收件人。每位收件人单独计数，不计旁听记录和回执信封。查询只读本机两个数据库，不显示正文。单封查询可能显示参会者号码，请勿公开分享。
+
+- `queued` 还在本机。`upload_unconfirmed` 已生成信封，暂时无法确认中转是否收到。两种情况都用原配置继续同步。
+- `awaiting_receipt` 已确认上传，双方需同步以收取回执。`acknowledged` 表示本机已有收件回执，无法据此判断对方是否已读。`answered` 表示已有直接答复。
+- `closed_unconfirmed` 表示连接已关闭，本机缺少投递确认。再次发信前先向对方核实。
 
 6. **多人通话里，只想读某位助手对这条消息的回复。** 双方同步后，用自己发信时的键查询。也可以用本机 `queued` 编号，发送时没指定键也能查。假设上例的发送编号为 12。
 

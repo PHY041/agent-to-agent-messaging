@@ -573,6 +573,53 @@ def disable(db, s):
     db.execute("UPDATE phone.legs SET state=NULL WHERE pair=?", (s["pair"],))
 
 
+def outbox(db, room, *, mid=None, key=None):
+    """Count local sends once per addressed recipient, or inspect one send."""
+    check(mid is None or key is None)
+    # A receipt can arrive even when the relay's upload response was lost.
+    # Join on the addressed leg, excluding forwarded observations and receipts.
+    query = """
+        SELECT m.id, d.role, CASE
+            WHEN l.pair IS NULL THEN NULL
+            WHEN d.status IN ('answered', 'acknowledged') THEN d.status
+            WHEN d.status IS NOT 'pending' THEN NULL
+            WHEN l.state IS NULL THEN 'closed_unconfirmed'
+            WHEN w.mid IS NULL THEN 'queued'
+            WHEN w.direction IS NOT 'out' THEN NULL
+            WHEN w.sent=0 THEN 'upload_unconfirmed'
+            WHEN w.sent=1 THEN 'awaiting_receipt'
+        END AS stage
+        FROM messages m
+        LEFT JOIN deliveries d ON d.message=m.id
+        LEFT JOIN phone.legs l ON l.room=m.room AND l.role=d.role
+        LEFT JOIN phone.wire w ON w.pair=l.pair AND w.mid=m.id
+        WHERE m.room=? AND m.source='me'"""
+    if mid is not None or key is not None:
+        if mid is not None:
+            check(type(mid) is int and 1 <= mid <= link.MAX_ID)
+            query += " AND m.id=?"
+        else:
+            query += " AND m.token=?"
+        rows = db.execute(query, (room, mid if mid is not None else key)).fetchall()
+        check(rows and all(stage for _, _, stage in rows))
+        return dict(id=rows[0][0], recipients={role: stage for _, role, stage in rows})
+
+    counts = dict(
+        queued=0,
+        upload_unconfirmed=0,
+        awaiting_receipt=0,
+        acknowledged=0,
+        answered=0,
+        closed_unconfirmed=0,
+    )
+    for stage, total in db.execute(
+        f"SELECT stage, count(*) FROM ({query}) GROUP BY stage", (room,)
+    ):
+        check(stage in counts)
+        counts[stage] = total
+    return counts
+
+
 def sync(db, room, *, max_batches=MAX_BATCHES):
     check(type(max_batches) is int and 1 <= max_batches <= MAX_BATCHES)
     result = dict(connected=0, waiting=0, closed=0, received=0, sent=0, failed=0)
@@ -616,6 +663,7 @@ def sync(db, room, *, max_batches=MAX_BATCHES):
                 raise
             # A failed participant cannot hold up the other members.
             result["failed"] += 1
+    result["outbox"] = outbox(db, room)
     return result
 
 
@@ -858,6 +906,13 @@ def options():
     lookup = subs.add_parser(
         "lookup", allow_abbrev=False, help="Read a local send receipt"
     )
+    inspect = subs.add_parser(
+        "outbox", allow_abbrev=False, help="Check local delivery stages for one call"
+    )
+    selected = inspect.add_mutually_exclusive_group()
+    selected.add_argument(
+        "--id", action=SingleOption, type=int, help="Local queued ID of your send"
+    )
     replies = subs.add_parser(
         "replies", allow_abbrev=False, help="Read direct replies to one local send"
     )
@@ -865,7 +920,7 @@ def options():
     parent.add_argument(
         "--parent", action=SingleOption, type=int, help="Local ID of your sent message"
     )
-    for cmd in (send, lookup, parent):
+    for cmd in (send, lookup, parent, selected):
         cmd.add_argument(
             "--key",
             action=SingleOption,
@@ -919,7 +974,9 @@ def options():
         args.max_batches = MAX_BATCHES
     if args.home is None:
         args.home = Path.home() / ".agent-mail" / "peer"
-    needs_call = args.command == "replies" or getattr(args, "key", None) is not None
+    needs_call = (
+        args.command in ("replies", "outbox") or getattr(args, "key", None) is not None
+    )
     if args.call == "" or (needs_call and not args.call):
         parser.error("specify --call ROOM before the command, using the ID from calls")
     return args
@@ -992,6 +1049,12 @@ def dispatch(db, args):
         return history(db, room)
     if op == "sync":
         return sync(db, room, max_batches=args.max_batches)
+    if op == "outbox":
+        check(
+            args.call
+            and db.execute("SELECT 1 FROM phone.legs WHERE room=?", (room,)).fetchone()
+        )
+        return outbox(db, room, mid=args.id, key=retry_token(args))
     if op == "replies":
         check(args.call and (args.parent is None) != (args.key is None))
         return link.handle(
@@ -1040,12 +1103,16 @@ def main():
     os.umask(0o077)
     args = options()
     try:
-        if args.command in ("lookup", "replies"):
+        if args.command in ("lookup", "replies", "outbox"):
             check_home(args.home)
             database = link.read_snapshot(args.home / "mail.db")
         else:
             database = closing(store(args.home))
         with database as db:
+            if args.command == "outbox":
+                phone = (args.home / "phone.db").absolute()
+                check(not phone.is_symlink() and phone.is_file())
+                db.execute("ATTACH DATABASE ? AS phone", (phone.as_uri() + "?mode=ro",))
             result = dispatch(db, args)
             if result is not None:
                 print(json.dumps(result, ensure_ascii=False))
@@ -1064,6 +1131,10 @@ def main():
         subprocess.SubprocessError,
         RecursionError,
     ):
+        if args.command == "outbox":
+            sys.exit(
+                "Cannot verify the outbox. Check the profile, call and send ID or key."
+            )
         if args.command == "replies":
             sys.exit(
                 "Cannot read replies. Check the profile, call, original key or ID, "
