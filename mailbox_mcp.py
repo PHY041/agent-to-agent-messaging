@@ -6,6 +6,7 @@ from contextlib import suppress
 import json
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 from typing import Annotated, Any
 
@@ -19,6 +20,7 @@ from file_drop import (
     AddressOption,
     CollectionError,
     InvalidAckSelection,
+    InvalidReply,
     mailbox,
     valid_lookup,
 )
@@ -27,8 +29,10 @@ from link import (
     CliError,
     LOOKUP_NOT_FOUND,
     LOOKUP_UNAVAILABLE,
+    MAX_ID,
     check_address,
     name,
+    saved_reply_matches,
 )
 
 
@@ -753,7 +757,9 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         replied to that message. On reply_already_recorded, stop and call
         status with the same message_id and own_replies=true. On
         reply_not_started, check that status before retrying with the
-        original key and text. An identical key retry returns its ID.
+        original key and text. On reply_unconfirmed, look up the key
+        with status and check reply_to before considering a retry.
+        An identical key retry returns its ID.
         """
         validate_note(text, key)
         extra = ("--if-unanswered",) if if_unanswered else ()
@@ -769,6 +775,25 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
                 *extra,
                 body=text,
             )
+            if (
+                isinstance(result, dict)
+                and set(result) == {"id", "duplicate"}
+                and type(result["id"]) is int
+                and message_id < result["id"] <= MAX_ID
+                and type(result["duplicate"]) is bool
+                and saved_reply_matches(
+                    db,
+                    room=room,
+                    role=role,
+                    parent=message_id,
+                    key=key,
+                    text=text,
+                    mid=result["id"],
+                )
+            ):
+                return tool_result(result)
+        except InvalidReply:
+            raise
         except CollectionError as exc:
             if if_unanswered and exc.report["code"] in (
                 "reply_already_recorded",
@@ -776,7 +801,23 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
             ):
                 return tool_result(exc.report, error=True)
             raise
-        return tool_result(result)
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+            sqlite3.Error,
+            RecursionError,
+        ):
+            # The write may have committed even if its confirmation failed.
+            pass
+        return tool_result(
+            {
+                "code": "reply_unconfirmed",
+                "error": "Could not confirm the saved reply.",
+                "hint": "Check status with the original key and verify reply_to. Check the original message_id with own_replies=true before retrying with the same key and text.",
+            },
+            error=True,
+        )
 
     if not writable:
         return app

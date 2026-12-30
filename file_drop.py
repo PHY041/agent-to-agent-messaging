@@ -60,6 +60,20 @@ class InvalidAckSelection(MailboxRejected):
     """An unfiltered acknowledgment selected an unknown or unaddressed ID."""
 
 
+class InvalidReply(MailboxRejected):
+    """The CLI rejected the reply's target or key before writing."""
+
+
+_INVALID_TARGET = (
+    '{"error": "Unknown message in room"}\n',
+    '{"error": "Message was not addressed to this role"}\n',
+)
+_INVALID_REPLY = (
+    *_INVALID_TARGET,
+    '{"error": "Key already used for a different message"}\n',
+)
+
+
 def mailbox(db, *args, body="", env=None, cwd=None):
     result = subprocess.run(
         mailbox_command(db, *args),
@@ -80,26 +94,23 @@ def mailbox(db, *args, body="", env=None, cwd=None):
 
                 if result.stderr == json.dumps(ACK_SELECTION_MISMATCH) + "\n":
                     raise CliError(ACK_SELECTION_MISMATCH)
-            elif result.stderr in (
-                '{"error": "Unknown message in room"}\n',
-                '{"error": "Message was not addressed to this role"}\n',
-            ):
+            elif result.stderr in _INVALID_TARGET:
                 raise InvalidAckSelection(result)
         if result.stderr:
             raise MailboxRejected(result)
+    if args[:1] == ("reply",):
+        if result.returncode == 1 and result.stdout == "":
+            if result.stderr in _INVALID_REPLY:
+                raise InvalidReply(result)
+            if "--if-unanswered" in args:
+                # This script also runs under -I without checkout imports.
+                for code in ("reply_already_recorded", "reply_not_started"):
+                    failure = CollectionError(code)
+                    if result.stderr == json.dumps(failure.report) + "\n":
+                        raise failure
+        if result.stderr:
+            raise MailboxRejected(result)
     if result.returncode:
-        if (
-            args[:1] == ("reply",)
-            and "--if-unanswered" in args
-            and result.returncode == 1
-            and not result.stdout
-        ):
-            # Partial output cannot establish the outcome of a guarded write.
-            # This script also runs under -I without imports from the checkout.
-            for code in ("reply_already_recorded", "reply_not_started"):
-                failure = CollectionError(code)
-                if result.stderr == json.dumps(failure.report) + "\n":
-                    raise failure
         by_key = args[:1] == ("lookup",) or (
             args[:1] == ("inbox",)
             and any(arg.startswith("--replies-to-key=") for arg in args)

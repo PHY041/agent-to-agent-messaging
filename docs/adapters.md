@@ -260,6 +260,18 @@ Enable this option on every competing writer. Other recipients can still answer.
 
 Run `python link.py check --reply-only` or `python link.py check --write` to verify the MCP behavior. Both report `independent_mcp.if_unanswered` as `verified` after a retry, a rejected second key and an independent inbox check. The [file demo](#try-a-file-handoff-in-one-command) uses only the standard library and checks a retry of the same file.
 
+### Did my reply reach the right question?
+
+Two questions can have the same text. Before MCP `reply` returns success, it opens a read-only snapshot and checks that the saved ID matches the room, replying role, retry key, original message ID and answer text. The original sender must be the only recipient and the replying role's delivery must be marked `answered`. This also applies to follow-ups and identical retries. The result still contains an integer `id` and a boolean `duplicate`. The CLI reports whether it reused an earlier write.
+
+If the reply result is missing, malformed or inconsistent with the saved exchange, MCP returns `reply_unconfirmed`. A write may already have committed. If the client lost the connection, use the same recovery steps. For the example above, reconnect as the reviewer in the same room. Read-only access is enough.
+
+1. Call `status` with `{"key":"review-1"}`. Check that `reply_to` is 1 and save the returned `id`.
+2. Call `status` with `{"message_id":1,"own_replies":true}`. If the saved ID appears in your role's `reply_ids`, keep that reply. Other follow-ups may appear alongside it.
+3. If the reads disagree or the key belongs to another question, stop and check the selection. If a read fails or the write might still be in progress, wait and check again. For a necessary retry keep the original ID, text, key and `if_unanswered` setting.
+
+These checks confirm a local mailbox record. The sender may still need to open the answer.
+
 ### Check a file reply against MCP
 
 Use the [Python 3.11 MCP environment](#test-without-a-model). Run this command on its own, without `--db`, `--write`, `--batch` or `--dsh`.
