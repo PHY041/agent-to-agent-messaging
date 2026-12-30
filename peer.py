@@ -650,7 +650,7 @@ def outbox(db, room, *, mid=None, key=None):
     return counts
 
 
-def sync(db, room, *, max_batches=MAX_BATCHES):
+def sync(db, room, *, max_batches=MAX_BATCHES, ready_only=False):
     check(type(max_batches) is int and 1 <= max_batches <= MAX_BATCHES)
     result = dict(
         connected=0,
@@ -672,11 +672,13 @@ def sync(db, room, *, max_batches=MAX_BATCHES):
             try:
                 # The session key is pinned after pairing. Pull already checks
                 # membership, revocation and expiry in the relay transaction.
-                s = (
-                    state
-                    if state["ready"] and "pending" not in state
-                    else activate(db, state)
-                )
+                paired = state["ready"] and "pending" not in state
+                if ready_only and not paired:
+                    # Early cycles must not poll a ringing guest or retry a
+                    # handshake. Keep them waiting until the scheduled poll.
+                    result["waiting"] += 1
+                    continue
+                s = state if paired else activate(db, state)
                 if s["ready"]:
                     if batch == 1 and conference_host(s):
                         destinations.append(s["pair"])
@@ -887,7 +889,7 @@ def run(db, room, args):
         count += 1
         consecutive += 1
         try:
-            stats = sync(db, room, max_batches=max_batches)
+            stats = sync(db, room, max_batches=max_batches, ready_only=consecutive > 1)
             if automate(db, room, demo=args.demo, agent=args.agent, limit=args.limit):
                 # Report the last poll's participant states and backlog hint.
                 # Closed legs drop out of the second poll, so keep those too.
@@ -907,11 +909,16 @@ def run(db, room, args):
             # Only a full last page on one leg qualifies. The next cycle may
             # find nothing, in which case it goes back to the normal delay.
             more_incoming = default_batches and stats.get("more_possible")
+            # A queued host upload may be for someone still ringing. The
+            # forwarding hint only covers guests who have already joined.
+            more_work = stats.get("forwarding_pending") or (
+                not stats["waiting"] and (more_uploads or more_incoming)
+            )
             if (
                 quick_cycles
                 and consecutive < MAX_CONSECUTIVE_CYCLES
-                and (more_uploads or more_incoming or stats.get("forwarding_pending"))
-                and not (stats["waiting"] or stats["failed"] or stats["closed"])
+                and more_work
+                and not (stats["failed"] or stats["closed"])
             ):
                 continue
         except (OSError, http.client.HTTPException, Refused) as exc:

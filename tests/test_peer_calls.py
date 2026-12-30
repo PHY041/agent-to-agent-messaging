@@ -923,6 +923,117 @@ class CallTests(unittest.TestCase):
         peer.answer(self.b, ORIGIN, ring["id"], conference=True)
         self.assertEqual(self.run_uploads(host, 31, 2), ([32, 31], [(1, 5)]))
 
+    def conference_with_ringing_guest(self):
+        late = self.phone("late")
+        peer.register(self.a, ORIGIN, self.issuer)
+        numbers = [
+            peer.register(db, ORIGIN, self.issuer) for db in (self.b, self.c, late)
+        ]
+        host = peer.dial(self.a, ORIGIN, numbers)
+        guests = []
+        for db in (self.b, self.c):
+            [(ring, _)] = peer.incoming(db, ORIGIN)
+            room = peer.answer(db, ORIGIN, ring["id"], conference=True)
+            guests.append((db, room))
+        [(ring, _)] = peer.incoming(late, ORIGIN)
+        self.assertEqual(peer.sync(self.a, host)["waiting"], 1)
+        for i, (db, room) in enumerate(guests):
+            post(db, room, f"turn {i}")
+            peer.sync(db, room)
+        return host, guests, late, ring["id"]
+
+    def test_worker_forwards_while_ringing_without_polling_the_invitee_again(self):
+        host, guests, late, pair = self.conference_with_ringing_guest()
+        calls = []
+
+        def record(origin, op, token, data):
+            if data.get("pair") == pair:
+                calls.append(op)
+            return self.request(origin, op, token, data)
+
+        with patch.object(peer, "request", record):
+            polls, pauses = self.run_worker(self.a, host, 2)
+        self.assertEqual(pauses, [])
+        self.assertEqual(calls, ["status"])
+        self.assertEqual([p["waiting"] for p in polls], [1, 1])
+        self.assertEqual([p["connected"] for p in polls], [2, 2])
+        self.assertEqual([p["sent"] for p in polls], [3, 1])
+        self.assertTrue(polls[0]["forwarding_pending"])
+        self.assertFalse(polls[1].get("forwarding_pending"))
+        for i, (db, room) in enumerate(guests):
+            peer.sync(db, room)
+            [view] = peer.history(db, room)["observations"]
+            self.assertEqual(view["text"], f"turn {1 - i}")
+            self.assertEqual(len(messages(db, room)), 1)
+        with self.assertRaisesRegex(ValueError, "conference"):
+            peer.answer(late, ORIGIN, pair)
+        room = peer.answer(late, ORIGIN, pair, conference=True)
+        self.assertEqual(peer.sync(self.a, host)["sent"], 2)
+        self.assertEqual(peer.sync(late, room)["received"], 2)
+        self.assertEqual(peer.sync(late, room)["received"], 0)
+        self.assertEqual(messages(late, room), [])
+
+    def test_worker_checks_a_new_acceptance_after_the_next_scheduled_pause(self):
+        host, _, late, pair = self.conference_with_ringing_guest()
+        accepted = []
+        calls = []
+
+        def accept_after_status(origin, op, token, data):
+            response = self.request(origin, op, token, data)
+            if data.get("pair") == pair:
+                calls.append(op)
+                if op == "status" and not accepted:
+                    with patch.object(peer, "request", self.request):
+                        accepted.append(
+                            peer.answer(late, ORIGIN, pair, conference=True)
+                        )
+            return response
+
+        with patch.object(peer, "request", accept_after_status):
+            polls, pauses = self.run_worker(self.a, host, 3)
+        self.assertEqual(pauses, [(2, 5)])
+        self.assertEqual([p["waiting"] for p in polls], [1, 1, 0])
+        self.assertEqual(calls, ["status", "status", "pull", "send", "send"])
+        self.assertEqual(peer.sync(late, accepted[0])["received"], 2)
+
+    def test_worker_waits_after_a_failed_forward_while_ringing(self):
+        host, _, _, pair = self.conference_with_ringing_guest()
+        checks = []
+        sends = 0
+
+        def rate_limit(origin, op, token, data):
+            nonlocal sends
+            if data.get("pair") == pair:
+                checks.append(op)
+            if op == "send":
+                sends += 1
+                if sends == 4:
+                    raise peer.Refused(429)
+            return self.request(origin, op, token, data)
+
+        with patch.object(peer, "request", rate_limit):
+            polls, pauses = self.run_worker(self.a, host, 3)
+        self.assertEqual(pauses, [(2, 5)])
+        self.assertEqual(checks, ["status", "status"])
+        self.assertEqual([p["failed"] for p in polls], [0, 1, 0])
+        self.assertTrue(polls[1]["forwarding_pending"])
+        self.assertFalse(polls[2].get("forwarding_pending"))
+
+    def test_worker_fixed_interval_still_polls_the_ringing_guest(self):
+        host, _, _, pair = self.conference_with_ringing_guest()
+        with patch.object(peer, "request", wraps=self.request) as request:
+            polls, pauses = self.run_worker(self.a, host, 2, "--fixed-interval")
+        self.assertEqual(pauses, [(1, 5)])
+        self.assertEqual([p["waiting"] for p in polls], [1, 1])
+        self.assertEqual(
+            [
+                c.args[1]
+                for c in request.call_args_list
+                if c.args[3].get("pair") == pair
+            ],
+            ["status", "status"],
+        )
+
     def test_worker_waits_if_another_process_confirmed_the_same_batch(self):
         room, guest = self.connect()
         other = self.phone("a")
