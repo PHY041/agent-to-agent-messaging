@@ -1,7 +1,7 @@
 """Exercise independent mailboxes against the real Node relay without sockets."""
 
 from argparse import Namespace
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 import io
 import json
@@ -519,9 +519,10 @@ class CallTests(unittest.TestCase):
         [(local, _, _)] = messages(self.b, left)
         post(self.b, left, "Ready", local)
         peer.sync(self.b, left)
-        # The destination leg can sort before or after the source leg.
-        peer.sync(self.a, host)
-        peer.sync(self.a, host)
+        # Neither the receipt nor the forwarded observation is a local send.
+        polls = [peer.sync(self.a, host) for _ in range(2)]
+        self.assertEqual(sum(p["sent"] for p in polls), 2)
+        self.assertEqual(sum(p["uploaded_messages"] for p in polls), 0)
         self.assertEqual(peer.sync(self.c, right)["sent"], 0)
         self.assertEqual(
             link.recipients(self.a, question),
@@ -621,8 +622,142 @@ class CallTests(unittest.TestCase):
         stats = peer.sync(self.a, room)
         # Thirty drafts and eleven receipts. The last draft waits for another sync.
         self.assertEqual((stats["received"], stats["sent"]), (11, 41))
+        self.assertEqual(stats["uploaded_messages"], 30)
         self.assertEqual(peer.sync(self.b, guest)["received"], 41)
         self.assertEqual(peer.sync(self.a, room)["sent"], 1)
+
+    def run_uploads(self, room, count, cycles, *flags):
+        with peer.transaction(self.a):
+            for i in range(count):
+                peer.post(self.a, room, f"note {i}")
+        argv = ["peer.py", "--call", room, "run", "--cycles", str(cycles), *flags]
+        output = io.StringIO()
+        pauses = []
+
+        def record_pause(seconds):
+            pauses.append((len(output.getvalue().splitlines()), seconds))
+
+        with (
+            patch("sys.argv", argv),
+            patch.object(peer.time, "sleep", record_pause),
+            redirect_stdout(output),
+        ):
+            peer.dispatch(self.a, peer.options())
+        queued = [
+            json.loads(line)["outbox"]["queued"]
+            for line in output.getvalue().splitlines()
+        ]
+        return queued, pauses
+
+    def test_worker_uploads_three_batches_without_sleep_and_delivers_once(self):
+        room, guest = self.connect()
+        self.assertEqual(self.run_uploads(room, 61, 3), ([31, 1, 0], []))
+        for db, call in ((self.b, guest), (self.a, room)):
+            self.assertEqual(peer.sync(db, call)["received"], 60)
+            self.assertEqual(peer.sync(db, call)["received"], 1)
+            self.assertEqual(peer.sync(db, call)["received"], 0)
+        self.assertEqual(
+            [m[1] for m in messages(self.b, guest)], [f"note {i}" for i in range(61)]
+        )
+        self.assertEqual(peer.outbox(self.a, room)["acknowledged"], 61)
+
+    def test_worker_pauses_after_three_consecutive_uploads(self):
+        room, _ = self.connect()
+        self.assertEqual(self.run_uploads(room, 91, 4), ([61, 31, 1, 0], [(3, 5)]))
+
+    def test_worker_keeps_cycle_limit_with_uploads_still_queued(self):
+        room, _ = self.connect()
+        self.assertEqual(self.run_uploads(room, 61, 2), ([31, 1], []))
+        self.assertEqual(peer.outbox(self.a, room)["queued"], 1)
+
+    def test_worker_fixed_interval_waits_between_uploads(self):
+        room, _ = self.connect()
+        result = self.run_uploads(room, 61, 3, "--fixed-interval", "--interval", "7")
+        self.assertEqual(result, ([31, 1, 0], [(1, 7), (2, 7)]))
+
+    def test_worker_waits_when_only_receipts_are_outstanding(self):
+        room, _ = self.connect()
+        self.assertEqual(self.run_uploads(room, 30, 2), ([0], [(1, 5)]))
+
+    def test_worker_keeps_automatic_modes_at_the_configured_interval(self):
+        room, _ = self.connect()
+        for mode in (("--demo",), ("--agent", "unused")):
+            with self.subTest(mode=mode), patch.object(peer, "respond") as respond:
+                self.assertEqual(
+                    self.run_uploads(room, 31, 2, *mode), ([1, 0], [(1, 5)])
+                )
+                respond.assert_not_called()
+
+    def test_worker_waits_after_a_partial_conference_failure(self):
+        host, *_ = self.conference()
+        self.drop = ("pull", "before")
+        self.assertEqual(self.run_uploads(host, 31, 2), ([32, 1], [(1, 5)]))
+
+    def test_worker_waits_while_a_guest_is_still_ringing(self):
+        peer.register(self.a, ORIGIN, self.issuer)
+        guests = [peer.register(db, ORIGIN, self.issuer) for db in (self.b, self.c)]
+        host = peer.dial(self.a, ORIGIN, guests)
+        [(ring, _)] = peer.incoming(self.b, ORIGIN)
+        peer.answer(self.b, ORIGIN, ring["id"], conference=True)
+        self.assertEqual(self.run_uploads(host, 31, 2), ([32, 31], [(1, 5)]))
+
+    def test_worker_waits_if_another_process_confirmed_the_same_batch(self):
+        room, guest = self.connect()
+        other = self.phone("a")
+        confirmations = []
+
+        def race(origin, op, token, data):
+            response = self.request(origin, op, token, data)
+            if op == "send" and not confirmations:
+                # Finish a second sync before the first saves its response.
+                with patch.object(peer, "request", self.request):
+                    confirmations.append(peer.sync(other, room)["uploaded_messages"])
+            return response
+
+        with patch.object(peer, "request", race):
+            self.assertEqual(self.run_uploads(room, 61, 2), ([1, 0], [(1, 5)]))
+        self.assertEqual(confirmations, [40])
+        peer.sync(self.b, guest)
+        peer.sync(self.b, guest)
+        self.assertEqual(len(messages(self.b, guest)), 61)
+
+    def test_conference_counts_confirmed_uploads_before_a_timeout(self):
+        host, *_ = self.conference()
+        for i in range(2):
+            post(self.a, host, f"note {i}")
+        sends = 0
+
+        def interrupted(origin, op, token, data):
+            nonlocal sends
+            if op == "send":
+                sends += 1
+                if sends == 2:
+                    raise TimeoutError()
+            return self.request(origin, op, token, data)
+
+        with patch.object(peer, "request", interrupted):
+            stats = peer.sync(self.a, host)
+        self.assertEqual((stats["failed"], stats["connected"]), (1, 1))
+        self.assertEqual((stats["sent"], stats["uploaded_messages"]), (3, 3))
+        self.assertEqual(stats["outbox"]["upload_unconfirmed"], 1)
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 1)
+
+    def test_worker_rate_limit_after_progress_still_backs_off(self):
+        room, guest = self.connect()
+        sends = 0
+
+        def limited(origin, op, token, data):
+            nonlocal sends
+            if op == "send":
+                sends += 1
+                if sends == 31:
+                    raise peer.Refused(429)
+            return self.request(origin, op, token, data)
+
+        with patch.object(peer, "request", limited), redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_uploads(room, 31, 3), ([1, 0], [(1, 10)]))
+        self.assertEqual(peer.sync(self.b, guest)["received"], 31)
+        self.assertEqual(peer.sync(self.b, guest)["received"], 0)
 
     def test_worker_respects_batch_limit_and_keeps_auto_replies_off(self):
         room, guest = self.connect()
@@ -662,6 +797,7 @@ class CallTests(unittest.TestCase):
             peer.dispatch(self.b, peer.options())
         stats = json.loads(output.getvalue())
         self.assertEqual((stats["received"], stats["sent"]), (11, 12))
+        self.assertEqual(stats["uploaded_messages"], 1)
         self.assertFalse(stats.get("more_possible"))
         self.assertEqual(stats["outbox"]["awaiting_receipt"], 1)
         self.assertEqual(sum(stats["outbox"].values()), 1)

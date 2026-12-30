@@ -24,6 +24,7 @@ DEFAULT = "https://canlah-agent-mail.phy041.chatgpt.site"
 LIMIT = 12
 PULL_SIZE = 10  # relay/worker.mjs returns at most this many envelopes per pull.
 MAX_BATCHES = 6
+MAX_CONSECUTIVE_CYCLES = 3
 
 
 class Refused(ValueError):
@@ -528,7 +529,8 @@ def received(db, room, s, item):
     )
 
 
-def exchange(db, room, s, items, *, catch_up=False):
+def exchange(db, room, s, items, stats, *, catch_up=False):
+    """Keep progress from completed envelopes if a later request fails."""
     check(isinstance(items, list) and len(items) <= PULL_SIZE)
     for item in items:
         try:
@@ -549,24 +551,32 @@ def exchange(db, room, s, items, *, catch_up=False):
                 )
         # A crash or lost response here replays the same wire ID safely.
         ok(api(s, "ack", id=item["id"]))
+        stats["received"] += 1
     if not catch_up:
         with transaction(db):
             outbound(db, room, s)
     # Only receipts have no local message ID. Extra pulls may flush those,
     # but must not expand the outbound budget for messages or observations.
     rows = db.execute(
-        """SELECT wid,box FROM phone.wire
-        WHERE pair=? AND direction='out' AND sent=0 AND (?=0 OR mid IS NULL)
-        ORDER BY rowid LIMIT ?""",
-        (s["pair"], catch_up, PULL_SIZE if catch_up else 40),
+        """SELECT w.wid, w.box, EXISTS (
+            SELECT 1 FROM messages m
+            WHERE m.id=w.mid AND m.room=? AND m.source='me')
+        FROM phone.wire w
+        WHERE w.pair=? AND w.direction='out' AND w.sent=0 AND (?=0 OR w.mid IS NULL)
+        ORDER BY w.rowid LIMIT ?""",
+        (room, s["pair"], catch_up, PULL_SIZE if catch_up else 40),
     ).fetchall()
-    for wid, box in rows:
+    for wid, box, local_send in rows:
         ok(api(s, "send", id=wid, box=box))
-        db.execute(
-            "UPDATE phone.wire SET sent=1,box=NULL WHERE pair=? AND wid=?",
+        stats["sent"] += 1
+        changed = db.execute(
+            "UPDATE phone.wire SET sent=1,box=NULL WHERE pair=? AND wid=? AND sent=0",
             (s["pair"], wid),
-        )
-    return len(items), len(rows)
+        ).rowcount
+        # Only a newly confirmed local send can advance the worker early.
+        # Receipts, forwarded observations and concurrent retries do not count.
+        if local_send:
+            stats["uploaded_messages"] += changed
 
 
 def disable(db, s):
@@ -622,7 +632,15 @@ def outbox(db, room, *, mid=None, key=None):
 
 def sync(db, room, *, max_batches=MAX_BATCHES):
     check(type(max_batches) is int and 1 <= max_batches <= MAX_BATCHES)
-    result = dict(connected=0, waiting=0, closed=0, received=0, sent=0, failed=0)
+    result = dict(
+        connected=0,
+        waiting=0,
+        closed=0,
+        received=0,
+        sent=0,
+        uploaded_messages=0,
+        failed=0,
+    )
     states = legs(db, room)
     check(states, "No active call")
     # Give each participant a turn before following any full page.
@@ -649,10 +667,8 @@ def sync(db, room, *, max_batches=MAX_BATCHES):
             if not s["ready"]:
                 result["waiting"] += 1
                 continue
-            received_count, sent = exchange(db, room, s, items, catch_up=batch > 1)
-            result["received"] += received_count
-            result["sent"] += sent
-            if received_count == PULL_SIZE:
+            exchange(db, room, s, items, result, catch_up=batch > 1)
+            if len(items) == PULL_SIZE:
                 if batch < max_batches:
                     pending.append((s, batch + 1))
                     continue
@@ -831,9 +847,14 @@ def automate(db, room, *, demo=False, agent=None, limit=LIMIT):
 
 def run(db, room, args):
     check(1 <= args.limit <= LIMIT and 1 <= args.interval <= 3600 and args.cycles >= 0)
-    count, failures = 0, 0
+    # Never accelerate automatic replies. Every pass still consumes one cycle.
+    quick_uploads = not (
+        args.demo or args.agent or getattr(args, "fixed_interval", False)
+    )
+    count, failures, consecutive = 0, 0, 0
     while (not args.cycles or count < args.cycles) and legs(db, room):
         count += 1
+        consecutive += 1
         try:
             stats = sync(db, room, max_batches=args.max_batches)
             if automate(db, room, demo=args.demo, agent=args.agent, limit=args.limit):
@@ -841,19 +862,29 @@ def run(db, room, args):
                 # Closed legs drop out of the second poll, so keep those too.
                 first = stats
                 stats = sync(db, room, max_batches=args.max_batches)
-                for field in ("sent", "received", "closed"):
+                for field in ("sent", "uploaded_messages", "received", "closed"):
                     stats[field] += first[field]
             failures = 0
             if count == 1 or any(
                 stats[k] for k in ("sent", "received", "closed", "failed")
             ):
                 print(json.dumps(stats), flush=True)
+            pending = stats["outbox"]
+            if (
+                quick_uploads
+                and consecutive < MAX_CONSECUTIVE_CYCLES
+                and stats["uploaded_messages"]
+                and (pending["queued"] or pending["upload_unconfirmed"])
+                and not (stats["waiting"] or stats["failed"] or stats["closed"])
+            ):
+                continue
         except (OSError, http.client.HTTPException, Refused) as exc:
             if isinstance(exc, Refused) and exc.status not in (429, 500, 502, 503, 504):
                 raise
             failures = min(failures + 1, 6)
             print("Relay unavailable, retrying saved state.", file=sys.stderr)
         if (not args.cycles or count < args.cycles) and legs(db, room):
+            consecutive = 0
             time.sleep(max(args.interval, min(120, args.interval * 2**failures)))
 
 
@@ -968,7 +999,14 @@ def options():
     worker.add_argument(
         "--cycles", type=int, default=0, help="Zero runs until interrupted"
     )
-    worker.add_argument("--interval", type=int, default=5)
+    worker.add_argument(
+        "--interval", type=int, default=5, help="Polling delay in seconds"
+    )
+    worker.add_argument(
+        "--fixed-interval",
+        action="store_true",
+        help="Always wait between cycles, even with uploads still queued",
+    )
     args = parser.parse_args()
     if args.command in ("sync", "run") and args.max_batches is None:
         args.max_batches = MAX_BATCHES
