@@ -131,6 +131,8 @@ The fresh database gives the first question ID 1. In an existing room, use the I
 
 **Two reviews share the same room name and message IDs.** A running MCP server detects a different mailbox file between calls. To keep that check across restarts, add [`--pin-file` to `connect`](docs/adapters.md#how-do-i-keep-the-same-mailbox-across-mcp-restarts) when saving settings. On `mailbox_changed`, restore the original file and check the receipt before retrying.
 
+**Which build did the reviewer approve?** Two replies can both say “OK” even when the question changed after a restore. Save a [message fingerprint](docs/protocol.md#how-do-i-reopen-the-same-message-after-a-restore) on the first trusted read. The CLI and MCP can check the reply and its original question before showing it again, acknowledging it or replying.
+
 Run `python3 link.py --db "$db" resume launch --as planner --explain` to see who still owes a reply without reading message text. Append the editor's `inbox` command to `python3 link.py --db "$db"` to [wait up to 30 seconds for a pending reply](docs/handoff.md#how-do-i-wait-for-one-reviewer-after-a-handoff). It skips replies another planner session has acknowledged or answered. On `reply_timeout`, remove `--pending-replies --wait 30` to check the editor's history for question 1 before resending.
 
 The reviewer's line [opens reply 2](docs/handoff.md#which-id-opens-the-reply). If another planner session may have handled it, use [`inbox launch --as planner --pending-replies --only 2`](docs/handoff.md#which-replies-still-need-review) to skip the body once acknowledged or answered.

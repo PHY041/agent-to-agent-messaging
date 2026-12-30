@@ -6,6 +6,7 @@ a fresh, isolated session. Existing sessions are never contacted.
 
 import argparse
 from collections import deque
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -60,6 +61,11 @@ ACK_SELECTION_MISMATCH = {
     "code": "ack_selection_mismatch",
     "error": "The selected IDs do not all match the requested direct replies.",
     "hint": "This attempt changed no receipts. Check the inbox for the same parent and any specified responder before selecting IDs again.",
+}
+MESSAGE_CHANGED = {
+    "code": "message_changed",
+    "error": "The selected message does not match the saved fingerprint.",
+    "hint": "This attempt made no changes. Check the original mailbox, room, role and message before retrying.",
 }
 
 
@@ -448,6 +454,14 @@ def cli():
             )
         if action in ("inbox", "reply", "ack", "ack-many"):
             _add_role(cmd)
+        if action in ("inbox", "reply", "ack"):
+            cmd.add_argument(
+                "--expect-fingerprint",
+                action=_SingleSelector,
+                hint="Use the saved fingerprint of one addressed message.",
+                metavar="HEX",
+                help="Require the message to match a previous inbox --only fingerprint.",
+            )
         if action in ("send", "reply", "ack", "ack-many"):
             # Pass the MCP process's original file identity to its writer.
             cmd.add_argument(
@@ -490,6 +504,11 @@ def cli():
                 "An identical retry still returns its original ID.",
             )
         if action == "inbox":
+            cmd.add_argument(
+                "--fingerprint",
+                action="store_true",
+                help="Include a fingerprint of one message selected with --only.",
+            )
             select = cmd.add_mutually_exclusive_group()
             select.add_argument("--after", type=int, metavar="N")
             select.add_argument(
@@ -1342,6 +1361,49 @@ def acknowledge(db, args):
     return {"receipts": receipts} if batch else receipts[0]
 
 
+def _fingerprinted_inbox(db, args, expected):
+    """Compare the visible message in the caller's snapshot or write transaction."""
+    if expected is not None:
+        require(re.fullmatch("[0-9a-f]{64}", expected), "Invalid message fingerprint")
+    if args.action == "inbox":
+        require(
+            args.only is not None
+            and not getattr(args, "unanswered", False)
+            and not getattr(args, "pending_replies", False),
+            "Use a single --only ID without delivery filters for a fingerprint",
+        )
+        request = args
+    else:
+        require(args.action in ("reply", "ack"), "Select one inbox message")
+        request = argparse.Namespace(
+            action="inbox", room=args.room, role=args.role, only=args.id, after=None
+        )
+    page = read_messages(db, request)
+    # Bind the role and the complete addressed row. Receipt state and later
+    # replies change normally and are deliberately absent from this record.
+    message = page["messages"][0]
+    record = ["agent-mail/inbox/v1", args.room, args.role, message]
+    parent = message["reply_to"]
+    if parent is not None:
+        # Two different requests may have the same short answer. Include only
+        # the immediate parent this role sent to the responder, without returning it.
+        row = db.execute(
+            """SELECT p.body, p.reply_to FROM messages AS p
+               JOIN deliveries AS d ON d.message=p.id
+               WHERE p.room=? AND p.source=? AND p.id=? AND p.id<? AND d.role=?""",
+            (args.room, args.role, parent, message["id"], message["source"]),
+        ).fetchone()
+        require(row and message["to"] == [args.role], "Cannot verify reply parent")
+        record.append(
+            dict(text=row[0], reply_to=row[1], to=list(recipients(db, parent)))
+        )
+    data = json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    fingerprint = sha256(data.encode("utf-8")).hexdigest()
+    if expected is not None and expected != fingerprint:
+        raise CliError(MESSAGE_CHANGED)
+    return dict(page, fingerprint=fingerprint)
+
+
 def handle(db, args):
     room, action = args.room, args.action
     entry = db.execute("SELECT roles FROM rooms WHERE name=?", (room,)).fetchone()
@@ -1360,6 +1422,11 @@ def handle(db, args):
     roles = set(json.loads(entry[0]))
     if hasattr(args, "role"):
         require(args.role in roles, "Unknown role")
+    expected = getattr(args, "expect_fingerprint", None)
+    if expected is not None or getattr(args, "fingerprint", False):
+        page = _fingerprinted_inbox(db, args, expected)
+        if action == "inbox":
+            return page
     if action == "resume":
         return resume(db, room, args.role, args.limit, args.cursor)
     if action == "sent-replies":

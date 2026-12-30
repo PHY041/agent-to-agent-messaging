@@ -19,11 +19,13 @@ if find_spec("mcp") is None:
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.server.fastmcp.exceptions import ToolError
 
 from file_drop import CollectionError, exchange, mailbox
 from link import (
     CliError,
     LOOKUP_NOT_FOUND,
+    MESSAGE_CHANGED,
     check_address,
     mailbox_file_id,
     post,
@@ -159,6 +161,96 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status.structuredContent["reply_to"], 1)
             retry = await restarted.call_tool("reply", args)
             self.assertEqual(retry.structuredContent, dict(id=2, duplicate=True))
+
+    async def test_fingerprint_rechecks_the_answer_after_a_pinned_restart(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            question = SimpleNamespace(
+                room="desk", role="editor", key="q", text="Ready?"
+            )
+            answer = SimpleNamespace(room="desk", role="reviewer", key="a", text="OK")
+            post(db, question, ["reviewer"])
+            post(db, answer, ["editor"], 1)
+        flags = (f"--expect-file={mailbox_file_id(self.db)}", "--reply-only")
+        async with self.client("editor", *flags) as client:
+            saved = await client.call_tool("inbox", dict(only=2, fingerprint=True))
+            self.assertFalse(saved.isError)
+            token = saved.structuredContent["fingerprint"]
+        cli = mailbox(
+            self.db, "inbox", "desk", "--as", "editor", "--only", "2", "--fingerprint"
+        )
+        self.assertEqual(token, cli["fingerprint"])
+        guard = dict(expected_fingerprint=token)
+        ack = dict(message_id=2, replies_to=1, replies_from="reviewer", **guard)
+        reply = dict(message_id=2, key="thanks", text="Thanks", **guard)
+        original = self.db.read_bytes()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE messages SET body='Different answer' WHERE id=2")
+        changed = self.db.read_bytes()
+        async with self.client("editor", *flags) as client:
+            for name, args in (
+                ("inbox", dict(only=2, **guard)),
+                ("acknowledge", ack),
+                ("reply", reply),
+            ):
+                result = await client.call_tool(name, args)
+                self.assertTrue(result.isError)
+                self.assertEqual(result.structuredContent["code"], "message_changed")
+                for marker in (token, "Different answer", "Thanks", str(self.db)):
+                    self.assertNotIn(marker, str(result))
+                self.assertEqual(self.db.read_bytes(), changed)
+        self.db.write_bytes(original)
+        async with self.client("editor", *flags) as client:
+            restored = await client.call_tool("inbox", dict(only=2, **guard))
+            self.assertEqual(restored.structuredContent, saved.structuredContent)
+            self.assertFalse((await client.call_tool("acknowledge", ack)).isError)
+            first = await client.call_tool("reply", reply)
+            self.assertEqual(first.structuredContent, dict(id=3, duplicate=False))
+            retry = await client.call_tool("reply", reply)
+            self.assertEqual(retry.structuredContent, dict(id=3, duplicate=True))
+
+    async def test_fingerprint_error_after_partial_output_is_unconfirmed(self):
+        app = build(self.db, "desk", "editor", True)
+        guard = dict(message_id=1, expected_fingerprint="a" * 64)
+        error = json.dumps(MESSAGE_CHANGED) + "\n"
+        for stdout, stderr in (("partial", error), ("", error + "untrusted")):
+            response = subprocess.CompletedProcess([], 1, stdout, stderr)
+            with patch("file_drop.subprocess.run", return_value=response):
+                for tool, args, code in (
+                    ("reply", dict(guard, key="k", text="OK"), "reply_unconfirmed"),
+                    ("acknowledge", guard, "ack_unconfirmed"),
+                ):
+                    result = await app.call_tool(tool, args)
+                    self.assertTrue(result.isError)
+                    self.assertEqual(result.structuredContent["code"], code)
+                    self.assertNotIn("untrusted", str(result))
+
+    async def test_fingerprint_rejects_ambiguous_or_invalid_requests(self):
+        app = build(self.db, "desk", "editor", True)
+        guard = dict(expected_fingerprint="a" * 64)
+        with (
+            patch("mailbox_mcp.mailbox") as command,
+            patch("mailbox_mcp.read_snapshot") as snapshot,
+        ):
+            for args in (
+                dict(fingerprint=True),
+                dict(only=[1], **guard),
+                dict(only=1, pending_replies=True, **guard),
+                dict(only=1, unanswered=True, **guard),
+                dict(only=1, fingerprint="true"),
+                *(
+                    dict(only=1, expected_fingerprint=value)
+                    for value in ("", None, False, "A" * 64, "a" * 63)
+                ),
+            ):
+                with (
+                    self.subTest(args=args),
+                    self.assertRaises((ValueError, ToolError)),
+                ):
+                    await app.call_tool("inbox", args)
+            with self.assertRaises(ToolError):
+                await app.call_tool("acknowledge", dict(message_ids=[1], **guard))
+            command.assert_not_called()
+            snapshot.assert_not_called()
 
     def test_mailbox_file_changed_during_startup(self):
         def switch(*args):

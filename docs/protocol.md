@@ -28,7 +28,7 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 | `inbox ROOM --as ROLE [--after N] [--limit K]` | Returns `room` and addressed `messages` in ascending ID order. Optional [batches](#how-can-i-read-a-busy-inbox-in-batches) of 1–100 messages include `next_after` only when more mail is available. |
 | `inbox ROOM --as SENDER --replies-to ID [--pending-replies] [--replies-from ROLE] [--after N] [--limit K] [--wait SECONDS]` | Reads [direct replies to one message](#how-do-i-read-direct-replies-to-one-question) you sent. Defaults to 20 per page, including acknowledged replies. Optionally [skip handled replies](#which-direct-replies-still-need-review), [select one recipient](#how-do-i-read-replies-from-one-recipient) or [wait for a reply](#how-do-i-wait-for-a-new-reply-to-one-question). |
 | `inbox ROOM --as SENDER --replies-to-key KEY [--pending-replies] [--replies-from ROLE] [--after N] [--limit K] [--wait SECONDS]` | Reads the same [direct replies by retry key](#can-i-read-answers-using-only-the-retry-key). Each read resolves the key and its replies in one snapshot. |
-| `inbox ROOM --as ROLE --only ID` | Returns exactly one addressed message in the same envelope. Absent and unaddressed IDs both fail. Cannot be combined with `--after` or `--limit`. |
+| `inbox ROOM --as ROLE --only ID` | Returns exactly one addressed message in the same envelope. Absent and unaddressed IDs both fail. Cannot be combined with `--after` or `--limit`. Optionally [save or verify a fingerprint](#how-do-i-reopen-the-same-message-after-a-restore). |
 | `inbox ROOM --as ROLE --ids ID [ID ...]` | Reads 1–100 distinct addressed messages in the requested order. If any ID is missing or outside this inbox, the entire request fails before fetching bodies. Omit `--only`, `--after` and `--limit`. |
 | `inbox ROOM --as ROLE --unanswered --ids ID [ID ...]` | [Rechecks selected originals](handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer) in one read-only snapshot. Use `--only ID` in place of `--ids` for one original. |
 | `inbox ROOM --as ROLE --pending-replies --ids ID [ID ...]` | [Rechecks selected replies](handoff.md#which-replies-still-need-review) in one read-only snapshot. Use `--only ID` for one reply. |
@@ -51,6 +51,30 @@ With `--pending-replies` and `--only` or `--ids`, select 1–100 distinct reply 
 Use `--after` with the last processed ID. Advance a cursor only after storing the result locally. The cursor is exclusive. Use a different cursor per database, room, role and read mode.
 
 For `resume`, pass the whole `next_cursor` back unchanged, even when the next page starts with another recipient of the same message. A fresh `resume` without a cursor includes new arrivals. The token contains labels and IDs, grants no access and should stay private. Use it only with the same mailbox. The CLI checks the room and role but cannot detect a different database with matching names and IDs.
+
+### How do I reopen the same message after a restore?
+
+A reviewer replies “OK” to “Ship build A?” After a restore, the same reply ID might say “OK” to “Ship build B?” On a trusted first read, add `--fingerprint` to `inbox --only`. Save the top-level `fingerprint` privately with the mailbox, room, role and message ID. Use that value on **each** later read, acknowledgment or reply, including retries.
+
+Try this in a new temporary mailbox. The first read saves a fingerprint for the planner's copy of reply 2.
+
+```sh
+db="$(mktemp -d)/review.db"
+python3 link.py --db "$db" create launch planner reviewer
+printf '%s\n' 'Ship build A?' | python3 link.py --db "$db" send launch --from planner --to reviewer --key build-a
+printf '%s\n' 'OK' | python3 link.py --db "$db" reply launch 1 --as reviewer --key verdict
+saved=$(python3 link.py --db "$db" inbox launch --as planner --only 2 --fingerprint)
+fp=$(printf '%s' "$saved" | python3 -c 'import json,sys; print(json.load(sys.stdin)["fingerprint"])')
+python3 link.py --db "$db" inbox launch --as planner --only 2 --expect-fingerprint="$fp"
+python3 link.py --db "$db" ack launch 2 --as planner --replies-to 1 --expect-fingerprint="$fp"
+printf '%s\n' 'Thanks' | python3 link.py --db "$db" reply launch 2 --as planner --key thanks --expect-fingerprint="$fp"
+```
+
+Use a single numeric ID. Omit delivery filters on the read. A matching read includes the same fingerprint. A guarded write checks the selected message under the SQLite write lock before recording a receipt, saving an answer or returning an earlier answer on a retry. If the comparison fails, `message_changed` returns no message text and that attempt makes no changes. Stop and locate the trusted original. Never replace the saved value automatically. For a missing message or failed lookup, leave the outcome unresolved.
+
+The fingerprint covers the room, reading role, message ID, sender, ordered recipients, text and parent ID. For a reply it also checks the immediate parent this role sent to the responder, including its text, recipients and parent ID. The parent text stays out of the result. Later messages, receipts, retry keys and earlier ancestors are excluded. A matching fingerprint cannot establish authorship or distinguish two identical exchanges. Keep it private because short text may be guessable from a digest. CLI arguments may appear in local process listings.
+
+The [MCP tools](adapters.md#how-do-i-check-a-saved-message-before-replying) accept the same value. Reproduce a changed question with an identical answer using `python3 -B -m unittest discover -s tests -p test_link.py -k fingerprint -v`.
 
 ### What if the mailbox file is missing?
 
