@@ -1320,6 +1320,50 @@ class RoomTest(unittest.TestCase):
             self.assertEqual(self.call(cmd)["messages"], [])
         self.assertEqual(self.call(cmd), self.call("inbox work --as lead --only 2"))
 
+    def test_resume_transaction_rejects_writes(self):
+        args = link.cli().parse_args(
+            ["--db", str(self.path), "resume", "work", "--as", "lead"]
+        )
+        with link.mailbox_transaction(args) as db:
+            self.assertTrue(db.in_transaction)
+            with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                db.execute("UPDATE rooms SET name=name")
+
+    def test_reads_do_not_recreate_a_mailbox_moved_during_open(self):
+        self.call("send work --from lead --to dev --key q", "Ready?")
+        self.call("reply work 1 --as dev --key a", "Yes")
+        original = self.path.read_bytes()
+        connect = sqlite3.connect
+        for index, command in enumerate(
+            (
+                "inbox work --as lead --only 2",
+                "inbox work --as lead --replies-to 1",
+                "thread work",
+                "resume work --as lead",
+                "status work 1 --details",
+                "statuses work 1 --as lead --details",
+            )
+        ):
+            with self.subTest(command=command):
+                # Use a fresh path for each case, even if a failed read left a file.
+                self.path = self.path.with_name(f"review #测试 %23 {index}.db")
+                self.path.write_bytes(original)
+                parked = self.path.with_suffix(".offline")
+                expected = self.call(command)
+
+                def move_before_open(*args, **kwargs):
+                    self.path.rename(parked)
+                    return connect(*args, **kwargs)
+
+                with patch("sqlite3.connect", side_effect=move_before_open):
+                    with self.assertRaises((ValueError, sqlite3.OperationalError)):
+                        self.call(command)
+                self.assertFalse(self.path.exists())
+                self.assertEqual(parked.read_bytes(), original)
+                parked.rename(self.path)
+                self.assertEqual(self.call(command), expected)
+                self.assertEqual(self.path.read_bytes(), original)
+
     def test_lookup_cannot_recreate_a_mailbox_lost_during_open(self):
         connect = sqlite3.connect
         parked = self.path.with_suffix(".offline")

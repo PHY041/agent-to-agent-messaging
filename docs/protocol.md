@@ -52,6 +52,16 @@ Use `--after` with the last processed ID. Advance a cursor only after storing th
 
 For `resume`, pass the whole `next_cursor` back unchanged, even when the next page starts with another recipient of the same message. A fresh `resume` without a cursor includes new arrivals. The token contains labels and IDs, grants no access and should stay private. Use it only with the same mailbox. The CLI checks the room and role but cannot detect a different database with matching names and IDs.
 
+### What if the mailbox file is missing?
+
+If a read fails, check the path passed to `--db`. A relative path starts in the current working directory, which may have changed since you sent the question. The mailbox readers open SQLite in read-only mode. If the file disappears between the path check and the open, the command fails without creating an empty database at the old path.
+
+1. Locate the original mailbox. A different database can have the same room, roles and message IDs. Running `create` cannot recover your history.
+2. Point `--db` at the original file and repeat the read with the same room and role. For the example below, use `python3 link.py --db "$db" resume review --as lead`.
+3. [Check the original request](#how-can-i-recover-a-lost-message-id) before considering a resend. A failed read tells you nothing about whether the answer arrived.
+
+To reproduce the interrupted open with a temporary mailbox, run `python3 -B -m unittest tests.test_link -k reads_do_not_recreate`. The test restores the original file and compares each read with its earlier result.
+
 ### How can I recover a lost message ID?
 
 Save the retry key before sending. This example discards the result of a reply and starts another process with just the mailbox, room, role and key. The lead and reviewer deliberately use the same key.
