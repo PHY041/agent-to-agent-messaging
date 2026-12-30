@@ -848,7 +848,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         ):
             with (
                 self.subTest(invalid=invalid),
-                patch("mailbox_mcp._read_receipts", return_value=invalid) as command,
+                patch("mailbox_mcp._read_mailbox", return_value=invalid) as command,
             ):
                 result = await app.call_tool(
                     "status", dict(message_id=1, own_replies=True)
@@ -960,6 +960,20 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_recovery_cancels_an_inflight_read(self):
         app = build(self.db, "desk", "reviewer", False)
+        await self.assert_read_interrupted(app, "status", dict(key="missing"))
+        result = await app.call_tool("status", dict(key="missing"))
+        self.assertEqual(result.structuredContent["code"], "lookup_not_found")
+
+    async def test_exact_inbox_cancels_an_inflight_read(self):
+        note = SimpleNamespace(room="desk", role="editor", key="q", text="Ready?")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            mid = post(db, note, ["reviewer"])["id"]
+        app = build(self.db, "desk", "reviewer", False)
+        await self.assert_read_interrupted(app, "inbox", dict(only=mid))
+        result = await app.call_tool("inbox", dict(only=mid))
+        self.assertEqual(result.structuredContent["messages"][0]["id"], mid)
+
+    async def assert_read_interrupted(self, app, tool, args):
         loop = asyncio.get_running_loop()
         started = asyncio.Event()
         release = Event()
@@ -982,7 +996,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 loop.call_soon_threadsafe(finished.set_result, "completed")
 
         with patch("mailbox_mcp.handle", side_effect=slow_read):
-            task = asyncio.create_task(app.call_tool("status", dict(key="missing")))
+            task = asyncio.create_task(app.call_tool(tool, args))
             try:
                 await asyncio.wait_for(started.wait(), 5)
                 task.cancel()
@@ -991,8 +1005,6 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 release.set()
             self.assertEqual(await asyncio.wait_for(finished, 5), "interrupted")
-        result = await app.call_tool("status", dict(key="missing"))
-        self.assertEqual(result.structuredContent["code"], "lookup_not_found")
 
     async def test_status_recovery_rejects_failed_reads_and_invalid_key_results(self):
         app = build(self.db, "desk", "reviewer", False)
@@ -1397,7 +1409,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         ):
             with (
                 self.subTest(data=data),
-                patch("mailbox_mcp._read_receipts", return_value=data) as command,
+                patch("mailbox_mcp._read_mailbox", return_value=data) as command,
             ):
                 result = await app.call_tool("status", args)
                 command.assert_awaited_once_with(
@@ -1415,14 +1427,61 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("statuses", result.structuredContent)
                 self.assertNotIn("unrelated", str(result))
 
-    async def test_inbox_selection_uses_one_mailbox_call(self):
+    async def test_exact_inbox_uses_one_fresh_snapshot_per_call(self):
+        def send(role, target, key, parent=None):
+            note = SimpleNamespace(room="desk", role=role, key=key, text=key)
+            return post(db, note, [target], parent)["id"]
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            first = send("editor", "reviewer", "First")
+            second = send("editor", "reviewer", "Second")
+        app = build(self.db, "desk", "reviewer", False)
+
+        async def read(client, only, expected, **filters):
+            before = self.db.read_bytes()
+            with patch("mailbox_mcp.read_snapshot", wraps=read_snapshot) as snapshot:
+                result = await client.call_tool("inbox", dict(only=only, **filters))
+                snapshot.assert_called_once_with(self.db)
+            self.assertEqual(self.db.read_bytes(), before)
+            self.assertFalse(result.isError)
+            page = result.structuredContent
+            self.assertEqual([row["id"] for row in page["messages"]], expected)
+            return page
+
+        with patch("file_drop.subprocess.run", side_effect=AssertionError) as child:
+            await read(app, first, [first])
+            await read(app, [second, first], [second, first])
+            page = await read(app, first, [first], unanswered=True)
+            self.assertEqual(page["answered_ids"], [])
+            with closing(sqlite3.connect(self.db)) as db, db:
+                reply = send("reviewer", "editor", "Done", first)
+            page = await read(app, [second, first], [second], unanswered=True)
+            self.assertEqual(page["answered_ids"], [first])
+            await read(app, first, [first])
+            editor = build(self.db, "desk", "editor", False)
+            page = await read(editor, [reply], [reply], pending_replies=True)
+            self.assertEqual(page["handled_ids"], [])
+            child.assert_not_called()
+
+    async def test_exact_inbox_preserves_rejection_without_leaking_read_errors(self):
+        app = build(self.db, "desk", "reviewer", False)
+        for failure in (OSError, sqlite3.OperationalError, TimeoutError, ValueError):
+            with (
+                self.subTest(failure=failure),
+                patch("mailbox_mcp.handle", side_effect=failure("Private")) as read,
+                self.assertRaises(ToolError) as caught,
+            ):
+                await app.call_tool("inbox", dict(only=[2, 1]))
+            read.assert_called_once()
+            self.assertEqual(
+                str(caught.exception),
+                "Error executing tool inbox: Mailbox rejected request. "
+                "Check role, address, message and key.",
+            )
+
+    async def test_parent_inbox_selection_uses_one_mailbox_call(self):
         app = build(self.db, "desk", "editor", False)
         with patch("mailbox_mcp.mailbox", return_value=dict(messages=[])) as command:
-            await app.call_tool("inbox", dict(only=[3, 1]))
-            command.assert_called_once_with(
-                self.db, "inbox", "desk", "--as", "editor", "--ids", "3", "1"
-            )
-            command.reset_mock()
             await app.call_tool("inbox", dict(replies_to=1, after=7, limit=3))
             command.assert_called_once_with(
                 self.db,
@@ -1531,21 +1590,16 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         )
         other = dict(note, id=3)
         page = dict(room="desk", messages=[note, other], answered_ids=[2, 1])
-        with patch("mailbox_mcp.mailbox", return_value=page.copy()) as command:
+        with patch("mailbox_mcp.handle", return_value=page.copy()) as command:
             result = await app.call_tool("inbox", args)
-            command.assert_called_once_with(
-                self.db,
-                "inbox",
-                "desk",
-                "--as",
-                "editor",
-                "--ids",
-                "4",
-                "2",
-                "3",
-                "1",
-                "--unanswered",
+            command.assert_called_once()
+            query = command.call_args.args[1]
+            self.assertEqual(
+                (query.action, query.room, query.role, query.ids),
+                ("inbox", "desk", "editor", args["only"]),
             )
+            self.assertTrue(query.unanswered)
+            self.assertFalse(query.pending_replies)
             self.assertEqual(
                 result.structuredContent, dict(page, role="editor", access="read")
             )
@@ -1575,7 +1629,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 )
             ),
         ):
-            with self.subTest(data=bad), patch("mailbox_mcp.mailbox", return_value=bad):
+            with self.subTest(data=bad), patch("mailbox_mcp.handle", return_value=bad):
                 failure = await app.call_tool("inbox", args)
                 self.assertTrue(failure.isError)
                 self.assertEqual(
@@ -1713,27 +1767,22 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.structuredContent["code"], "lookup_unavailable")
                 self.assertNotIn("Private", str(result))
 
-    async def test_pending_replies_rejects_stale_or_wider_cli_results(self):
+    async def test_pending_replies_rejects_stale_or_wider_results(self):
         app = build(self.db, "desk", "editor", False)
         args = dict(only=[7, 4, 3, 2], pending_replies=True)
         row = dict(id=7, source="reviewer", to=["editor"], text="Private", reply_to=5)
         other = dict(row, id=3, reply_to=1)
         page = dict(room="desk", messages=[row, other], handled_ids=[4, 2])
-        with patch("mailbox_mcp.mailbox", return_value=page.copy()) as command:
+        with patch("mailbox_mcp.handle", return_value=page.copy()) as command:
             result = await app.call_tool("inbox", args)
-            command.assert_called_once_with(
-                self.db,
-                "inbox",
-                "desk",
-                "--as",
-                "editor",
-                "--ids",
-                "7",
-                "4",
-                "3",
-                "2",
-                "--pending-replies",
+            command.assert_called_once()
+            query = command.call_args.args[1]
+            self.assertEqual(
+                (query.action, query.room, query.role, query.ids),
+                ("inbox", "desk", "editor", args["only"]),
             )
+            self.assertTrue(query.pending_replies)
+            self.assertFalse(query.unanswered)
             self.assertFalse(result.isError)
         for bad in (
             ValueError("Private"),
@@ -1750,7 +1799,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             ),
             dict(page, messages=[dict(row, to=["editor", "observer"]), other]),
         ):
-            with self.subTest(data=bad), patch("mailbox_mcp.mailbox") as command:
+            with self.subTest(data=bad), patch("mailbox_mcp.handle") as command:
                 command.side_effect = [bad]
                 failure = await app.call_tool("inbox", args)
                 self.assertTrue(failure.isError)

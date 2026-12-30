@@ -250,6 +250,14 @@ Reproduce with the [MCP dependencies](../requirements-mcp.txt) and temporary loc
 python -B -m unittest discover -s tests -k mailbox_file -v
 ```
 
+### How do I read saved message IDs in order?
+
+Pass one ID to MCP `inbox` with `{"only":2}` or request up to 100 distinct IDs with `{"only":[4,2]}`. Use each reply's own ID. The second call returns message 4 first. If either ID is missing or belongs to another inbox, the call fails without returning any bodies. Reading leaves receipts unchanged.
+
+Each `only` call opens one fresh read-only SQLite snapshot in the running server, including calls with `unanswered` or `pending_replies`. It checks membership and delivery again without starting a child process. If a teammate answers between calls, the next `unanswered` check sees the committed answer. Use a [fingerprint](#how-do-i-check-a-saved-message-before-replying) to check a single message after a restore.
+
+With the [MCP dependencies](../requirements-mcp.txt) installed, run `python -B -m unittest discover -s tests -k exact_inbox -v` to check snapshot reuse within a call, changes between calls, cancellation and error handling.
+
 ### How do I check a saved message before replying?
 
 File pinning can miss an in-place restore. On a trusted first read, call `inbox(only=2, fingerprint=true)` and privately save the top-level `fingerprint` with this role and ID. A reply's fingerprint includes its immediate parent. Use the same saved value across CLI and MCP.

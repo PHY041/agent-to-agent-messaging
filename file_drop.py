@@ -42,14 +42,14 @@ def mailbox_command(db, *args):
 
 
 class MailboxRejected(ValueError):
-    """Retain only an exact CLI error category, never the command or its output."""
+    """Report a generic rejection unless a known CLI result gives a reason."""
 
-    def __init__(self, result):
+    def __init__(self, result=None):
         super().__init__(
             "Mailbox rejected request. Check role, address, message and key."
         )
         self.reason = "command_failed"
-        if result.returncode == 1 and result.stdout == "":
+        if result is not None and result.returncode == 1 and result.stdout == "":
             self.reason = {
                 '{"error": "Unknown role"}\n': "unknown_role",
                 '{"error": "Check the database path, format, access and message ID"}\n': "database_or_io",

@@ -23,6 +23,7 @@ from file_drop import (
     CollectionError,
     InvalidAckSelection,
     InvalidReply,
+    MailboxRejected,
     mailbox,
     valid_lookup,
 )
@@ -152,7 +153,7 @@ _READ_ERRORS = (
 )
 
 
-async def _read_receipts(db, room, role, action, **options):
+async def _read_mailbox(db, room, role, action, **options):
     """Use the CLI's room and role checks in a fresh read-only transaction."""
     args = argparse.Namespace(action=action, room=room, role=role, **options)
     stopped = Event()
@@ -529,6 +530,12 @@ def build(
         extra = [] if cursor is None else [f"--cursor={cursor}"]
         return mailbox(db, "resume", room, "--as", role, "--limit", str(limit), *extra)
 
+    def inbox_result(result):
+        result.update(role=role, access=access)
+        if writable:
+            result["peers"] = [member for member in members if member != role]
+        return tool_result(result)
+
     @app.tool()
     async def inbox(
         after: Cursor = 0,
@@ -590,57 +597,69 @@ def build(
             raise ValueError("Set replies_to or replies_to_key with wait.")
         if replies_from and not (replies_to or replies_to_key):
             raise ValueError("Set replies_to or replies_to_key with replies_from.")
-        if isinstance(only, list):
-            selector = ("--ids", *map(str, only))
-        elif only is not None:
-            selector = ("--only", str(only))
-        else:
-            selector = ("--after", str(after))
-            if replies_to:
-                selector += ("--replies-to", str(replies_to))
-            elif replies_to_key:
-                validate_key(replies_to_key)
-                selector += (f"--replies-to-key={replies_to_key}",)
-            if replies_from:
-                selector += ("--replies-from", name(replies_from))
-        if limit is not None:
-            selector += ("--limit", str(limit))
-        ids = None
-        if unanswered or pending_replies:
-            if only is not None:
-                ids = only if isinstance(only, list) else [only]
-                if len(set(ids)) != len(ids):
-                    raise ValueError("Use distinct message IDs.")
-            elif unanswered:
-                raise ValueError(
-                    "Set only to the selected question IDs with unanswered=true."
-                )
-            elif not (replies_to or replies_to_key):
-                raise ValueError(
-                    "Set only, replies_to or replies_to_key with pending_replies=true."
-                )
-            selector += ("--pending-replies" if pending_replies else "--unanswered",)
-        if fingerprint or expected_fingerprint:
-            if type(only) is not int or unanswered or pending_replies:
+        guarded = fingerprint or bool(expected_fingerprint)
+        filtered = unanswered or pending_replies
+        if only is not None:
+            batch = isinstance(only, list)
+            ids = only if batch else [only]
+            if filtered and len(set(ids)) != len(ids):
+                raise ValueError("Use distinct message IDs.")
+            if guarded and (batch or filtered):
                 raise ValueError("Use one numeric only ID without delivery filters.")
             try:
-                result = await _read_receipts(
+                result = await _read_mailbox(
                     db,
                     room,
                     role,
                     "inbox",
-                    only=only,
+                    only=None if batch else only,
+                    ids=only if batch else None,
                     after=None,
-                    fingerprint=True,
+                    unanswered=unanswered,
+                    pending_replies=pending_replies,
+                    fingerprint=guarded,
                     expect_fingerprint=expected_fingerprint or None,
                 )
-            except CliError as exc:
-                if exc.report == MESSAGE_CHANGED:
+                if filtered and not valid_recheck(
+                    result, ids, room, role, members, pending_replies=pending_replies
+                ):
+                    return lookup_error()
+                return inbox_result(result)
+            except _READ_ERRORS as exc:
+                if (
+                    guarded
+                    and isinstance(exc, CliError)
+                    and exc.report == MESSAGE_CHANGED
+                ):
                     return tool_result(MESSAGE_CHANGED, error=True)
-                return lookup_error()
-            except _READ_ERRORS:
-                return lookup_error()
-        elif wait:
+                if guarded or filtered:
+                    return lookup_error()
+                # Plain reads retain the CLI's rejection without exposing SQLite errors.
+                raise MailboxRejected() from None
+
+        selector = ("--after", str(after))
+        if replies_to:
+            selector += ("--replies-to", str(replies_to))
+        elif replies_to_key:
+            validate_key(replies_to_key)
+            selector += (f"--replies-to-key={replies_to_key}",)
+        if replies_from:
+            selector += ("--replies-from", name(replies_from))
+        if limit is not None:
+            selector += ("--limit", str(limit))
+        if unanswered:
+            raise ValueError(
+                "Set only to the selected question IDs with unanswered=true."
+            )
+        if pending_replies:
+            if not (replies_to or replies_to_key):
+                raise ValueError(
+                    "Set only, replies_to or replies_to_key with pending_replies=true."
+                )
+            selector += ("--pending-replies",)
+        if guarded:
+            raise ValueError("Use one numeric only ID without delivery filters.")
+        if wait:
             try:
                 result = await _wait_for_page(
                     db, room, role, selector, wait, bool(replies_to_key)
@@ -666,13 +685,9 @@ def build(
             ) as exc:
                 if replies_to_key:
                     return lookup_error(exc)
-                if replies_from or unanswered or pending_replies:
+                if replies_from or pending_replies:
                     return lookup_error()
                 raise
-        if ids is not None and not valid_recheck(
-            result, ids, room, role, members, pending_replies=pending_replies
-        ):
-            return lookup_error()
         if replies_to_key or replies_from or wait or (replies_to and pending_replies):
             if not valid_reply_page(
                 result,
@@ -685,10 +700,7 @@ def build(
                 author=replies_from or None,
             ) or (wait and not result["messages"]):
                 return lookup_error()
-        result.update(role=role, access=access)
-        if writable:
-            result["peers"] = [member for member in members if member != role]
-        return tool_result(result)
+        return inbox_result(result)
 
     @app.tool()
     async def status(
@@ -767,7 +779,7 @@ def build(
             if len(ids) != len(set(ids)):
                 raise ValueError("Use distinct message IDs.")
             try:
-                data = await _read_receipts(
+                data = await _read_mailbox(
                     db,
                     room,
                     role,
@@ -792,7 +804,7 @@ def build(
             for token in keys:
                 validate_key(token)
             try:
-                data = await _read_receipts(
+                data = await _read_mailbox(
                     db, room, role, "lookup-many", keys=keys, details=details
                 )
             except _READ_ERRORS:
@@ -802,7 +814,7 @@ def build(
         elif key:
             validate_key(key)
             try:
-                data = await _read_receipts(
+                data = await _read_mailbox(
                     db, room, role, "lookup", key=key, details=details
                 )
             except _READ_ERRORS as exc:
