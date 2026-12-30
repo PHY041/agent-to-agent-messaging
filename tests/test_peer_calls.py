@@ -1,7 +1,9 @@
 """Exercise independent mailboxes against the real Node relay without sockets."""
 
 from argparse import Namespace
+from contextlib import redirect_stdout
 from importlib.util import find_spec
+import io
 import json
 from pathlib import Path
 import shutil
@@ -286,6 +288,79 @@ class CallTests(unittest.TestCase):
         self.assertEqual(peer.sync(self.a, room)["sent"], 0)
         self.assertEqual(len(messages(self.b, guest)), 1)
 
+    def test_one_sync_recovers_51_messages_in_order_with_one_receipt_each(self):
+        room, guest = self.connect()
+        texts = [f"offline {i}" for i in range(51)]
+        with peer.transaction(self.a):
+            ids = [peer.post(self.a, room, text) for text in texts]
+        # Upload both outbound batches before bringing the guest online.
+        for _ in range(2):
+            peer.sync(self.a, room)
+        result = peer.sync(self.b, guest)
+        self.assertEqual((result["connected"], result["received"]), (1, 51))
+        self.assertFalse(result.get("more_possible"))
+        repeat = peer.sync(self.b, guest)
+        self.assertEqual((repeat["received"], repeat["sent"]), (0, 0))
+        self.assertEqual([m[1] for m in messages(self.b, guest)], texts)
+        self.assertEqual(peer.sync(self.a, room)["received"], 51)
+        for mid in ids:
+            self.assertEqual(link.recipients(self.a, mid), {"friend": "acknowledged"})
+        self.assertEqual(peer.sync(self.a, room)["received"], 0)
+
+    def test_single_batch_limit_reports_possible_backlog_and_resumes(self):
+        room, guest = self.connect()
+        for i in range(11):
+            post(self.a, room, str(i))
+        peer.sync(self.a, room)
+        first = peer.sync(self.b, guest, max_batches=1)
+        self.assertEqual(first["received"], 10)
+        self.assertIs(first.get("more_possible"), True)
+        last = peer.sync(self.b, guest, max_batches=1)
+        self.assertEqual(last["received"], 1)
+        self.assertFalse(last.get("more_possible"))
+        self.assertEqual(
+            [m[1] for m in messages(self.b, guest)], [str(i) for i in range(11)]
+        )
+
+    def test_default_catch_up_stops_after_six_full_pages(self):
+        room, guest = self.connect()
+        with peer.transaction(self.a):
+            for i in range(61):
+                peer.post(self.a, room, f"note {i}")
+        for _ in range(3):
+            peer.sync(self.a, room)
+        first = peer.sync(self.b, guest)
+        self.assertEqual(first["received"], 60)
+        self.assertTrue(first["more_possible"])
+        self.assertEqual(peer.sync(self.b, guest)["received"], 1)
+        self.assertEqual(messages(self.b, guest)[-1][1], "note 60")
+
+    def test_lost_ack_on_second_page_replays_once_after_restart(self):
+        room, guest = self.connect()
+        texts = [f"item {i}" for i in range(12)]
+        for text in texts:
+            post(self.a, room, text)
+        peer.sync(self.a, room)
+        pulls = 0
+
+        def interrupt(origin, op, token, data):
+            nonlocal pulls
+            if op == "pull":
+                pulls += 1
+                if pulls == 2:
+                    self.drop = ("ack", "before")
+            return self.request(origin, op, token, data)
+
+        with patch.object(peer, "request", interrupt), self.assertRaises(TimeoutError):
+            peer.sync(self.b, guest)
+        self.b.close()
+        self.b = self.phone("b")
+        self.assertEqual(len(messages(self.b, guest)), 11)
+        peer.sync(self.b, guest)
+        self.assertEqual([m[1] for m in messages(self.b, guest)], texts)
+        self.assertEqual(peer.sync(self.a, room)["received"], 12)
+        self.assertEqual(peer.sync(self.b, guest)["sent"], 0)
+
     def test_registered_number_decline_redial_and_hangup(self):
         room, guest = self.connect()
         a = peer.register(self.a, ORIGIN, room=room)
@@ -451,6 +526,85 @@ class CallTests(unittest.TestCase):
         self.assertEqual(peer.history(self.b, guest)["quarantined"], 1)
         self.assertEqual(messages(self.b, guest), [(1, "valid", None)])
         self.assertEqual(peer.sync(self.a, room)["received"], 1)
+
+    def test_busy_guest_yields_before_retry_and_cannot_block_another_guest(self):
+        host, b, c, left, right = self.conference()
+        # Give the first leg in the host's poll order two pages.
+        guests = sorted([(b, self.b, left), (c, self.c, right)])
+        for (_, db, room), count in zip(guests, (11, 1)):
+            for i in range(count):
+                post(db, room, f"ready {i}")
+            peer.sync(db, room)
+        busy, quiet = [s["pair"] for s in peer.legs(self.a, host)]
+        pulls = []
+
+        def interrupted(origin, op, token, data):
+            if op == "pull":
+                pulls.append(data["pair"])
+                if pulls.count(busy) == 2:
+                    raise TimeoutError()
+            return self.request(origin, op, token, data)
+
+        with patch.object(peer, "request", interrupted):
+            stats = peer.sync(self.a, host)
+        self.assertEqual(pulls, [busy, quiet, busy])
+        self.assertEqual((stats["connected"], stats["failed"]), (1, 1))
+        self.assertEqual(stats["received"], 11)
+        self.assertEqual(peer.sync(self.a, host)["received"], 1)
+        self.assertEqual(len(messages(self.a, host)), 12)
+
+    def test_extra_pages_do_not_expand_the_outbound_message_batch(self):
+        room, guest = self.connect()
+        for i in range(31):
+            post(self.a, room, f"draft {i}")
+        for i in range(11):
+            post(self.b, guest, f"request {i}")
+        peer.sync(self.b, guest)
+        stats = peer.sync(self.a, room)
+        # Thirty drafts and eleven receipts. The last draft waits for another sync.
+        self.assertEqual((stats["received"], stats["sent"]), (11, 41))
+        self.assertEqual(peer.sync(self.b, guest)["received"], 41)
+        self.assertEqual(peer.sync(self.a, room)["sent"], 1)
+
+    def test_worker_respects_batch_limit_and_keeps_auto_replies_off(self):
+        room, guest = self.connect()
+        for i in range(11):
+            post(self.a, room, f"request {i}")
+        peer.sync(self.a, room)
+        output = io.StringIO()
+        argv = [
+            "peer.py",
+            "--call",
+            guest,
+            "run",
+            "--cycles",
+            "1",
+            "--max-batches",
+            "1",
+        ]
+        with patch("sys.argv", argv), redirect_stdout(output):
+            peer.dispatch(self.b, peer.options())
+        stats = json.loads(output.getvalue())
+        self.assertTrue(stats["more_possible"])
+        self.assertEqual(stats["received"], 10)
+        with patch("sys.argv", ["peer.py", "--call", guest, "sync"]):
+            self.assertEqual(peer.dispatch(self.b, peer.options())["received"], 1)
+        self.assertEqual(len(messages(self.b, guest)), 11)
+
+    def test_demo_worker_reports_both_syncs_and_the_last_backlog_hint(self):
+        room, guest = self.connect()
+        post(self.a, room, peer.DEMO[0])
+        for i in range(10):
+            post(self.a, room, f"other {i}")
+        peer.sync(self.a, room)
+        output = io.StringIO()
+        argv = ["peer.py", "run", "--demo", "--cycles", "1", "--max-batches", "1"]
+        with patch("sys.argv", argv), redirect_stdout(output):
+            peer.dispatch(self.b, peer.options())
+        stats = json.loads(output.getvalue())
+        self.assertEqual((stats["received"], stats["sent"]), (11, 12))
+        self.assertFalse(stats.get("more_possible"))
+        self.assertEqual(len(messages(self.b, guest)), 12)
 
     def test_one_offline_leg_does_not_block_other_participants(self):
         peer.register(self.a, ORIGIN, self.issuer)

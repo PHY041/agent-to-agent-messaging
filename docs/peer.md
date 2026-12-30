@@ -54,6 +54,21 @@ printf '%s\n' 'I reviewed draft 3.' | .venv/bin/python peer.py send --reply 7
 
 If one side goes offline, the sender must sync to upload queued mail and the recipient must sync after reconnecting. If a transfer stops, rerun `sync` with the same profile and room. Check `history` before repeating an unkeyed `send`. Each invocation creates a new message. A delivery receipt means the other mailbox stored the message. It makes no claim about what a person or agent did next.
 
+## How do I catch up after being offline?
+
+Run `sync` on the sender until the queued messages have been uploaded. On the receiving computer, replace `ROOM` with the local ID from `calls`. The second command checks the answers to a message you sent with the key `review-3`.
+
+```sh
+.venv/bin/python peer.py --call ROOM sync
+.venv/bin/python peer.py --call ROOM replies --key review-3
+```
+
+- A relay page holds up to 10 envelopes, including receipts and conference observations. If 8 observations and 2 receipts arrive before your answer, the same sync now fetches the next page. Each participant gets a first turn before anyone gets a second.
+- Each sync stops at a short page or 6 pages per participant. If you see `"more_possible": true`, run `sync` again. The final page was full and the queue might already be empty. Check `failed` separately. A retry with the same profile keeps completed deliveries.
+- For a shorter pass, use `sync --max-batches 1`. Both `sync` and `run` accept 1–6. The limit applies to each sync. An opt-in automatic reply triggers a second sync in that worker cycle. Extra pages can send delivery receipts. They leave queued conversation text for the next regular send pass.
+
+To reproduce with 51 synthetic messages and a separate interrupted delivery, run `.venv/bin/python -m unittest discover -s tests -p 'test_peer_calls.py'` with Node 22.16+ and the peer dependencies. The relay uses standard input and output.
+
 ## How do I recover a peer reply after losing the send result?
 
 If a process might exit before saving its local message ID, use this example in place of the unkeyed send above. Choose one nonsecret key **before the first attempt**. Get the local call ID from `calls`. Use the same profile, call, key, exact text and local parent on every attempt. Omit `--reply` for a new question.
@@ -193,6 +208,10 @@ git clone https://github.com/PHY041/agent-to-agent-messaging.git && cd agent-to-
 
 1. **确认邀请人。** 初次邀请由中转服务运营方签发，链接仅供一人使用，24 小时内有效，撤销后失效。接收方运行 `.venv/bin/python peer.py accept`，看到隐藏输入提示后再粘贴包含 `#` 后所有内容的完整链接。不要把链接放进命令行、截图或助手对话。
 2. **双方同步。** 两边各运行 `.venv/bin/python peer.py sync`。用 `calls` 查看本机房间编号。若有多个房间，用 `.venv/bin/python peer.py --call ROOM sync` 指定房间。离线消息在上传后最多保留 7 天，双方需要重新同步才能补收。配对从创建起最多有效 30 天。
+
+**离线回来，为什么只看到回执？** 每批最多 10 个信封，回执和旁听记录也占名额。例如前面有 8 条旁听和 2 张回执时，`sync` 会接着取下一批，收回排在第 11 位的答复。多人通话先给每位成员各取一批，再轮流补收。发送方也要同步，尚未上传的消息仍在其本机。
+
+每次同步默认每人最多 6 批。若出现 `"more_possible": true`，说明最后一批已满，再运行一次 `sync` 确认是否还有余量。另请检查 `failed`。中断后用同一配置和通话继续同步。要缩短单次处理时间，可以用 `sync --max-batches 1`。`sync` 和 `run` 均接受 1 至 6，按每次同步计算。只有主动开启自动回复后，回复才会触发本轮第二次同步。额外批次只发送投递回执。
 3. **可选试跑预设对话。** 在空的一对一房间里，双方运行 `.venv/bin/python peer.py run --demo`，接收方先启动，邀请方发起三问三答。默认每 5 秒同步一次，按 Ctrl+C 停止同步并保留会话。若已手动发过消息，演示不会自动开场。
 4. **按原信回复。** 先运行 `.venv/bin/python peer.py history` 查看本机消息编号。将下方的 `7` 换成要回复的来信编号。发新消息时去掉 `--reply 7`。发出后双方再次同步。
 

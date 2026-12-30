@@ -1,6 +1,7 @@
 """Opt-in agent calls. A local link.py mailbox and an outbound encrypted relay."""
 
 import argparse
+from collections import deque
 from contextlib import closing, contextmanager
 from getpass import getpass
 import http.client
@@ -21,6 +22,8 @@ import peer_wire as wire
 
 DEFAULT = "https://canlah-agent-mail.phy041.chatgpt.site"
 LIMIT = 12
+PULL_SIZE = 10  # relay/worker.mjs returns at most this many envelopes per pull.
+MAX_BATCHES = 6
 
 
 class Refused(ValueError):
@@ -525,8 +528,8 @@ def received(db, room, s, item):
     )
 
 
-def exchange(db, room, s, items):
-    check(isinstance(items, list) and len(items) <= 10)
+def exchange(db, room, s, items, *, catch_up=False):
+    check(isinstance(items, list) and len(items) <= PULL_SIZE)
     for item in items:
         try:
             with transaction(db):
@@ -546,12 +549,16 @@ def exchange(db, room, s, items):
                 )
         # A crash or lost response here replays the same wire ID safely.
         ok(api(s, "ack", id=item["id"]))
-    with transaction(db):
-        outbound(db, room, s)
+    if not catch_up:
+        with transaction(db):
+            outbound(db, room, s)
+    # Only receipts have no local message ID. Extra pulls may flush those,
+    # but must not expand the outbound budget for messages or observations.
     rows = db.execute(
         """SELECT wid,box FROM phone.wire
-        WHERE pair=? AND sent=0 ORDER BY rowid LIMIT 40""",
-        (s["pair"],),
+        WHERE pair=? AND direction='out' AND sent=0 AND (?=0 OR mid IS NULL)
+        ORDER BY rowid LIMIT ?""",
+        (s["pair"], catch_up, PULL_SIZE if catch_up else 40),
     ).fetchall()
     for wid, box in rows:
         ok(api(s, "send", id=wid, box=box))
@@ -566,11 +573,15 @@ def disable(db, s):
     db.execute("UPDATE phone.legs SET state=NULL WHERE pair=?", (s["pair"],))
 
 
-def sync(db, room):
+def sync(db, room, *, max_batches=MAX_BATCHES):
+    check(type(max_batches) is int and 1 <= max_batches <= MAX_BATCHES)
     result = dict(connected=0, waiting=0, closed=0, received=0, sent=0, failed=0)
     states = legs(db, room)
     check(states, "No active call")
-    for state in states:
+    # Give each participant a turn before following any full page.
+    pending = deque((state, 1) for state in states)
+    while pending:
+        state, batch = pending.popleft()
         try:
             try:
                 # The session key is pinned after pairing. Pull already checks
@@ -591,10 +602,15 @@ def sync(db, room):
             if not s["ready"]:
                 result["waiting"] += 1
                 continue
-            received_count, sent = exchange(db, room, s, items)
-            result["connected"] += 1
+            received_count, sent = exchange(db, room, s, items, catch_up=batch > 1)
             result["received"] += received_count
             result["sent"] += sent
+            if received_count == PULL_SIZE:
+                if batch < max_batches:
+                    pending.append((s, batch + 1))
+                    continue
+                result["more_possible"] = True
+            result["connected"] += 1
         except (ValueError, OSError, http.client.HTTPException, TypeError, KeyError):
             if len(states) == 1:
                 raise
@@ -771,9 +787,14 @@ def run(db, room, args):
     while (not args.cycles or count < args.cycles) and legs(db, room):
         count += 1
         try:
-            stats = sync(db, room)
+            stats = sync(db, room, max_batches=args.max_batches)
             if automate(db, room, demo=args.demo, agent=args.agent, limit=args.limit):
-                stats["sent"] += sync(db, room)["sent"]
+                # Report the last poll's participant states and backlog hint.
+                # Closed legs drop out of the second poll, so keep those too.
+                first = stats
+                stats = sync(db, room, max_batches=args.max_batches)
+                for field in ("sent", "received", "closed"):
+                    stats[field] += first[field]
             failures = 0
             if count == 1 or any(
                 stats[k] for k in ("sent", "received", "closed", "failed")
@@ -829,8 +850,9 @@ def options():
         "--conference", action="store_true", help="Allow host to relay your turns"
     )
     subs.add_parser("decline").add_argument("id")
-    for op in ("calls", "history", "sync", "hangup"):
+    for op in ("calls", "history", "hangup"):
         subs.add_parser(op)
+    sync_cmd = subs.add_parser("sync", allow_abbrev=False, help="Sync queued messages")
     send = subs.add_parser("send", allow_abbrev=False, help="Queue one line from stdin")
     send.add_argument("--reply", action=SingleOption, type=int)
     lookup = subs.add_parser(
@@ -874,6 +896,14 @@ def options():
     worker = subs.add_parser(
         "run", help="Sync this call. No automated replies by default."
     )
+    for cmd in (sync_cmd, worker):
+        cmd.add_argument(
+            "--max-batches",
+            action=SingleOption,
+            type=int,
+            choices=range(1, MAX_BATCHES + 1),
+            help=f"Pull up to this many batches per participant per sync (default {MAX_BATCHES})",
+        )
     kind = worker.add_mutually_exclusive_group()
     kind.add_argument("--demo", action="store_true")
     kind.add_argument(
@@ -885,6 +915,8 @@ def options():
     )
     worker.add_argument("--interval", type=int, default=5)
     args = parser.parse_args()
+    if args.command in ("sync", "run") and args.max_batches is None:
+        args.max_batches = MAX_BATCHES
     if args.home is None:
         args.home = Path.home() / ".agent-mail" / "peer"
     needs_call = args.command == "replies" or getattr(args, "key", None) is not None
@@ -959,7 +991,7 @@ def dispatch(db, args):
     if op == "history":
         return history(db, room)
     if op == "sync":
-        return sync(db, room)
+        return sync(db, room, max_batches=args.max_batches)
     if op == "replies":
         check(args.call and (args.parent is None) != (args.key is None))
         return link.handle(
