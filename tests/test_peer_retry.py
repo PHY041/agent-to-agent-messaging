@@ -126,6 +126,74 @@ class PeerRetryTests(unittest.TestCase):
         self.assertEqual(peer.legs(self.db, self.room), [])
         self.cli(*self.call, "send", "--key", "new", reject=True)
 
+    def test_outbox_scopes_counts_and_one_send_without_changing_either_store(self):
+        key = ("--key", "draft")
+        mid = self.cli(*self.call, "send", *key)["queued"]
+        self.cli("--call", self.new_call(), "send", *key)
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "incoming", source="friend")
+        stores = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [path.read_bytes() for path in stores]
+        read = (*self.call, "outbox")
+        summary = dict(
+            queued=1,
+            upload_unconfirmed=0,
+            awaiting_receipt=0,
+            acknowledged=0,
+            answered=0,
+            closed_unconfirmed=0,
+        )
+        counts = self.cli(*read)
+        self.assertEqual(counts, summary)
+        self.assertTrue(all(type(count) is int for count in counts.values()))
+        expected = dict(id=mid, recipients={"friend": "queued"})
+        self.assertEqual(self.cli(*read, *key), expected)
+        self.assertEqual(self.cli(*read, "--id", str(mid)), expected)
+        self.assertEqual([path.read_bytes() for path in stores], before)
+
+        (leg,) = peer.legs(self.db, self.room)
+        peer.disable(self.db, leg)
+        self.assertEqual(self.cli(*read), dict(summary, queued=0, closed_unconfirmed=1))
+        self.assertEqual(
+            self.cli(*read, *key),
+            dict(id=mid, recipients={"friend": "closed_unconfirmed"}),
+        )
+        self.assertEqual(peer.legs(self.db, self.room), [])
+
+    def test_outbox_fails_closed_on_inconsistent_transport_metadata(self):
+        mid = self.cli(*self.call, "send", "--key", "check")["queued"]
+        (leg,) = peer.legs(self.db, self.room)
+        self.db.execute(
+            "INSERT INTO phone.wire VALUES(?,?,?,NULL,'in',1)",
+            (leg["pair"], peer.wire.new_id(), mid),
+        )
+        self.cli(*self.call, "outbox", "--key", "check", reject=True)
+        self.db.execute("DELETE FROM phone.legs WHERE room=?", (self.room,))
+        self.cli(*self.call, "outbox", reject=True)
+
+    def test_outbox_rejects_ambiguous_foreign_or_invalid_selectors(self):
+        mid = str(self.cli(*self.call, "send", "--key", "mine")["queued"])
+        self.cli("outbox", reject=True)
+        self.cli("outbox", "--id", mid, reject=True)
+        with peer.transaction(self.db):
+            other = peer.post(
+                self.db, self.room, "incoming", source="friend", key="peer:remote"
+            )
+        elsewhere = ("--call", self.new_call(), "outbox")
+        self.cli(*elsewhere, "--id", mid, reject=True)
+        self.cli(*elsewhere, "--key", "mine", reject=True)
+        for args in (
+            ("--id", str(other)),
+            ("--key", "remote"),
+            ("--id", "0"),
+            ("--key", "bad key"),
+            ("--id", mid, "--id", mid),
+            ("--key", "mine", "--key", "mine"),
+            ("--id", mid, "--key", "mine"),
+        ):
+            with self.subTest(args=args):
+                self.cli(*self.call, "outbox", *args, reject=True)
+
     def test_replies_page_only_direct_answers_in_one_call_after_hangup(self):
         key = ("--key", "review")
         read = (*self.call, "replies", *key)
@@ -175,6 +243,7 @@ class PeerRetryTests(unittest.TestCase):
         last = self.cli(*read, "--after", str(first["next_after"]), profile=snapshot)
         self.assertEqual([r["id"] for r in last["messages"]], ids[20:])
         self.assertNotIn("next_after", last)
+        self.cli(*self.call, "outbox", profile=snapshot, reject=True)
         self.assertEqual((snapshot / "mail.db").read_bytes(), mail)
         self.assertFalse((snapshot / "phone.db").exists())
 
@@ -214,7 +283,7 @@ class PeerRetryTests(unittest.TestCase):
 
     def test_local_reads_cannot_initialize_missing_profile(self):
         missing = self.home / "missing"
-        for op in ("lookup", "replies"):
+        for op in ("lookup", "replies", "outbox"):
             self.cli(*self.call, op, "--key", "missing", profile=missing, reject=True)
             self.assertFalse(missing.exists())
 

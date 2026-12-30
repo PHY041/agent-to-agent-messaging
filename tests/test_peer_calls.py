@@ -288,6 +288,45 @@ class CallTests(unittest.TestCase):
         self.assertEqual(peer.sync(self.a, room)["sent"], 0)
         self.assertEqual(len(messages(self.b, guest)), 1)
 
+    def test_outbox_distinguishes_31st_local_message_from_uploaded_batch(self):
+        room, guest = self.connect()
+        with peer.transaction(self.a):
+            ids = [peer.post(self.a, room, f"item {i}") for i in range(31)]
+        first = peer.sync(self.a, room)
+        self.assertEqual(first["sent"], 30)
+        self.assertEqual(first["outbox"]["queued"], 1)
+        self.assertEqual(first["outbox"]["awaiting_receipt"], 30)
+        last = peer.outbox(self.a, room, mid=ids[-1])
+        self.assertEqual(last["recipients"], {"friend": "queued"})
+        # The recipient has stored the first batch. Local evidence changes
+        # only when this side collects the receipts.
+        self.assertEqual(sum(peer.sync(self.b, guest)["outbox"].values()), 0)
+        self.assertEqual(peer.outbox(self.a, room), first["outbox"])
+        second = peer.sync(self.a, room)["outbox"]
+        self.assertEqual(second["queued"], 0)
+        self.assertEqual(second["awaiting_receipt"], 1)
+        self.assertEqual(second["acknowledged"], 30)
+        peer.sync(self.b, guest)
+        self.assertEqual(peer.sync(self.a, room)["outbox"]["acknowledged"], 31)
+
+    def test_lost_upload_response_can_be_confirmed_by_a_receipt(self):
+        room, guest = self.connect()
+        mid = post(self.a, room, "Check")
+        self.drop = ("send", "after")
+        with self.assertRaises(TimeoutError):
+            peer.sync(self.a, room)
+        self.assertEqual(peer.outbox(self.a, room)["upload_unconfirmed"], 1)
+        peer.sync(self.b, guest)
+        # Lose the retry before upload. The receipt is already committed.
+        self.drop = ("send", "before")
+        with self.assertRaises(TimeoutError):
+            peer.sync(self.a, room)
+        result = peer.outbox(self.a, room, mid=mid)
+        self.assertEqual(result["recipients"], {"friend": "acknowledged"})
+        peer.sync(self.a, room)
+        self.assertEqual(peer.sync(self.b, guest)["received"], 0)
+        self.assertEqual(len(messages(self.b, guest)), 1)
+
     def test_one_sync_recovers_51_messages_in_order_with_one_receipt_each(self):
         room, guest = self.connect()
         texts = [f"offline {i}" for i in range(51)]
@@ -420,6 +459,25 @@ class CallTests(unittest.TestCase):
                 peer.answer(db, ORIGIN, ring["id"])
             rooms.append(peer.answer(db, ORIGIN, ring["id"], conference=True))
         return host, b, c, *rooms
+
+    def test_outbox_counts_each_guest_without_counting_forwarded_observations(self):
+        host, b, c, left, right = self.conference()
+        mid = post(self.a, host, "Ready?")
+        self.assertEqual(peer.sync(self.a, host)["outbox"]["awaiting_receipt"], 2)
+        peer.sync(self.b, left)
+        [(local, _, _)] = messages(self.b, left)
+        post(self.b, left, "Yes", local)
+        peer.sync(self.b, left)
+        peer.sync(self.a, host)
+        peer.sync(self.a, host)
+        self.assertEqual(
+            peer.outbox(self.a, host, mid=mid)["recipients"],
+            {"n" + b: "answered", "n" + c: "awaiting_receipt"},
+        )
+        peer.hangup(self.c, right)
+        final = peer.sync(self.a, host)["outbox"]
+        self.assertEqual(sum(final.values()), 2)
+        self.assertEqual((final["answered"], final["closed_unconfirmed"]), (1, 1))
 
     def test_host_can_read_one_guests_reply_after_both_guests_answer(self):
         host, b, c, left, right = self.conference()
@@ -587,6 +645,7 @@ class CallTests(unittest.TestCase):
         stats = json.loads(output.getvalue())
         self.assertTrue(stats["more_possible"])
         self.assertEqual(stats["received"], 10)
+        self.assertEqual(sum(stats["outbox"].values()), 0)
         with patch("sys.argv", ["peer.py", "--call", guest, "sync"]):
             self.assertEqual(peer.dispatch(self.b, peer.options())["received"], 1)
         self.assertEqual(len(messages(self.b, guest)), 11)
@@ -604,6 +663,8 @@ class CallTests(unittest.TestCase):
         stats = json.loads(output.getvalue())
         self.assertEqual((stats["received"], stats["sent"]), (11, 12))
         self.assertFalse(stats.get("more_possible"))
+        self.assertEqual(stats["outbox"]["awaiting_receipt"], 1)
+        self.assertEqual(sum(stats["outbox"].values()), 1)
         self.assertEqual(len(messages(self.b, guest)), 12)
 
     def test_one_offline_leg_does_not_block_other_participants(self):
