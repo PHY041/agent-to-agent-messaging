@@ -108,6 +108,86 @@ class CallTests(unittest.TestCase):
         self.assertEqual(peer.sync(self.a, room)["connected"], 1)
         return room, guest
 
+    def test_same_key_retries_across_both_sides_of_sync(self):
+        room, guest = self.connect()
+        question = post(self.a, room, "Review?")
+        peer.sync(self.a, room)
+        peer.sync(self.b, guest)
+        [(local, _, _)] = messages(self.b, guest)
+        args = Namespace(
+            command="send", origin=ORIGIN, call=guest, reply=local, key="job-7"
+        )
+        with patch.object(link, "read_note", return_value="Approved"):
+            first = peer.dispatch(self.b, args)
+            self.assertFalse(first["duplicate"])
+            retry = dict(queued=first["queued"], duplicate=True)
+            self.assertEqual(peer.dispatch(self.b, args), retry)
+            peer.sync(self.b, guest)
+            peer.sync(self.a, room)
+            peer.sync(self.b, guest)
+            self.assertEqual(peer.dispatch(self.b, args), retry)
+        self.assertEqual(peer.sync(self.b, guest)["sent"], 0)
+        self.assertEqual(peer.sync(self.a, room)["received"], 0)
+        self.assertEqual([m[2] for m in messages(self.a, room)], [None, question])
+        args.command = "lookup"
+        self.assertEqual(
+            peer.dispatch(self.b, args)["recipients"], {"friend": "acknowledged"}
+        )
+
+    def test_departed_guest_cannot_receive_a_new_reply_or_change_a_broadcast(self):
+        room = peer.add_call(
+            self.a,
+            [
+                dict(pair=wire.new_id(), role=name, side="owner", ready=True)
+                for name in ("left", "right")
+            ],
+        )
+        args = Namespace(
+            command="send", origin=ORIGIN, call=room, reply=None, key="update"
+        )
+        with patch.object(link, "read_note", return_value="Update"):
+            peer.dispatch(self.a, args)
+            with peer.transaction(self.a):
+                mid = peer.post(self.a, room, "Question", source="left")
+                peer.disable(self.a, peer.legs(self.a, room)[0])
+            with self.assertRaises(ValueError):
+                peer.dispatch(self.a, args)
+            args.key, args.reply = "new", mid
+            with self.assertRaises(ValueError):
+                peer.dispatch(self.a, args)
+        self.assertEqual(link.recipients(self.a, mid), {"me": "pending"})
+        with patch.object(peer, "respond") as responder:
+            self.assertEqual(peer.automate(self.a, room, agent="test"), 0)
+            responder.assert_not_called()
+        args.command, args.key = "lookup", "update"
+        self.assertEqual(
+            set(peer.dispatch(self.a, args)["recipients"]), {"left", "right"}
+        )
+        self.assertEqual(len(messages(self.a, room)), 2)
+
+    def test_guest_hangs_up_during_automatic_reply(self):
+        room = peer.add_call(
+            self.a,
+            [
+                dict(pair=wire.new_id(), role=name, side="owner", ready=True)
+                for name in ("left", "right")
+            ],
+        )
+        with peer.transaction(self.a):
+            left = peer.post(self.a, room, "First", source="left")
+            right = peer.post(self.a, room, "Second", source="right")
+
+        def respond(_, messages):
+            if messages[-1]["text"] == "First":
+                peer.disable(self.a, peer.legs(self.a, room)[0])
+            return "Done"
+
+        with patch.object(peer, "respond", side_effect=respond):
+            self.assertEqual(peer.automate(self.a, room, agent="test"), 1)
+        self.assertEqual(link.recipients(self.a, left), {"me": "pending"})
+        self.assertEqual(link.recipients(self.a, right), {"me": "answered"})
+        self.assertEqual(messages(self.a, room)[-1][2], right)
+
     def test_offline_delivery_and_reply_mapping_across_local_ids(self):
         # Advance only A's local sequence. An ID copied across the relay would
         # now attach the first reply to an unrelated room.

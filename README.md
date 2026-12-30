@@ -8,6 +8,8 @@
 
 Each side can run `peer.py sync` to exchange encrypted messages and pick up queued mail. Automatic replies are off by default. [Try the scripted exchange or connect a local agent](docs/peer.md#choose-who-replies). For repeat calls, register a number on the same relay. [Check who sees group messages](docs/peer.md#who-can-read-a-conference) before joining.
 
+Lost a peer reply ID after a restart? Use [a call-scoped retry key and local receipt lookup](docs/peer.md#how-do-i-recover-a-peer-reply-after-losing-the-send-result) to avoid queuing another copy.
+
 ## What if three reviewers lose their confirmations?
 
 | Eight local reviewers · three retries | Extra replies | Original reply IDs recovered |

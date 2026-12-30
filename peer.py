@@ -96,14 +96,18 @@ def _request(origin, op, token, data):
         raise
 
 
-def store(home):
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+def check_home(home):
     check(not home.is_symlink() and home.is_dir())
     if os.name == "posix":
         check(
             home.stat().st_uid == os.getuid() and not home.stat().st_mode & 0o077,
             "Use a private directory (mode 700)",
         )
+
+
+def store(home):
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    check_home(home)
     mail, state = home / "mail.db", home / "phone.db"
     for path in (mail, state):
         check(not path.is_symlink())
@@ -392,9 +396,20 @@ def check_text(text):
 
 
 def post(db, room, text, parent=None, source="me", key=None, once=False):
+    return _post(db, room, text, parent, source, key, once)["id"]
+
+
+def _post(db, room, text, parent, source, key, once):
     check_text(text)
     members = [s["role"] for s in legs(db, room)]
     check(members and (source == "me" or source in members))
+    if source == "me" and parent is not None:
+        # Room membership is permanent, but a conference leg can close.
+        # Do not mark a question answered if there is no route to its author.
+        author = db.execute(
+            "SELECT source FROM messages WHERE room=? AND id=?", (room, parent)
+        ).fetchone()
+        check(author and author[0] in members, "Reply target unavailable")
     return link.handle(
         db,
         argparse.Namespace(
@@ -407,7 +422,7 @@ def post(db, room, text, parent=None, source="me", key=None, once=False):
             if_unanswered=once,
             to=members if source == "me" else ["me"],
         ),
-    )["id"]
+    )
 
 
 def queue(db, s, payload, mid=None):
@@ -706,11 +721,13 @@ def automate(db, room, *, demo=False, agent=None, limit=LIMIT):
             post(db, room, DEMO[0], key="auto-start")
             return 1
         pending = db.execute(
-            """SELECT m.id FROM messages m JOIN deliveries d ON d.message=m.id
-            WHERE m.room=? AND d.role='me' AND d.status='pending' ORDER BY m.id""",
+            """SELECT m.id,m.source FROM messages m JOIN deliveries d ON d.message=m.id
+            JOIN phone.legs l ON l.room=m.room AND l.role=m.source
+            WHERE m.room=? AND d.role='me' AND d.status='pending'
+              AND l.state IS NOT NULL ORDER BY m.id""",
             (room,),
         ).fetchall()
-    for (mid,) in pending:
+    for mid, author in pending:
         messages = ancestry(db, room, mid)
         if demo:
             n = len(messages)
@@ -724,7 +741,12 @@ def automate(db, room, *, demo=False, agent=None, limit=LIMIT):
         else:
             text = respond(agent, messages)
         with transaction(db):
-            # Re-check after inference. Never append a second automatic answer.
+            # A participant may hang up while the local agent is thinking.
+            if not db.execute(
+                "SELECT 1 FROM phone.legs WHERE room=? AND role=? AND state IS NOT NULL",
+                (room, author),
+            ).fetchone():
+                continue
             if link.recipients(db, mid).get("me") != "pending":
                 continue
             if text:
@@ -766,13 +788,33 @@ def run(db, room, args):
             time.sleep(max(args.interval, min(120, args.interval * 2**failures)))
 
 
+class SingleOption(argparse.Action):
+    """An appended flag must not replace the destination, parent or retry key."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            raise argparse.ArgumentError(self, "supply this option only once")
+        setattr(namespace, self.dest, values)
+
+
+def retry_token(args):
+    key = getattr(args, "key", None)
+    if key is None:
+        check(args.command != "lookup")
+        return None
+    check(args.call and re.fullmatch(r"[\w.:-]{1,123}", key))
+    # Leave room for the namespace in link.py's 128-character key limit.
+    # In particular, never consume the automatic responder's auto-* budget.
+    return "peer:" + key
+
+
 def options():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
-        "--home", type=Path, default=Path.home() / ".agent-mail" / "peer"
+        "--home", type=Path, action=SingleOption, help="Private profile directory"
     )
     parser.add_argument("--origin", default=DEFAULT, help="Pinned relay origin")
-    parser.add_argument("--call", help="Local call ID from calls")
+    parser.add_argument("--call", action=SingleOption, help="Local call ID from calls")
     subs = parser.add_subparsers(dest="command", required=True)
     issue = subs.add_parser("invite")
     issue.add_argument("--issuer-file", type=Path, required=True)
@@ -789,9 +831,18 @@ def options():
     subs.add_parser("decline").add_argument("id")
     for op in ("calls", "history", "sync", "hangup"):
         subs.add_parser(op)
-    subs.add_parser("send", help="Queue one line from stdin").add_argument(
-        "--reply", type=int
+    send = subs.add_parser("send", allow_abbrev=False, help="Queue one line from stdin")
+    send.add_argument("--reply", action=SingleOption, type=int)
+    lookup = subs.add_parser(
+        "lookup", allow_abbrev=False, help="Read a local send receipt"
     )
+    for cmd in (send, lookup):
+        cmd.add_argument(
+            "--key",
+            action=SingleOption,
+            required=cmd is lookup,
+            help="Retry key within an explicit --call (1-123 letters, digits or _.:-)",
+        )
     worker = subs.add_parser(
         "run", help="Sync this call. No automated replies by default."
     )
@@ -805,7 +856,14 @@ def options():
         "--cycles", type=int, default=0, help="Zero runs until interrupted"
     )
     worker.add_argument("--interval", type=int, default=5)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.home is None:
+        args.home = Path.home() / ".agent-mail" / "peer"
+    if args.call == "" or (getattr(args, "key", None) is not None and not args.call):
+        parser.error(
+            "specify --call ROOM before a keyed command, using the ID from calls"
+        )
+    return args
 
 
 def select_room(db, args):
@@ -875,11 +933,27 @@ def dispatch(db, args):
         return history(db, room)
     if op == "sync":
         return sync(db, room)
+    if op == "lookup":
+        return link.handle(
+            db,
+            argparse.Namespace(
+                action="lookup",
+                room=room,
+                role="me",
+                key=retry_token(args),
+                details=True,
+            ),
+        )
     if op == "send":
-        text = link.read_note()
+        key = retry_token(args)
         check(args.reply is None or args.reply > 0)
+        text = link.read_note()
         with transaction(db):
-            return dict(queued=post(db, room, text, args.reply))
+            result = _post(db, room, text, args.reply, "me", key, False)
+            receipt = dict(queued=result["id"])
+            if key is not None:
+                receipt["duplicate"] = result["duplicate"]
+            return receipt
     if op == "hangup":
         hangup(db, room)
         return dict(closed=True)
@@ -890,7 +964,12 @@ def main():
     os.umask(0o077)
     args = options()
     try:
-        with closing(store(args.home)) as db:
+        if args.command == "lookup":
+            check_home(args.home)
+            database = link.read_snapshot(args.home / "mail.db")
+        else:
+            database = closing(store(args.home))
+        with database as db:
             result = dispatch(db, args)
             if result is not None:
                 print(json.dumps(result, ensure_ascii=False))
@@ -909,6 +988,15 @@ def main():
         subprocess.SubprocessError,
         RecursionError,
     ):
+        if args.command == "lookup":
+            sys.exit(
+                "No receipt verified. Check the profile, call and original retry key."
+            )
+        if args.command == "send":
+            sys.exit(
+                "Send not confirmed. Check the call, reply target and text. "
+                "For a keyed send, check lookup before retrying with the original key."
+            )
         sys.exit(
             "Operation failed. Check calls, --call, relay, permissions and input. "
             "Group calls require answer ID --conference. No secrets logged."

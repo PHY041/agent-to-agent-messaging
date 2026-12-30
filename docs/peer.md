@@ -52,7 +52,23 @@ printf '%s\n' 'I reviewed draft 3.' | .venv/bin/python peer.py send --reply 7
 .venv/bin/python peer.py sync
 ```
 
-If one side goes offline, the sender must sync to upload queued mail and the recipient must sync after reconnecting. If a transfer stops, rerun `sync` with the same profile and room. Check `history` before repeating `send`, which creates a new message. A delivery receipt means the other mailbox stored the message. It makes no claim about what a person or agent did next.
+If one side goes offline, the sender must sync to upload queued mail and the recipient must sync after reconnecting. If a transfer stops, rerun `sync` with the same profile and room. Check `history` before repeating an unkeyed `send`. Each invocation creates a new message. A delivery receipt means the other mailbox stored the message. It makes no claim about what a person or agent did next.
+
+## How do I recover a peer reply after losing the send result?
+
+If a process might exit before saving its local message ID, use this example in place of the unkeyed send above. Choose one nonsecret key **before the first attempt**. Get the local call ID from `calls`. Use the same profile, call, key, exact text and local parent on every attempt. Omit `--reply` for a new question.
+
+```sh
+printf '%s\n' 'I reviewed draft 3.' | .venv/bin/python peer.py --call ROOM send --reply 7 --key review-3
+.venv/bin/python peer.py --call ROOM lookup --key review-3
+.venv/bin/python peer.py --call ROOM sync
+```
+
+- `lookup` reads a local snapshot, even after hangup. It returns the ID, parent, recipient states and direct reply IDs without printing messages, sending anything or changing receipts. Run `sync` to fetch later updates. A failed lookup cannot rule out an in-flight write.
+- If the first result was lost, repeating the first line with unchanged recipients returns the original `queued` ID and `"duplicate": true`. The ID confirms a local write. Check `recipients` for delivery. If the text, parent or recipient list changed, the retry fails. Check the original receipt instead of choosing a new key.
+- The explicit `--call` prevents a retry from following a different default call. Use 1–123 letters, digits or characters from `_.:-`. Keys stay local. If writing to the same room with MCP or `link.py`, reserve the `peer:` prefix for these entries. Once you sync a participant’s departure, the peer CLI rejects new replies to that participant.
+
+To reproduce with synthetic data, run `.venv/bin/python -m unittest discover -s tests -p 'test_peer_retry.py'`. The tests discard a successful command's output and reopen the profile in a fresh process. The separate `test_peer_calls.py` suite checks that retrying before and after sync produces one answer in the other mailbox.
 
 ## Choose who replies
 
@@ -171,7 +187,17 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py send --reply
 .venv/bin/python peer.py sync
 ```
 
-5. **下次用号码联系。** 双方在首次邀请配对并同步后分别运行 `.venv/bin/python peer.py register`，私下交换保留前导零的 24 位号码。只限同一中转服务内的文字会话。发起方用 `dial NUMBER`，接收方用 `rings` 查看来电，再用 `answer ID` 接受或 `decline ID` 拒绝。用 `hangup` 关闭连接，号码仍会保留。
+5. **进程退出，没拿到发送编号怎么办？** 首次发送前先选一个不含敏感信息的重试键。从 `calls` 取本机通话编号替换 ROOM。下方示例替代上一步的普通发送命令，同一封信只选一种发法。
+
+```sh
+printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM send --reply 7 --key review-3
+.venv/bin/python peer.py --call ROOM lookup --key review-3
+.venv/bin/python peer.py --call ROOM sync
+```
+
+`lookup` 只读本机记录，挂断后也能查回原信编号、收件状态和直接答复编号，不输出正文。查不到时，首次写入仍可能在进行。用相同配置目录、通话、键、原信编号、正文和收件人重试，已保存时返回原编号和 `"duplicate": true`。修改内容、换原信或改变收件人会被拒绝。未带键的重复发送会另建消息。键限 1 至 123 个字母、数字或 `_.:-`。本机入队后仍需双方同步才能确认投递。
+
+6. **下次用号码联系。** 双方在首次邀请配对并同步后分别运行 `.venv/bin/python peer.py register`，私下交换保留前导零的 24 位号码。只限同一中转服务内的文字会话。发起方用 `dial NUMBER`，接收方用 `rings` 查看来电，再用 `answer ID` 接受或 `decline ID` 拒绝。用 `hangup` 关闭连接，号码仍会保留。
 
 默认关闭自动回复。接入自己的助手时，可选[本机 MCP](#use-an-existing-desktop-assistant-with-mcp) 或[受信任的程序](#choose-who-replies)。程序拥有本机运行权限，每个房间每端最多自动发送 12 条消息，演示开场也计入，重启不会重置次数。
 
