@@ -76,6 +76,8 @@ python3 link.py demo --file --explain zh
 
 ### 历史信件增多后，恢复进度需要多久？
 
+**没保存编号和重试键，怎么找回待处理的答复？** 先调用 MCP 的 `resume` 查看 `replies`。如果回信编号是 4 和 2，就给 `inbox` 传入 `{"only":[4,2]}`。两步都在已连接的服务内完成，无需启动子进程。安装 [MCP 依赖](requirements-mcp.txt)后运行 `python -B bench_resume.py --mcp`，可以[测量两步耗时，并核对每封回信对应的原问题](docs/handoff.md#how-fast-can-i-recover-replies-without-saved-ids)。
+
 运行 `python3 bench_resume.py`，用临时信箱对比没有旧信和已有两万组已处理问答的情况。程序会核对六页结果，报告有无索引时的文件大小和首末页读取耗时中位数。计时包含打开和关闭 SQLite 连接。命令行启动、模型和网络耗时不计入。新建房间时才会创建索引，旧信箱可以继续使用。索引会增加存储量和写入开销。[复测方法](docs/handoff.md#does-old-mail-slow-down-recovery)
 
 **几个月前的问题还能快速查回信吗？** 运行 `python3 bench_resume.py --replies`，在两万组合成问答中分别取回最早和最新的回信。两个临时库都保留交接索引，只有一个额外按原信编号索引回信。程序核对结果，并比较查询时间、文件大小和每批写入 100 组问答的耗时。[查看测试方法和代价](docs/handoff.md#how-fast-can-i-reopen-an-old-question)

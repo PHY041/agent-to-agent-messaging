@@ -295,6 +295,22 @@ The first page lists `reviewer`, the second lists `editor`, and both have ID 1. 
 
 Each page reads the current delivery states of messages up to the first page's cutoff. If someone answers while you page, their outstanding entry disappears. The new reply appears on a fresh `resume` without a cursor. Totals cover all currently matching entries up to the cutoff, including earlier pages. A final page can be empty if the remaining work was resolved. Paging never acknowledges a message.
 
+## How fast can I recover replies without saved IDs?
+
+Reconnect to the same mailbox, room and role. Call MCP `resume` and take each pending reply's own `id` from `replies`. Use `reply_to` to identify the question. For example, if replies 4 and 2 both say “OK”, call `inbox` with `{"only":[4,2]}` to read them in that order. If a teammate might already have handled one, [recheck the IDs with `pending_replies`](adapters.md#how-do-i-recheck-replies-after-a-handoff).
+
+Each `resume` page opens a fresh read-only snapshot in the running MCP server. It checks membership and reads delivery metadata without selecting message bodies or retry keys. The exact `inbox` call opens its own snapshot. Neither call launches a child process or acknowledges mail.
+
+Install the [MCP dependencies](../requirements-mcp.txt) and run this from the repository root.
+
+```sh
+python -B bench_resume.py --mcp
+```
+
+The benchmark creates two questions and two identical answers in a temporary mailbox. After four warmups, it repeats the two calls 40 times in one local read-only stdio session. Check that `mcp.completed` is 40, `reply_ids` is `[4,2]`, `reply_to` is `[3,1]` and `unchanged` is true.
+
+Compare the median and 95th percentile in `resume_ms`, `inbox_ms` and `total_ms`. The total includes extracting IDs between calls. It excludes setup, server startup and result checks. This measures a small warm mailbox on your machine. It uses no model or network.
+
 ## Does old mail slow down recovery?
 
 Run `python3 bench_resume.py` from the checkout with Python 3.10+. The [benchmark](../bench_resume.py) creates two temporary copies of the same synthetic mailbox. Each has 101 incoming questions, 101 outstanding recipients and 101 replies. It compares all six pages, first with no settled exchanges, then with 20,000 settled question and answer pairs.

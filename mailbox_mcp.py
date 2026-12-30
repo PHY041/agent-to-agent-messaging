@@ -518,7 +518,9 @@ def build(
     )
 
     @app.tool()
-    def resume(limit: Limit = 20, cursor: ResumeCursor | None = None) -> dict[str, Any]:
+    async def resume(
+        limit: Limit = 20, cursor: ResumeCursor | None = None
+    ) -> dict[str, Any]:
         """List incoming work, outstanding deliveries and replies without bodies.
 
         The limit applies to each list. Pass next_cursor as cursor to continue.
@@ -527,8 +529,16 @@ def build(
         Use inbox(only=[...], pending_replies=true) to recheck saved reply IDs.
         To recover replies you sent, use status(sent_replies=true).
         """
-        extra = [] if cursor is None else [f"--cursor={cursor}"]
-        return mailbox(db, "resume", room, "--as", role, "--limit", str(limit), *extra)
+        try:
+            page = await _read_mailbox(
+                db, room, role, "resume", limit=limit, cursor=cursor
+            )
+            # Keep the CLI's JSON boundary. FastMCP could otherwise turn a
+            # malformed SQLite BLOB into a seemingly valid role label.
+            json.dumps(page, allow_nan=False)
+            return page
+        except _READ_ERRORS:
+            raise MailboxRejected() from None
 
     def inbox_result(result):
         result.update(role=role, access=access)

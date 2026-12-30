@@ -1,14 +1,18 @@
 """Compare handoff or direct reply reads in disposable SQLite mailboxes."""
 
 from argparse import ArgumentParser, Namespace
+import asyncio
 from contextlib import closing
+from importlib.util import find_spec
 import json
+from math import ceil
 from pathlib import Path
 import sqlite3
 from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
+from connection import server
 from handoff_demo import _history
 from link import (
     REPLY_INDEX,
@@ -20,6 +24,7 @@ from link import (
     resume,
     run_mailbox_command,
 )
+from mail_check import _same_json, call, client, isolated_mailbox
 
 
 def _settled(path, history):
@@ -185,14 +190,108 @@ def compare_replies(history, batch=100):
         return report
 
 
+async def _mcp_trial(session):
+    start = perf_counter_ns()
+    summary = await call(session, "resume")
+    middle = perf_counter_ns()
+    ids = [row["id"] for row in summary["replies"]]
+    page = await call(session, "inbox", only=ids)
+    end = perf_counter_ns()
+
+    # Both answers say OK. Check the parent and order independently of the text.
+    replies = [dict(id=i, source="reviewer", reply_to=i - 1) for i in (4, 2)]
+    expected = dict(
+        room="demo",
+        role="planner",
+        incoming=[],
+        waiting_on=[],
+        replies=replies,
+        totals=dict(incoming=0, waiting_on=0, replies=2),
+    )
+    require(_same_json(summary, expected), "Unexpected handoff metadata")
+    messages = [dict(row, to=["planner"], text="OK") for row in replies]
+    answers = dict(room="demo", role="planner", access="read", messages=messages)
+    require(_same_json(page, answers), "Unexpected handoff answers")
+    return (middle - start, end - middle, end - start), page["messages"]
+
+
+def _milliseconds(values):
+    ordered = sorted(values)
+    return dict(
+        median=round(median(ordered) / 1_000_000, 3),
+        p95=round(ordered[ceil(0.95 * len(ordered)) - 1] / 1_000_000, 3),
+    )
+
+
+async def measure_mcp():
+    """Time a warm read-only stdio session against four disposable messages."""
+    with TemporaryDirectory() as folder:
+        root = Path(folder).resolve()
+        db = root / "demo.db"
+        local = isolated_mailbox(root)
+        local("create", "demo", "planner", "reviewer")
+        for label in ("A", "B"):
+            question = local(
+                *"send demo --from planner --to reviewer --key".split(),
+                f"question-{label}",
+                body=f"Approve build {label}?",
+            )
+            mid = question["id"]
+            local(
+                *f"reply demo {mid} --as reviewer --key answer-{label}".split(),
+                body="OK",
+            )
+        before = db.read_bytes()
+        warmups, trials = 4, 40
+        samples = []
+        async with client(root, server(db, "demo", "planner", "read")) as session:
+            for i in range(warmups + trials):
+                sample, answers = await _mcp_trial(session)
+                require(db.read_bytes() == before, "Handoff changed the mailbox")
+                if i >= warmups:
+                    samples.append(sample)
+        require(len(samples) == trials, "Incomplete handoff trials")
+        require(db.read_bytes() == before, "Shutdown changed the mailbox")
+        find, read, total = zip(*samples)
+        return dict(
+            warmups=warmups,
+            completed=len(samples),
+            reply_ids=[row["id"] for row in answers],
+            reply_to=[row["reply_to"] for row in answers],
+            unchanged=True,
+            resume_ms=_milliseconds(find),
+            inbox_ms=_milliseconds(read),
+            total_ms=_milliseconds(total),
+        )
+
+
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--replies",
         action="store_true",
         help="Measure direct reply reads and the cost of indexing replies",
     )
-    if parser.parse_args().replies:
+    mode.add_argument(
+        "--mcp",
+        action="store_true",
+        help="Time resume and inbox in a local MCP session (requires requirements-mcp.txt)",
+    )
+    args = parser.parse_args()
+    if args.mcp:
+        if find_spec("mcp") is None:
+            parser.error(
+                "Install the optional SDK with python -m pip install -r requirements-mcp.txt"
+            )
+        try:
+            report = asyncio.run(asyncio.wait_for(measure_mcp(), timeout=60))
+        except Exception:
+            parser.exit(
+                1, "Could not verify the local MCP handoff. Run python link.py check.\n"
+            )
+        results = dict(sqlite=sqlite3.sqlite_version, mcp=report)
+    elif args.replies:
         results = dict(sqlite=sqlite3.sqlite_version, replies=compare_replies(20000))
     else:
         results = dict(
