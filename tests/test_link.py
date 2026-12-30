@@ -57,6 +57,35 @@ class RoomTest(unittest.TestCase):
         self.assertEqual(self.call("inbox work --as docs")["messages"], [note])
         self.assertEqual(self.call("thread work")["messages"], [note, response])
 
+    def test_mailbox_file_check_protects_every_mcp_writer(self):
+        self.call("send work --from lead --to docs --key q", "Ready?")
+        before = self.path.read_bytes()
+        for action in (
+            "send work --from lead --to docs --key followup",
+            "reply work 1 --as docs --key a",
+            "ack work 1 --as docs",
+            "ack-many work 1 --as docs",
+        ):
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(ValueError, "Mailbox changed"):
+                    self.call(action + " --expect-file=other", "Ready")
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_mailbox_file_check_before_commit_rolls_back(self):
+        original = link.mailbox_file_id(self.path)
+        action = f"send work --from lead --to docs --key q --expect-file={original}"
+        before = self.path.read_bytes()
+        # Simulate a late change without moving an open SQLite file.
+        with (
+            patch("link.mailbox_file_id", side_effect=[original, original, None]),
+            patch("link.post", wraps=link.post) as write,
+            self.assertRaisesRegex(ValueError, "Mailbox changed"),
+        ):
+            self.call(action, "Ready?")
+        write.assert_called_once()
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.call(action, "Ready?"), {"id": 1, "duplicate": False})
+
     def test_saved_reply_matches_only_the_original_exchange(self):
         self.call("send work --from lead --to dev docs --key q", "Ready?")
         self.call("reply work 1 --as dev --key a", "Ready")

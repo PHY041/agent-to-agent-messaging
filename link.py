@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
 from contextlib import closing, contextmanager
 from time import monotonic, sleep
@@ -88,6 +89,17 @@ def check_schema(db, *, create=False):
     )
     if create and "exports" not in tables:
         db.execute(SCHEMA[-1])
+
+
+def mailbox_file_id(path: Path) -> str | None:
+    """Identify a regular file without following a final symlink or opening SQLite."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return f"{info.st_dev}:{info.st_ino}"
 
 
 def check_address(db: Path, room: str, role: str) -> list[str]:
@@ -414,6 +426,14 @@ def cli():
             )
         if action in ("inbox", "reply", "ack", "ack-many"):
             _add_role(cmd)
+        if action in ("send", "reply", "ack", "ack-many"):
+            # Pass the MCP process's original file identity to its writer.
+            cmd.add_argument(
+                "--expect-file",
+                action=_SingleSelector,
+                hint="Choose one mailbox file.",
+                help=argparse.SUPPRESS,
+            )
         if action in ("ack", "ack-many"):
             cmd.add_argument(
                 "--replies-to",
@@ -1616,6 +1636,13 @@ def mailbox_transaction(args):
         except FileExistsError:
             pass
     require(path.is_file(), "Create the room database first")
+    expected = getattr(args, "expect_file", None)
+
+    def check_file():
+        if expected is not None:
+            require(mailbox_file_id(path) == expected, "Mailbox changed")
+
+    check_file()
     write = args.action in ("create", "send", "ack", "ack-many", "reply")
     # If the file moves after is_file(), neither reads nor writes may recreate it.
     # Only the exclusive open above can create a new mailbox.
@@ -1640,8 +1667,10 @@ def mailbox_transaction(args):
                     }
                 ) from None
             raise
+        check_file()
         check_schema(db, create=args.action == "create")
         yield db
+        check_file()
 
 
 if __name__ == "__main__":
