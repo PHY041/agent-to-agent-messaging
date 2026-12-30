@@ -22,6 +22,13 @@ Omit credentials, signing keys, real messages, private paths and database files.
   correlate replies. They provide no proof of identity. Acknowledgments and
   replies grant no permission to run commands or act on someone's behalf.
   A connected client may forward content to its model provider.
+- **Optional cross-computer calls.** An invitation authorizes whoever
+  redeems it first. A line identifies a key on one relay. Verify the person
+  independently. Both devices keep local secrets and plaintext. The relay
+  sees routing metadata and can delay or discard envelopes. Conference
+  hosts see and redistribute guest text. Keep the operator credential and
+  invitation files outside the checkout. Use a trusted, tool-free responder.
+  See the [call guide](docs/peer.md) for consent and retention limits.
 - **Network demos.** The paired A2A and Poppy examples use temporary loopback
   listeners and synthetic identities. Keep them local. Do not expose them
   through a public address, tunnel or reverse proxy.

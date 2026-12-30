@@ -32,3 +32,9 @@ receipt.json
 pipyard-*/
 pipyard-pin-*.json
 .DS_Store
+
+# Keep private operator and invitation material outside source control.
+issuer
+invite.txt
+invitation.txt
+.agent-mail/
