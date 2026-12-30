@@ -1197,26 +1197,37 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertNotIn(private, str(result))
 
-    async def test_inbox_never_infers_a_miss_from_untrusted_child_output(self):
+    async def test_parent_inbox_never_infers_a_miss_from_failed_reads(self):
         app = build(self.db, "desk", "reviewer", False)
-        miss = json.dumps(LOOKUP_NOT_FOUND) + "\n"
-        private = "private-child-output"
-        malformed = json.dumps(dict(id=2, reply_to=1, recipients={"editor": private}))
+        await self.assert_read_interrupted(app, "inbox", dict(replies_to=1))
+        private = "private-error"
         for failure in (
-            subprocess.CompletedProcess([], 1, "", private + miss),
-            subprocess.CompletedProcess([], 1, private, miss),
-            subprocess.CompletedProcess([], 2, "", miss),
-            subprocess.CompletedProcess([], 0, private, ""),
-            subprocess.CompletedProcess([], 0, miss, ""),
-            subprocess.CompletedProcess([], 0, malformed, ""),
-            subprocess.TimeoutExpired([private], 20),
             OSError(private),
+            sqlite3.OperationalError(private),
+            TimeoutError(private),
+            ValueError(private),
+            TypeError(private),
+            RecursionError(private),
+            dict(LOOKUP_NOT_FOUND),
+            dict(room="desk", messages=[], error=private),
         ):
-            with patch("file_drop.subprocess.run", side_effect=[failure]):
-                result = await app.call_tool("inbox", dict(replies_to_key="test-key"))
-            self.assertTrue(result.isError)
-            self.assertEqual(result.structuredContent["code"], "lookup_unavailable")
-            self.assertNotIn(private, str(result))
+            for query in (
+                dict(replies_to_key="test-key"),
+                dict(replies_to=1, replies_from="editor"),
+                dict(replies_to=1, pending_replies=True),
+            ):
+                with (
+                    self.subTest(query=query, failure=failure),
+                    patch("mailbox_mcp.handle", side_effect=[failure]),
+                ):
+                    result = await app.call_tool("inbox", query)
+                    self.assertTrue(result.isError)
+                    self.assertEqual(
+                        result.structuredContent["code"], "lookup_unavailable"
+                    )
+                    self.assertNotIn(private, str(result))
+        result = await app.call_tool("inbox", dict(replies_to_key="test-key"))
+        self.assertEqual(result.structuredContent, LOOKUP_NOT_FOUND)
 
     async def test_recover_out_of_order_replies_by_keys_after_restart(self):
         async with self.client("editor", "--write") as writer:
@@ -1699,51 +1710,80 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
     async def test_exact_inbox_preserves_rejection_without_leaking_read_errors(self):
         app = build(self.db, "desk", "reviewer", False)
         for failure in (OSError, sqlite3.OperationalError, TimeoutError, ValueError):
-            with (
-                self.subTest(failure=failure),
-                patch("mailbox_mcp.handle", side_effect=failure("Private")) as read,
-                self.assertRaises(ToolError) as caught,
-            ):
-                await app.call_tool("inbox", dict(only=[2, 1]))
-            read.assert_called_once()
-            self.assertEqual(
-                str(caught.exception),
-                "Error executing tool inbox: Mailbox rejected request. "
-                "Check role, address, message and key.",
-            )
+            for query in (dict(only=[2, 1]), dict(replies_to=1)):
+                with (
+                    self.subTest(query=query, failure=failure),
+                    patch("mailbox_mcp.handle", side_effect=failure("Private")) as read,
+                    self.assertRaises(ToolError) as caught,
+                ):
+                    await app.call_tool("inbox", query)
+                read.assert_called_once()
+                self.assertEqual(
+                    str(caught.exception),
+                    "Error executing tool inbox: Mailbox rejected request. "
+                    "Check role, address, message and key.",
+                )
 
-    async def test_parent_inbox_selection_uses_one_mailbox_call(self):
+    async def test_parent_inbox_reads_one_fresh_snapshot_per_page(self):
+        def send(source, target, key, parent=None):
+            note = SimpleNamespace(room="desk", role=source, key=key, text=key)
+            return post(db, note, [target], parent)["id"]
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            question = send("editor", "reviewer", "-重试")
+            first = send("reviewer", "editor", "first", question)
+            send("reviewer", "editor", "unrelated")
+            second = send("reviewer", "editor", "second", question)
         app = build(self.db, "desk", "editor", False)
-        with patch("mailbox_mcp.mailbox", return_value=dict(messages=[])) as command:
-            await app.call_tool("inbox", dict(replies_to=1, after=7, limit=3))
-            command.assert_called_once_with(
-                self.db,
-                "inbox",
-                "desk",
-                "--as",
-                "editor",
-                "--after",
-                "7",
-                "--replies-to",
-                "1",
-                "--limit",
-                "3",
+
+        async def read(expected, **options):
+            with patch("mailbox_mcp.read_snapshot", wraps=read_snapshot) as snapshot:
+                result = await app.call_tool("inbox", options)
+                snapshot.assert_called_once_with(self.db)
+            self.assertFalse(result.isError)
+            page = result.structuredContent
+            self.assertEqual([row["id"] for row in page["messages"]], expected)
+            return page
+
+        with patch("file_drop.subprocess.run", side_effect=AssertionError) as child:
+            filters = dict(replies_from="reviewer", pending_replies=True, limit=1)
+            start = await read([first], replies_to=question, **filters)
+            self.assertEqual(start["next_after"], first)
+            with closing(sqlite3.connect(self.db)) as db, db:
+                send("editor", "reviewer", "follow", second)
+                newest = send("reviewer", "editor", "updated", question)
+            before = self.db.read_bytes()
+            tail = await read(
+                [newest],
+                replies_to_key="-重试",
+                after=start["next_after"],
+                **filters,
             )
-            command.reset_mock()
-            command.return_value = dict(room="desk", messages=[])
-            await app.call_tool("inbox", dict(replies_to_key="-重试", after=7, limit=3))
-            command.assert_called_once_with(
-                self.db,
-                "inbox",
-                "desk",
-                "--as",
-                "editor",
-                "--after",
-                "7",
-                "--replies-to-key=-重试",
-                "--limit",
-                "3",
+            self.assertNotIn("next_after", tail)
+            await read([first, second, newest], replies_to=question)
+            self.assertEqual(before, self.db.read_bytes())
+            child.assert_not_called()
+
+    async def test_parent_inbox_withholds_valid_prefix_on_corrupt_reply(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            note = SimpleNamespace(room="desk", role="editor", key="q", text="Ready?")
+            parent = post(db, note, ["reviewer"])["id"]
+            for key in ("first", "last"):
+                answer = SimpleNamespace(
+                    room="desk", role="reviewer", key=key, text="Private"
+                )
+                last = post(db, answer, ["editor"], parent)["id"]
+            # A direct reply must address only the sender of the original.
+            db.execute(
+                "INSERT INTO deliveries(message,role) VALUES (?, 'observer')", (last,)
             )
+        app = build(self.db, "desk", "editor", False)
+        for query in (dict(replies_to=parent), dict(replies_to_key="q")):
+            with self.subTest(query=query):
+                result = await app.call_tool("inbox", query)
+                self.assertTrue(result.isError)
+                self.assertEqual(result.structuredContent["code"], "lookup_unavailable")
+                self.assertNotIn("Private", str(result))
 
     async def test_unanswered_rechecks_selected_questions_after_reconnect(self):
         def send(author, text, targets, parent=None):
@@ -1984,7 +2024,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result.structuredContent, expected)
         self.assertEqual(self.db.read_bytes(), before)
 
-    async def test_pending_parent_rejects_a_different_parent_and_saved_id_results(self):
+    async def test_parent_inbox_rejects_a_different_parent_and_saved_id_results(self):
         app = build(self.db, "desk", "editor", False)
         row = dict(id=3, source="reviewer", to=["editor"], text="Private", reply_to=1)
         page = dict(room="desk", messages=[row])
@@ -1992,13 +2032,19 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             dict(page, handled_ids=[]),
             dict(page, messages=[dict(row, reply_to=2)]),
         ):
-            with self.subTest(page=bad), patch("mailbox_mcp.mailbox", return_value=bad):
-                result = await app.call_tool(
-                    "inbox", dict(replies_to=1, pending_replies=True)
-                )
-                self.assertTrue(result.isError)
-                self.assertEqual(result.structuredContent["code"], "lookup_unavailable")
-                self.assertNotIn("Private", str(result))
+            for pending in (False, True):
+                with (
+                    self.subTest(page=bad, pending=pending),
+                    patch("mailbox_mcp.handle", return_value=bad.copy()),
+                ):
+                    result = await app.call_tool(
+                        "inbox", dict(replies_to=1, pending_replies=pending)
+                    )
+                    self.assertTrue(result.isError)
+                    self.assertEqual(
+                        result.structuredContent["code"], "lookup_unavailable"
+                    )
+                    self.assertNotIn("Private", str(result))
 
     async def test_pending_replies_rejects_stale_or_wider_results(self):
         app = build(self.db, "desk", "editor", False)
@@ -2058,7 +2104,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         ):
             with (
                 self.subTest(page=invalid),
-                patch("mailbox_mcp.mailbox", return_value=invalid),
+                patch("mailbox_mcp.handle", return_value=invalid),
             ):
                 result = await app.call_tool("inbox", {"replies_to_key": "saved"})
                 self.assertTrue(result.isError)
@@ -2183,7 +2229,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         note = dict(id=3, source="reviewer", to=["editor"], text="Private", reply_to=1)
         args = dict(replies_to=1, replies_from="observer")
         for child, options in (
-            ("mailbox_mcp.mailbox", args),
+            ("mailbox_mcp.handle", args),
             ("mailbox_mcp._wait_for_page", dict(args, wait=1)),
         ):
             page = dict(room="desk", messages=[note])
