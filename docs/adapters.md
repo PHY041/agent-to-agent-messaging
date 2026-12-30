@@ -324,9 +324,9 @@ These checks confirm a local mailbox record. The sender may still need to open t
 
 ### Can I check a reply without starting another process?
 
-Yes. An open MCP session handles `status` with `key`, `keys` or [`own_replies=true`](#how-do-i-find-my-own-replies-after-a-restart) inside the server. Each call opens a fresh read-only SQLite snapshot and checks the room and role. To see which requests had answers at the same point in time, [pass up to 100 distinct keys together](#how-can-i-recover-several-replies-with-only-retry-keys). If another reviewer replies during the read, repeat the call to see the new reply. A failed read gives no permission to resend.
+Yes. An open MCP session handles `status` with [`message_id` or `message_ids`](#how-do-i-check-several-sent-messages-in-one-mcp-call), `key`, `keys` or [`own_replies=true`](#how-do-i-find-my-own-replies-after-a-restart) inside the server. Each call opens a fresh read-only SQLite snapshot and checks the room and role. To see which requests had answers at the same point in time, [pass up to 100 distinct keys together](#how-can-i-recover-several-replies-with-only-retry-keys). If another reviewer replies during the read, repeat the call to see the new reply. A failed read gives no permission to resend.
 
-With the [MCP dependencies](#test-without-a-model) installed, run `python -B -m unittest tests.test_mcp -k status_recovery -k status_keys`. The tests block child process launches during the reads, commit a reply between calls, compare a batch against the CLI and check cancellation and failed reads.
+With the [MCP dependencies](#test-without-a-model) installed, run `python -B -m unittest tests.test_mcp -k status_recovery -k status_keys -k status_by_id`. The tests block child process launches during the reads, commit a reply between calls, compare a batch against the CLI and check cancellation and failed reads.
 
 ### Check a file reply against MCP
 
@@ -464,9 +464,11 @@ If the host times out first, the outcome is unknown. Keep the parent and cursor 
 
 ### How do I check several sent messages in one MCP call?
 
-As the lead in the [two-question example](protocol.md#how-can-i-check-several-sent-messages-at-once), call `status` with `{"message_ids":[2,1],"details":true}`. The server starts one CLI process and reads one SQLite snapshot. The `statuses` list follows your input order. Each entry has the same shape as a single lookup. Omit `details` to skip the reply ID lists.
+As the lead in the [two-question example](protocol.md#how-can-i-check-several-sent-messages-at-once), call `status` with `{"message_ids":[2,1],"details":true}`. The running MCP server checks the whole batch in one fresh read-only snapshot. It returns a `statuses` list in your input order, including reply IDs even after acknowledgment. Omit `details` to skip the reply ID lists.
 
-Supply either `message_id` or `message_ids`. By default a batch accepts 1–100 distinct positive IDs sent by the bound role, including when the client has read-only access. For messages addressed to you, use [`own_replies=true`](#how-do-i-find-my-own-replies-after-a-restart). One unavailable ID rejects the whole batch. A single `message_id` without either option still lets any room member check delivery states. Neither form reads message bodies.
+Supply either `message_id` or `message_ids`. Any current room member can check delivery states for one `message_id`. Sender details and batches of 1–100 distinct IDs require the original sending role, even for a one-item batch. For messages addressed to you, use [`own_replies=true`](#how-do-i-find-my-own-replies-after-a-restart). Each read rechecks membership without selecting message text or retry keys. One unavailable ID rejects the whole batch.
+
+To measure recovery with the [MCP dependencies](#test-without-a-model), run `python -B bench_resume.py --mcp status`. This separate fixture acknowledges both replies so the [pending list](handoff.md#how-fast-can-i-recover-replies-without-saved-ids) is empty. It checks questions 3 and 1, then opens the returned reply IDs. Both answers say “OK”. Look for `mcp.completed` of 40, `reply_ids` of `[4,2]`, `reply_to` of `[3,1]` and `unchanged` set to true. Compare `status_ms`, `inbox_ms` and `total_ms` for this local stdio session. The total includes extracting the IDs and excludes setup, startup, four warmups and result checks.
 
 To read [several direct replies](protocol.md#how-can-i-read-several-replies-without-the-messages-in-between), pass the selected `reply_ids` to `inbox` as `{"only":[5,3]}`. The result preserves the requested order, so you can check each `reply_to` against its question. Supply 1–100 distinct IDs from this inbox. Omit `limit` and leave `after` at zero. If any ID is unavailable, the call returns an error without partial messages. The [stdio test](../tests/test_mcp.py) covers mixed recipients and retrieval after a restart.
 

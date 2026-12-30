@@ -376,6 +376,38 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.isError)
         self.assertEqual(result.structuredContent["code"], "mailbox_changed")
 
+    def metadata_only(self, conn, args):
+        def authorize(action, table, column, *rest):
+            if (
+                action == sqlite3.SQLITE_READ
+                and table == "messages"
+                and column in ("body", "token")
+            ):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.assertTrue(conn.in_transaction)
+        conn.set_authorizer(authorize)
+        return handle(conn, args)
+
+    async def read_metadata(self, app, tool, **options):
+        before = self.db.read_bytes()
+        with (
+            patch("mailbox_mcp.read_snapshot", wraps=read_snapshot) as snapshot,
+            patch("mailbox_mcp.handle", side_effect=self.metadata_only) as read,
+        ):
+            result = await app.call_tool(tool, options)
+            snapshot.assert_called_once_with(self.db)
+            read.assert_called_once()
+        self.assertEqual(self.db.read_bytes(), before)
+        if tool == "resume":
+            content, data = result
+        else:
+            self.assertFalse(result.isError)
+            content, data = result.content, result.structuredContent
+        self.assertEqual(json.loads(content[0].text), data)
+        return data
+
     async def test_resume_reads_metadata_in_one_fresh_snapshot_per_page(self):
         def send(role, targets, key, parent=None):
             note = SimpleNamespace(room="desk", role=role, key=key, text="Private")
@@ -387,32 +419,8 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             outgoing = send("reviewer", ["editor", "observer"], "review")
         app = build(self.db, "desk", "reviewer", False)
 
-        def metadata_only(conn, args):
-            def authorize(action, table, column, *rest):
-                if (
-                    action == sqlite3.SQLITE_READ
-                    and table == "messages"
-                    and column in ("body", "token")
-                ):
-                    return sqlite3.SQLITE_DENY
-                return sqlite3.SQLITE_OK
-
-            self.assertTrue(conn.in_transaction)
-            conn.set_authorizer(authorize)
-            return handle(conn, args)
-
         async def page(**options):
-            before = self.db.read_bytes()
-            with (
-                patch("mailbox_mcp.read_snapshot", wraps=read_snapshot) as snapshot,
-                patch("mailbox_mcp.handle", side_effect=metadata_only) as read,
-            ):
-                content, data = await app.call_tool("resume", options)
-                snapshot.assert_called_once_with(self.db)
-                read.assert_called_once()
-            self.assertEqual(json.loads(content[0].text), data)
-            self.assertEqual(self.db.read_bytes(), before)
-            return data
+            return await self.read_metadata(app, "resume", **options)
 
         with patch("file_drop.subprocess.run", side_effect=AssertionError) as child:
             start = await page(limit=1)
@@ -1358,12 +1366,84 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("statuses", failure.structuredContent)
                 self.assertNotIn("private-detail", str(failure))
 
-    async def test_status_batch_uses_one_mailbox_call(self):
+    async def test_status_by_id_reads_one_fresh_snapshot_without_text_or_keys(self):
+        def send(key, parent=None):
+            role, peer = ("reviewer", "editor") if parent else ("editor", "reviewer")
+            note = SimpleNamespace(room="desk", role=role, key=key, text="Private")
+            return post(db, note, [peer], parent)["id"]
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            first, second = send("q1"), send("q2")
+        sender = build(self.db, "desk", "editor", False)
+        observer = build(self.db, "desk", "observer", False)
+        pending = dict(id=first, recipients={"reviewer": "pending"})
+        answered = dict(id=first, recipients={"reviewer": "answered"})
+        ids = [second, first]
+        with patch("file_drop.subprocess.run", side_effect=AssertionError) as child:
+            basic = await self.read_metadata(observer, "status", message_id=first)
+            self.assertEqual(basic, pending)
+            batch = await self.read_metadata(sender, "status", message_ids=ids)
+            self.assertEqual(batch["statuses"], [dict(pending, id=second), pending])
+            with closing(sqlite3.connect(self.db)) as db, db:
+                answer = send("a1", first)
+            basic = await self.read_metadata(observer, "status", message_id=first)
+            self.assertEqual(basic, answered)
+            detail = await self.read_metadata(
+                sender, "status", message_id=first, details=True
+            )
+            self.assertEqual(detail, dict(answered, reply_ids={"reviewer": [answer]}))
+            batch = await self.read_metadata(
+                sender, "status", message_ids=ids, details=True
+            )
+            other = dict(pending, id=second, reply_ids={"reviewer": []})
+            self.assertEqual(batch["statuses"], [other, detail])
+            child.assert_not_called()
+
+    async def test_status_by_id_rechecks_membership_and_sender_scope(self):
+        note = SimpleNamespace(room="desk", role="editor", key="q", text="Private")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            mid = post(db, note, ["reviewer"])["id"]
+        app = build(self.db, "desk", "observer", False)
+        request = dict(message_id=mid)
+        first = await app.call_tool("status", request)
+        self.assertEqual(
+            first.structuredContent, dict(id=mid, recipients={"reviewer": "pending"})
+        )
+        for selection in (dict(request, details=True), dict(message_ids=[mid])):
+            with self.assertRaises(ToolError):
+                await app.call_tool("status", selection)
+        with self.assertRaises(ValueError):
+            await app.call_tool(
+                "status", dict(request, details=True, room_receipt=True)
+            )
+
+        def roster(*roles):
+            with closing(sqlite3.connect(self.db)) as db, db:
+                db.execute("UPDATE rooms SET roles=?", (json.dumps(roles),))
+
+        roster("editor", "reviewer")
+        with self.assertRaises(ToolError):
+            await app.call_tool("status", request)
+        roster("editor", "reviewer", "observer")
+        self.assertEqual(await app.call_tool("status", request), first)
+
+    async def test_status_by_id_interrupts_work_and_redacts_failed_reads(self):
         app = build(self.db, "desk", "editor", False)
-        with patch("mailbox_mcp.mailbox", return_value={"statuses": []}) as command:
-            await app.call_tool("status", dict(message_ids=[3, 1], details=True))
-            command.assert_called_once_with(
-                self.db, "statuses", "desk", "3", "1", "--as", "editor", "--details"
+        await self.assert_read_interrupted(app, "status", dict(message_ids=[2, 1]))
+        for request in (dict(message_id=1), dict(message_ids=[2, 1], details=True)):
+            with (
+                patch(
+                    "mailbox_mcp.handle",
+                    side_effect=sqlite3.OperationalError("Private"),
+                ) as read,
+                self.assertRaises(ToolError) as caught,
+            ):
+                await app.call_tool("status", request)
+            read.assert_called_once()
+            self.assertEqual(
+                str(caught.exception),
+                "Error executing tool status: Mailbox rejected request. "
+                "Check role, address, message and key.",
             )
 
     async def test_batch_status_is_ordered_and_sender_bound(self):

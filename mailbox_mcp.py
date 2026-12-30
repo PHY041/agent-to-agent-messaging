@@ -831,14 +831,22 @@ def build(
                 return lookup_error(exc)
             if not valid_lookup(data, members, details):
                 return lookup_error()
-        elif message_ids is not None:
-            extra = ("--details",) if details else ()
-            data = mailbox(
-                db, "statuses", room, *map(str, message_ids), "--as", role, *extra
-            )
         else:
-            extra = ("--details", "--as", role) if details else ()
-            data = mailbox(db, "status", room, str(message_id), *extra)
+            batch = message_ids is not None
+            try:
+                data = await _read_mailbox(
+                    db,
+                    room,
+                    role,
+                    "statuses" if batch else "status",
+                    id=message_id,
+                    ids=message_ids,
+                    details=details,
+                    room_receipt=not batch and not details,
+                )
+                return tool_result(data)
+            except _READ_ERRORS:
+                raise MailboxRejected() from None
         return tool_result(data)
 
     if not (writable or reply_only):

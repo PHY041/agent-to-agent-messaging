@@ -14,11 +14,11 @@ from mail_check import isolated_env
 
 
 class ResumeBenchmarkTest(unittest.IsolatedAsyncioTestCase):
-    def run_benchmark(self, *args):
+    def run_benchmark(self, *args, mode=()):
         script = Path(__file__).resolve().parents[1] / "bench_resume.py"
         with TemporaryDirectory() as tmp:
             return subprocess.run(
-                [sys.executable, "-B", *args, str(script), "--mcp"],
+                [sys.executable, "-B", *args, str(script), "--mcp", *mode],
                 env=isolated_env(Path(tmp).resolve()),
                 cwd=tmp,
                 capture_output=True,
@@ -34,7 +34,13 @@ class ResumeBenchmarkTest(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(find_spec("mcp"), "Install mcp to run the stdio benchmark")
     def test_mcp_benchmark_measures_a_verified_handoff(self):
-        result = self.run_benchmark()
+        self.check_handoff(self.run_benchmark(), "resume_ms")
+
+    @unittest.skipUnless(find_spec("mcp"), "Install mcp to run the stdio benchmark")
+    def test_mcp_benchmark_recovers_acknowledged_answers_by_id(self):
+        self.check_handoff(self.run_benchmark(mode=("status",)), "status_ms")
+
+    def check_handoff(self, result, first_step):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)["mcp"]
         self.assertEqual(report["completed"], 40)
@@ -42,9 +48,39 @@ class ResumeBenchmarkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["reply_ids"], [4, 2])
         self.assertEqual(report["reply_to"], [3, 1])
         self.assertTrue(report["unchanged"])
-        for field in ("resume_ms", "inbox_ms", "total_ms"):
+        for field in (first_step, "inbox_ms", "total_ms"):
             self.assertGreaterEqual(report[field]["median"], 0)
             self.assertGreaterEqual(report[field]["p95"], report[field]["median"])
+
+    async def test_mcp_benchmark_rejects_mismatched_receipts(self):
+        rows = [
+            dict(
+                id=i,
+                recipients={"reviewer": "answered"},
+                reply_ids={"reviewer": [i + 1]},
+            )
+            for i in (3, 1)
+        ]
+        answers = [
+            dict(id=i, source="reviewer", reply_to=i - 1, to=["planner"], text="OK")
+            for i in (4, 2)
+        ]
+        page = dict(room="demo", role="planner", access="read", messages=answers)
+        for first in (
+            dict(rows[0], id=1),
+            dict(rows[0], reply_ids={"reviewer": [2]}),
+            dict(rows[0], recipients={"reviewer": "pending"}),
+            dict(rows[0], text="Private"),
+        ):
+            summary = dict(statuses=[first, rows[1]])
+            with patch("bench_resume.call", side_effect=[summary, page]) as read:
+                with self.assertRaises(ValueError):
+                    await _mcp_trial(None, "status")
+                self.assertEqual(read.await_args_list[0].args, (None, "status"))
+                self.assertEqual(
+                    read.await_args_list[0].kwargs,
+                    dict(message_ids=[3, 1], details=True),
+                )
 
     async def test_mcp_benchmark_rejects_wrong_parent_and_extra_metadata(self):
         replies = [dict(id=i, source="reviewer", reply_to=i - 1) for i in (4, 2)]
