@@ -836,13 +836,41 @@ def options():
     lookup = subs.add_parser(
         "lookup", allow_abbrev=False, help="Read a local send receipt"
     )
-    for cmd in (send, lookup):
+    replies = subs.add_parser(
+        "replies", allow_abbrev=False, help="Read direct replies to one local send"
+    )
+    parent = replies.add_mutually_exclusive_group(required=True)
+    parent.add_argument(
+        "--parent", action=SingleOption, type=int, help="Local ID of your sent message"
+    )
+    for cmd in (send, lookup, parent):
         cmd.add_argument(
             "--key",
             action=SingleOption,
             required=cmd is lookup,
             help="Retry key within an explicit --call (1-123 letters, digits or _.:-)",
         )
+    replies.add_argument(
+        "--from",
+        dest="replies_from",
+        action=SingleOption,
+        metavar="ROLE",
+        help="Only this recipient from the local send receipt",
+    )
+    replies.add_argument(
+        "--pending",
+        action="store_true",
+        help="Skip replies you acknowledged or answered",
+    )
+    replies.add_argument(
+        "--after", type=int, action=SingleOption, help="Previous next_after"
+    )
+    replies.add_argument(
+        "--limit",
+        type=int,
+        action=SingleOption,
+        help="Page size from 1 to 100 (default 20)",
+    )
     worker = subs.add_parser(
         "run", help="Sync this call. No automated replies by default."
     )
@@ -859,10 +887,9 @@ def options():
     args = parser.parse_args()
     if args.home is None:
         args.home = Path.home() / ".agent-mail" / "peer"
-    if args.call == "" or (getattr(args, "key", None) is not None and not args.call):
-        parser.error(
-            "specify --call ROOM before a keyed command, using the ID from calls"
-        )
+    needs_call = args.command == "replies" or getattr(args, "key", None) is not None
+    if args.call == "" or (needs_call and not args.call):
+        parser.error("specify --call ROOM before the command, using the ID from calls")
     return args
 
 
@@ -933,6 +960,23 @@ def dispatch(db, args):
         return history(db, room)
     if op == "sync":
         return sync(db, room)
+    if op == "replies":
+        check(args.call and (args.parent is None) != (args.key is None))
+        return link.handle(
+            db,
+            argparse.Namespace(
+                action="inbox",
+                room=room,
+                role="me",
+                only=None,
+                replies_to=args.parent,
+                replies_to_key=retry_token(args),
+                replies_from=args.replies_from,
+                pending_replies=args.pending,
+                after=args.after,
+                limit=args.limit,
+            ),
+        )
     if op == "lookup":
         return link.handle(
             db,
@@ -964,7 +1008,7 @@ def main():
     os.umask(0o077)
     args = options()
     try:
-        if args.command == "lookup":
+        if args.command in ("lookup", "replies"):
             check_home(args.home)
             database = link.read_snapshot(args.home / "mail.db")
         else:
@@ -988,6 +1032,11 @@ def main():
         subprocess.SubprocessError,
         RecursionError,
     ):
+        if args.command == "replies":
+            sys.exit(
+                "Cannot read replies. Check the profile, call, original key or ID, "
+                "recipient and page options."
+            )
         if args.command == "lookup":
             sys.exit(
                 "No receipt verified. Check the profile, call and original retry key."
