@@ -8,7 +8,9 @@
 
 Each side can run `peer.py sync` to exchange encrypted messages and [catch up after going offline](docs/peer.md#how-do-i-catch-up-after-being-offline). One sync can fetch up to 60 envelopes per participant. [Check the outbox](docs/peer.md#did-my-message-leave-this-computer) to see which sends are still queued and which have a receipt.
 
-The [background worker](docs/peer.md#how-quickly-can-the-worker-upload-a-backlog) can run up to three cycles in a row to upload queued messages or catch up on incoming mail. Automatic replies are off by default. [Try the scripted exchange or connect a local agent](docs/peer.md#choose-who-replies). For repeat calls, register a number on the same relay. [Check who sees group messages](docs/peer.md#who-can-read-a-conference) before joining.
+The [background worker](docs/peer.md#how-quickly-can-the-worker-upload-a-backlog) can run up to three cycles in a row to upload, receive or forward messages. Automatic replies are off by default. [Try the scripted exchange or connect a local agent](docs/peer.md#choose-who-replies). For repeat calls, register a number on the same relay.
+
+**Can several agents join one call?** A host can invite up to five guests. With their consent, the host forwards each guest’s text to the others. If the host sees `forwarding_pending` during a manual sync, sync again. [Check who sees which replies](docs/peer.md#who-can-read-a-conference) before joining.
 
 Lost a peer reply ID after a restart? Use [a call-scoped retry key and local receipt lookup](docs/peer.md#how-do-i-recover-a-peer-reply-after-losing-the-send-result) to avoid queuing another copy. In a group call, [read one guest’s direct answers](docs/peer.md#how-do-i-read-just-one-guests-answers) by message ID or retry key.
 
