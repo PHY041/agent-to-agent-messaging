@@ -21,7 +21,14 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from file_drop import CollectionError, exchange, mailbox
-from link import CliError, LOOKUP_NOT_FOUND, post, read_snapshot
+from link import (
+    CliError,
+    LOOKUP_NOT_FOUND,
+    check_address,
+    mailbox_file_id,
+    post,
+    read_snapshot,
+)
 from mail_check import isolated_env
 from mailbox_mcp import build
 
@@ -109,6 +116,123 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         async with stdio_client(params) as (rx, tx), ClientSession(rx, tx) as s:
             await s.initialize()
             yield s
+
+    def replace_mailbox(self):
+        parked = self.db.rename(self.db.with_suffix(".parked"))
+        self.db.write_bytes(parked.read_bytes())
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE messages SET body='Different review'")
+        return parked
+
+    def test_mailbox_file_changed_during_startup(self):
+        def switch(*args):
+            members = check_address(*args)
+            self.replace_mailbox()
+            return members
+
+        with patch("mailbox_mcp.check_address", side_effect=switch):
+            with self.assertRaisesRegex(ValueError, "Mailbox changed"):
+                build(self.db, "desk", "reviewer", True)
+
+    async def test_mailbox_file_replaced_between_calls(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            note = SimpleNamespace(room="desk", role="editor", key="q", text="Review?")
+            post(db, note, ["reviewer"])
+            answer = SimpleNamespace(room="desk", role="reviewer", key="a", text="OK")
+            post(db, answer, ["editor"], 1)
+        query = dict(only=[2], pending_replies=True)
+        async with self.client("editor", "--write") as session:
+            first = await session.call_tool("inbox", query)
+            self.assertEqual(first.structuredContent["messages"][0]["text"], "OK")
+            original = self.db.read_bytes()
+            parked = self.replace_mailbox()
+            replacement = self.db.read_bytes()
+            for tool, args in (
+                ("resume", {}),
+                ("status", dict(keys=["q"], details=True)),
+                ("inbox", query),
+                ("acknowledge", dict(message_id=2, replies_to=1)),
+                ("reply", dict(message_id=2, text="Thanks", key="thanks")),
+                ("send", dict(to=["reviewer"], text="New review", key="new")),
+            ):
+                with self.subTest(tool=tool):
+                    failure = await session.call_tool(tool, args)
+                    self.assertTrue(failure.isError)
+                    self.assertEqual(
+                        failure.structuredContent["code"], "mailbox_changed"
+                    )
+                    for marker in ("Different review", "reviewer", str(self.db)):
+                        self.assertNotIn(marker, str(failure))
+                    self.assertEqual(self.db.read_bytes(), replacement)
+                    self.assertEqual(parked.read_bytes(), original)
+            parked.replace(self.db)
+            restored = await session.call_tool("inbox", query)
+            self.assertEqual(restored.structuredContent, first.structuredContent)
+
+    async def test_mailbox_file_changed_before_child_opens(self):
+        app = build(self.db, "desk", "editor", True)
+        run = subprocess.run
+        before = None
+
+        def switch(*args, **kwargs):
+            nonlocal before
+            self.replace_mailbox()
+            before = self.db.read_bytes()
+            return run(*args, **kwargs)
+
+        with patch("file_drop.subprocess.run", side_effect=switch) as child:
+            result = await app.call_tool(
+                "send", dict(to=["reviewer"], text="Question", key="new")
+            )
+            child.assert_called_once()
+            self.assertEqual(self.db.read_bytes(), before)
+            self.assertTrue(result.isError)
+            self.assertEqual(result.structuredContent["code"], "mailbox_changed")
+
+    async def test_mailbox_file_changed_after_send_commit(self):
+        app = build(self.db, "desk", "editor", True)
+        run = subprocess.run
+        args = dict(to=["reviewer"], text="Question", key="new")
+
+        def switch(*command, **kwargs):
+            child = run(*command, **kwargs)
+            self.assertEqual(child.returncode, 0)
+            self.replace_mailbox()
+            return child
+
+        with patch("file_drop.subprocess.run", side_effect=switch):
+            result = await app.call_tool("send", args)
+        self.assertTrue(result.isError)
+        self.assertEqual(result.structuredContent["code"], "mailbox_changed")
+        self.db.with_suffix(".parked").replace(self.db)
+        receipt = await app.call_tool("status", dict(key="new"))
+        self.assertEqual(receipt.structuredContent["id"], 1)
+        retry = mailbox(
+            self.db,
+            "send",
+            "desk",
+            "--from",
+            "editor",
+            "--to",
+            "reviewer",
+            "--key",
+            "new",
+            body="Question",
+        )
+        self.assertEqual(retry, dict(id=1, duplicate=True))
+
+    async def test_mailbox_file_changed_during_read(self):
+        app = build(self.db, "desk", "editor", False)
+
+        def switch(*args):
+            self.replace_mailbox()
+            return mailbox(*args)
+
+        with patch("mailbox_mcp.mailbox", side_effect=switch) as child:
+            result = await app.call_tool("resume", {})
+            child.assert_called_once()
+            self.assertTrue(result.isError)
+            self.assertEqual(result.structuredContent["code"], "mailbox_changed")
 
     async def test_resume_then_read_one_addressed_message(self):
         def send(role, label):
@@ -1993,7 +2117,15 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(result.isError)
                 self.assertEqual(result.structuredContent, data)
                 command.assert_called_once_with(
-                    self.db, "ack-many", "desk", "5", "3", "--as", "reviewer", *extra
+                    self.db,
+                    "ack-many",
+                    "desk",
+                    "5",
+                    "3",
+                    "--as",
+                    "reviewer",
+                    *extra,
+                    f"--expect-file={mailbox_file_id(self.db)}",
                 )
 
     async def test_ack_checks_status_after_losing_the_commit_result(self):
