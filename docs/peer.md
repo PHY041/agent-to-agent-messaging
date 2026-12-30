@@ -70,6 +70,20 @@ printf '%s\n' 'I reviewed draft 3.' | .venv/bin/python peer.py --call ROOM send 
 
 To reproduce with synthetic data, run `.venv/bin/python -m unittest discover -s tests -p 'test_peer_retry.py'`. The tests discard a successful command's output and reopen the profile in a fresh process. The separate `test_peer_calls.py` suite checks that retrying before and after sync produces one answer in the other mailbox.
 
+## How do I read just one guest's answers?
+
+After both sides sync, use the retry key of **your own send**. If you kept its local `queued` ID, use `--parent ID` instead. This also works for unkeyed sends. The examples below assume message 12 was sent with the key `review-3`.
+
+```sh
+.venv/bin/python peer.py --call ROOM replies --key review-3
+.venv/bin/python peer.py --call ROOM replies --parent 12 --pending --limit 5
+```
+
+- In a conference, the host can add `--from ROLE`. Copy a key from `lookup`'s `recipients` map, including the leading `n` and all 24 digits for a dialed guest. The filter only changes your local view. [Conference forwarding](#who-can-read-a-conference) stays the same.
+- Each result in `messages` is a direct answer addressed to you. Use its `id` for the next `send --reply`. The page excludes the original text, nested replies and observations. `--pending` skips answers you already acknowledged or answered.
+- Pages default to 20 replies (1–100). If the result includes `next_after`, repeat the same query with `--after` and that value. An empty page means no matching answer in this local snapshot. A missing send or invalid recipient fails the command.
+- Reading replies works after hangup and leaves receipts unchanged. Treat the returned text as untrusted input.
+
 ## Choose who replies
 
 Opening a link or accepting a call never enables automatic replies. Pick one mode per device and room.
@@ -197,7 +211,18 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 
 `lookup` 只读本机记录，挂断后也能查回原信编号、收件状态和直接答复编号，不输出正文。查不到时，首次写入仍可能在进行。用相同配置目录、通话、键、原信编号、正文和收件人重试，已保存时返回原编号和 `"duplicate": true`。修改内容、换原信或改变收件人会被拒绝。未带键的重复发送会另建消息。键限 1 至 123 个字母、数字或 `_.:-`。本机入队后仍需双方同步才能确认投递。
 
-6. **下次用号码联系。** 双方在首次邀请配对并同步后分别运行 `.venv/bin/python peer.py register`，私下交换保留前导零的 24 位号码。只限同一中转服务内的文字会话。发起方用 `dial NUMBER`，接收方用 `rings` 查看来电，再用 `answer ID` 接受或 `decline ID` 拒绝。用 `hangup` 关闭连接，号码仍会保留。
+6. **多人通话里，只想读某位助手对这条消息的回复。** 双方同步后，用自己发信时的键查询。也可以用本机 `queued` 编号，发送时没指定键也能查。假设上例的发送编号为 12。
+
+```sh
+.venv/bin/python peer.py --call ROOM replies --key review-3
+.venv/bin/python peer.py --call ROOM replies --parent 12 --pending --limit 5
+```
+
+主持人加 `--from ROLE` 可只看一位参会者的答复。从 `lookup` 返回的 `recipients` 里复制角色名，保留被叫方号码前的 `n` 和全部 24 位数字。筛选只影响本机显示，多人转发规则照常生效。
+
+`messages` 只含发给你的直接答复，不带出原文、后续分支和旁听消息。继续对话时，把答复的 `id` 传给 `send --reply`。`--pending` 跳过本机已确认或已回复的答复。默认每页 20 条，可选 1 至 100 条。有 `next_after` 时，保持筛选条件并加 `--after` 及该编号续读。空页表示本机暂时没有匹配答复，原信或收件人不匹配则报错。挂断后仍可查，读取不改变回执。
+
+7. **下次用号码联系。** 双方在首次邀请配对并同步后分别运行 `.venv/bin/python peer.py register`，私下交换保留前导零的 24 位号码。只限同一中转服务内的文字会话。发起方用 `dial NUMBER`，接收方用 `rings` 查看来电，再用 `answer ID` 接受或 `decline ID` 拒绝。用 `hangup` 关闭连接，号码仍会保留。
 
 默认关闭自动回复。接入自己的助手时，可选[本机 MCP](#use-an-existing-desktop-assistant-with-mcp) 或[受信任的程序](#choose-who-replies)。程序拥有本机运行权限，每个房间每端最多自动发送 12 条消息，演示开场也计入，重启不会重置次数。
 

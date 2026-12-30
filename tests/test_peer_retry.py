@@ -48,6 +48,7 @@ class PeerRetryTests(unittest.TestCase):
         )
         if reject:
             self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
             self.assertNotIn("Traceback", result.stderr)
             self.assertNotIn(text, result.stderr)
             return
@@ -125,10 +126,97 @@ class PeerRetryTests(unittest.TestCase):
         self.assertEqual(peer.legs(self.db, self.room), [])
         self.cli(*self.call, "send", "--key", "new", reject=True)
 
-    def test_lookup_cannot_initialize_missing_profile(self):
+    def test_replies_page_only_direct_answers_in_one_call_after_hangup(self):
+        key = ("--key", "review")
+        read = (*self.call, "replies", *key)
+        parent = self.cli(*self.call, "send", *key)["queued"]
+        self.assertEqual(self.cli(*read), dict(room=self.room, messages=[]))
+        other = self.new_call()
+        elsewhere = self.cli("--call", other, "send", *key)["queued"]
+        with peer.transaction(self.db):
+            first = peer.post(self.db, self.room, "draft", parent, "friend")
+            followup = peer.post(self.db, self.room, "clarify", first)
+            peer.post(self.db, self.room, "nested", followup, "friend")
+            last = peer.post(self.db, self.room, "final", parent, "friend")
+            peer.post(self.db, other, "other call", elsewhere, "friend")
+        (leg,) = peer.legs(self.db, self.room)
+        peer.disable(self.db, leg)
+
+        def answer(mid, text):
+            return dict(id=mid, source="friend", to=["me"], text=text, reply_to=parent)
+
+        self.assertEqual(
+            self.cli(*read, "--limit", "1"),
+            dict(room=self.room, messages=[answer(first, "draft")], next_after=first),
+        )
+        remaining = dict(room=self.room, messages=[answer(last, "final")])
+        self.assertEqual(
+            self.cli(*read, "--limit", "1", "--after", str(first)), remaining
+        )
+        self.assertEqual(self.cli(*read, "--pending", "--from", "friend"), remaining)
+        self.assertEqual(peer.link.recipients(self.db, last), {"me": "pending"})
+        self.assertEqual(peer.legs(self.db, self.room), [])
+
+    def test_default_page_and_cursor_work_with_only_a_mailbox_snapshot(self):
+        parent = self.cli(*self.call, "send", "--key", "review")["queued"]
+        with peer.transaction(self.db):
+            ids = [
+                peer.post(self.db, self.room, f"answer {i}", parent, "friend")
+                for i in range(21)
+            ]
+        snapshot = self.home / "snapshot"
+        snapshot.mkdir(mode=0o700)
+        mail = (self.home / "mail.db").read_bytes()
+        (snapshot / "mail.db").write_bytes(mail)
+        read = (*self.call, "replies", "--key", "review", "--pending")
+        first = self.cli(*read, profile=snapshot)
+        self.assertEqual([r["id"] for r in first["messages"]], ids[:20])
+        self.assertEqual(first["next_after"], ids[19])
+        last = self.cli(*read, "--after", str(first["next_after"]), profile=snapshot)
+        self.assertEqual([r["id"] for r in last["messages"]], ids[20:])
+        self.assertNotIn("next_after", last)
+        self.assertEqual((snapshot / "mail.db").read_bytes(), mail)
+        self.assertFalse((snapshot / "phone.db").exists())
+
+    def test_unkeyed_parent_must_be_mine_and_in_the_explicit_call(self):
+        parent = self.cli("send")["queued"]
+        with peer.transaction(self.db):
+            reply = peer.post(self.db, self.room, "ok", parent, "friend")
+        read = ("replies", "--parent", str(parent))
+        self.cli(*read, reject=True)
+        self.assertEqual(
+            self.cli(*self.call, *read)["messages"],
+            [dict(id=reply, source="friend", to=["me"], text="ok", reply_to=parent)],
+        )
+        self.cli(*self.call, "replies", "--parent", str(reply), reject=True)
+        self.cli("--call", self.new_call(), *read, reject=True)
+        self.cli(*self.call, *read, "--parent", str(parent), reject=True)
+
+    def test_replies_require_one_exact_selection_and_bounded_page(self):
+        parent = self.cli(*self.call, "send", "--key", "valid")["queued"]
+        read = ("replies", "--key", "valid")
+        self.cli(*read, reject=True)
+        self.cli(*self.call, "replies", reject=True)
+        self.cli(*self.call, "replies", "--key", "unknown", reject=True)
+        for flags in (
+            ("--key", "valid"),
+            ("--parent", str(parent)),
+            ("--from", "me"),
+            ("--from", "friend", "--from", "friend"),
+            ("--after", "-1"),
+            ("--after", "0", "--after", "1"),
+            ("--limit", "0"),
+            ("--limit", "101"),
+            ("--limit", "1", "--limit", "2"),
+        ):
+            with self.subTest(flags=flags):
+                self.cli(*self.call, *read, *flags, reject=True)
+
+    def test_local_reads_cannot_initialize_missing_profile(self):
         missing = self.home / "missing"
-        self.cli(*self.call, "lookup", "--key", "missing", profile=missing, reject=True)
-        self.assertFalse(missing.exists())
+        for op in ("lookup", "replies"):
+            self.cli(*self.call, op, "--key", "missing", profile=missing, reject=True)
+            self.assertFalse(missing.exists())
 
     def test_missing_ambiguous_or_invalid_selectors_never_queue(self):
         with peer.transaction(self.db):

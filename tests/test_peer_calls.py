@@ -332,7 +332,7 @@ class CallTests(unittest.TestCase):
         self.assertEqual(peer.sync(self.a, room)["connected"], 1)
         self.assertEqual(list(peer.incoming(self.b, ORIGIN)), [])
 
-    def test_conference_needs_opt_in_and_forwards_only_passive_observations(self):
+    def conference(self):
         a, b, c = (
             peer.register(db, ORIGIN, self.issuer) for db in (self.a, self.b, self.c)
         )
@@ -344,7 +344,41 @@ class CallTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "conference"):
                 peer.answer(db, ORIGIN, ring["id"])
             rooms.append(peer.answer(db, ORIGIN, ring["id"], conference=True))
-        left, right = rooms
+        return host, b, c, *rooms
+
+    def test_host_can_read_one_guests_reply_after_both_guests_answer(self):
+        host, b, c, left, right = self.conference()
+        question = post(self.a, host, "Any updates?")
+        peer.sync(self.a, host)
+        for db, room, answer in ((self.b, left, "Ready"), (self.c, right, "Busy")):
+            peer.sync(db, room)
+            [(local, _, _)] = messages(db, room)
+            post(db, room, answer, local)
+            peer.sync(db, room)
+        peer.sync(self.a, host)
+        args = Namespace(
+            command="replies",
+            origin=ORIGIN,
+            call=host,
+            parent=question,
+            key=None,
+            replies_from="n" + b,
+            pending=True,
+            after=None,
+            limit=1,
+        )
+        with link.read_snapshot(self.root / "a" / "mail.db") as db:
+            page = peer.dispatch(db, args)
+            [answer] = page["messages"]
+            self.assertEqual(answer["text"], "Ready")
+            self.assertEqual(answer["reply_to"], question)
+            self.assertNotIn("next_after", page)
+            args.replies_from = "n" + c
+            [other] = peer.dispatch(db, args)["messages"]
+            self.assertEqual(other["text"], "Busy")
+
+    def test_conference_needs_opt_in_and_forwards_only_passive_observations(self):
+        host, b, c, left, right = self.conference()
         question = post(self.a, host, "Any updates?")
         self.assertEqual(peer.sync(self.a, host)["sent"], 2)
         peer.sync(self.b, left)
