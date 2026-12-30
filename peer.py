@@ -437,10 +437,30 @@ def queue(db, s, payload, mid=None):
     )
 
 
+def conference_host(s):
+    return s["conference"] and s["side"] == "owner"
+
+
+def forwarding_pending(db, room, destinations):
+    """Check for guest text still owed to an active, paired guest."""
+    # A turn can arrive after another guest's send pass. Check both turns
+    # without a wire ID and previous uploads without a confirmed response.
+    for pair in destinations:
+        if db.execute(
+            """SELECT 1 FROM phone.legs l JOIN messages m ON m.room=l.room
+            LEFT JOIN phone.wire w ON w.mid=m.id AND w.pair=l.pair
+            WHERE l.pair=? AND l.room=? AND l.state IS NOT NULL
+              AND m.source!='me' AND m.source!=l.role AND w.sent IS NOT 1
+            ORDER BY m.id DESC LIMIT 1""",
+            (pair, room),
+        ).fetchone():
+            return True
+    return False
+
+
 def outbound(db, room, s):
     # Only explicit messages from the local role to this member can leave.
     # In a conference, also deliver other guests' turns as passive observations.
-    host = s["conference"] and s["side"] == "owner"
     rows = db.execute(
         """SELECT m.id,source,body,reply_to FROM messages m
         LEFT JOIN phone.wire w ON m.id=w.mid AND w.pair=?
@@ -448,7 +468,7 @@ def outbound(db, room, s):
           (source='me' AND EXISTS (SELECT 1 FROM deliveries WHERE message=m.id AND role=?))
           OR (? AND source!='me' AND source!=?))
         ORDER BY m.id LIMIT 30""",
-        (s["pair"], room, s["role"], host, s["role"]),
+        (s["pair"], room, s["role"], conference_host(s), s["role"]),
     ).fetchall()
     for mid, source, text, parent in rows:
         check_text(text)
@@ -573,8 +593,8 @@ def exchange(db, room, s, items, stats, *, catch_up=False):
             "UPDATE phone.wire SET sent=1,box=NULL WHERE pair=? AND wid=? AND sent=0",
             (s["pair"], wid),
         ).rowcount
-        # Only a newly confirmed local send can advance the worker early.
-        # Receipts, forwarded observations and concurrent retries do not count.
+        # Keep receipts, forwarded observations and concurrent retries
+        # out of the local message upload count.
         if local_send:
             stats["uploaded_messages"] += changed
 
@@ -643,6 +663,7 @@ def sync(db, room, *, max_batches=MAX_BATCHES):
     )
     states = legs(db, room)
     check(states, "No active call")
+    destinations = []
     # Give each participant a turn before following any full page.
     pending = deque((state, 1) for state in states)
     while pending:
@@ -657,6 +678,8 @@ def sync(db, room, *, max_batches=MAX_BATCHES):
                     else activate(db, state)
                 )
                 if s["ready"]:
+                    if batch == 1 and conference_host(s):
+                        destinations.append(s["pair"])
                     items = api(s, "pull")["messages"]
             except Refused as exc:
                 if exc.status != 410:
@@ -679,6 +702,11 @@ def sync(db, room, *, max_batches=MAX_BATCHES):
                 raise
             # A failed participant cannot hold up the other members.
             result["failed"] += 1
+    # A successful idle pass has no new work to forward. Avoid scanning the
+    # call history again on every idle poll.
+    activity = result["sent"] or result["received"] or result["failed"]
+    if activity and forwarding_pending(db, room, destinations):
+        result["forwarding_pending"] = True
     result["outbox"] = outbox(db, room)
     return result
 
@@ -882,7 +910,7 @@ def run(db, room, args):
             if (
                 quick_cycles
                 and consecutive < MAX_CONSECUTIVE_CYCLES
-                and (more_uploads or more_incoming)
+                and (more_uploads or more_incoming or stats.get("forwarding_pending"))
                 and not (stats["waiting"] or stats["failed"] or stats["closed"])
             ):
                 continue
@@ -991,7 +1019,7 @@ def options():
         "run",
         help="Sync this call. No automated replies by default.",
         description=(
-            "Pending uploads or a full sixth page can shorten the wait. "
+            "Uploads, forwarding and full inboxes can shorten the wait. "
             "Set --max-batches to disable early polling for incoming mail alone."
         ),
     )
@@ -1018,7 +1046,7 @@ def options():
     worker.add_argument(
         "--fixed-interval",
         action="store_true",
-        help="Always wait between cycles, even with queued uploads or a full inbox page",
+        help="Always wait between cycles, including when forwarding guest messages",
     )
     args = parser.parse_args()
     if args.command == "sync" and args.max_batches is None:

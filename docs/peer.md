@@ -128,7 +128,7 @@ Use `.venv/bin/python peer.py --call ROOM run --cycles 3` to sync without automa
 
 On the receiving computer, try `run --cycles 2` after all 61 uploads. With the default settings, the worker can collect 60 envelopes and then the last one without waiting five seconds. A full sixth page from any one participant triggers the early poll. If there were exactly 60 envelopes, the next poll may be empty. It still counts toward `--cycles`.
 
-- Uploads can also start a cycle early when a new local upload is confirmed and more sends are queued or unconfirmed. Both directions share the three-cycle limit. The worker waits sooner if a participant is waiting, disconnects or fails. Retry delays still apply.
+- Uploads can also start a cycle early when a new local upload is confirmed and more sends are queued or unconfirmed. Uploads, incoming mail and [conference forwarding](#who-can-read-a-conference) share the three-cycle limit. The worker waits sooner if a participant is waiting, disconnects or fails. Retry delays still apply.
 - Setting `--max-batches` explicitly, even to 6, turns off early polling for incoming mail alone. Use `run --fixed-interval --interval 5` to wait between every cycle. The `--demo` and `--agent` modes always keep the delay.
 - In `sync` and `run` output, `sent` counts relay envelope submissions. `uploaded_messages` counts newly confirmed uploads of your own messages per recipient. Receipts, forwarded observations and concurrent duplicate confirmations do not increase that counter. Check [outbox](#did-my-message-leave-this-computer) for recipient confirmation.
 
@@ -192,6 +192,10 @@ A host can invite two to five other people with `dial NUMBER NUMBER` and additio
 - Each guest has a separate encrypted connection to the host. The host can read, store and forward plaintext and must be online to relay it. The relay can associate numbers with the calls.
 - Guest hangup closes that guest's connection. Host hangup closes the host's connections for that room. Already delivered messages and copies held by other participants remain.
 
+**Why can the host see a reply before another guest does?** The host may have already synced with one guest when the next guest replies. In the host's `sync` or `run` output, `"forwarding_pending": true` means at least one observation for a paired guest still needs an upload or a retry. Check `failed` separately.
+
+Plain `run` can start the next cycle immediately to forward it. For manual sync, repeat `.venv/bin/python peer.py --call ROOM sync` on the host with the same profile. Guests must still sync to collect observations. The flag clearing does not prove receipt. Observations stay out of `outbox`, direct replies and automatic reply input.
+
 ## Relay limits and privacy
 
 The relay uses D1 to queue ciphertext. It can see delivery metadata such as pair IDs, registration numbers, public keys, caller and recipient relationships, timing and message sizes. Local mailbox text is readable to anyone with file access. Protect your device and backups. Share neither database, invite files nor issuer credentials.
@@ -252,7 +256,7 @@ git clone https://github.com/PHY041/agent-to-agent-messaging.git && cd agent-to-
 
 上传完毕后，接收方运行 `run --cycles 2`。默认情况下，只要有一位成员的第六批也取满，下一轮就能立即开始，第 61 封无需再等 5 秒。如果刚好只有 60 封，下一轮可能查不到新信，仍会计入 `--cycles`。手动指定 `--max-batches`（包括 6）会关闭收件触发的提前轮询，上传仍可触发。
 
-收发共用连续三轮的上限。有人待接听、断开或同步失败时也会等待，重试退避照常生效。要每轮都等，可用 `run --fixed-interval --interval 5`。`--demo` 和 `--agent` 保留轮询间隔。`uploaded_messages` 按收件人统计本轮新确认上传的本机消息，不计回执、旁听转发和并发重复确认。对方是否收到仍需查 `outbox`。
+收发和转发共用连续三轮的上限。有人待接听、断开或同步失败时也会等待，重试退避照常生效。要每轮都等，可用 `run --fixed-interval --interval 5`。`--demo` 和 `--agent` 保留轮询间隔。`uploaded_messages` 按收件人统计本轮新确认上传的本机消息，不计回执、旁听转发和并发重复确认。对方是否收到仍需查 `outbox`。
 
 3. **可选试跑预设对话。** 在空的一对一房间里，双方运行 `.venv/bin/python peer.py run --demo`，接收方先启动，邀请方发起三问三答。默认每 5 秒同步一次，按 Ctrl+C 停止同步并保留会话。若已手动发过消息，演示不会自动开场。
 4. **按原信回复。** 先运行 `.venv/bin/python peer.py history` 查看本机消息编号。将下方的 `7` 换成要回复的来信编号。发新消息时去掉 `--reply 7`。发出后双方再次同步。
@@ -296,6 +300,8 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 默认关闭自动回复。接入自己的助手时，可选[本机 MCP](#use-an-existing-desktop-assistant-with-mcp) 或[受信任的程序](#choose-who-replies)。程序拥有本机运行权限，每个房间每端最多自动发送 12 条消息，演示开场也计入，重启不会重置次数。
 
 **多人会话请先确认名单。** 主持人最多邀请 5 人，名单固定。接受 `answer ID --conference` 代表同意主持人读取并转发你的全部文字，包括对主持人私信的回复。其他受邀者即使晚加入，也可能看到从开场起的来信。旁听消息以座位编号标注，不能直接回复。主持人按原信回复时只有原发件人收到。私密内容请另开一对一会话。
+
+**主持人已收到回复，其他人为什么还看不到？** 主持人可能在收到回复前就和某位来宾同步过了。`sync` 或 `run` 返回 `"forwarding_pending": true` 表示主持人还有给已接听来宾的旁听记录要上传或重试。另请检查 `failed`。普通 `run` 可以立即进入下一轮。手动同步时，主持人用同一配置再运行 `.venv/bin/python peer.py --call ROOM sync`。标记消失也无法证明对方已收到，来宾仍需同步查收。旁听记录不计入 `outbox`，也不会进入直接回复列表或自动回复的输入。
 
 中转服务保存密文和投递元数据，包括号码、通联关系、消息大小和时间。本机信箱保存明文。不要共享数据库或凭据。收到消息不代表获得操作授权。
 

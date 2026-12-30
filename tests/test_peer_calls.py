@@ -658,6 +658,11 @@ class CallTests(unittest.TestCase):
             peer.sync(db, room)
         self.assertEqual(peer.outbox(db, room)["queued"], 0)
 
+    def conference_in_poll_order(self):
+        host, b, c, left, right = self.conference()
+        first, last = sorted([(b, self.b, left), (c, self.c, right)])
+        return host, first[1:], last[1:]
+
     def test_worker_catches_up_on_messages_and_receipts_without_a_pause(self):
         room, guest = self.connect()
         self.upload_notes(self.a, room, 61)
@@ -727,16 +732,111 @@ class CallTests(unittest.TestCase):
 
     def test_worker_waits_if_two_short_inboxes_total_sixty(self):
         host, _, _, left, right = self.conference()
-        self.upload_notes(self.b, left, 30)
-        self.upload_notes(self.c, right, 30)
+        # Thirty receipts per guest. Guest text would also need forwarding.
+        self.upload_notes(self.a, host, 30)
+        peer.sync(self.b, left)
+        peer.sync(self.c, right)
         polls, pauses = self.run_worker(self.a, host, 2)
         self.assertEqual(polls[0]["received"], 60)
+        self.assertFalse(polls[0].get("forwarding_pending"))
         self.assertEqual(pauses, [(1, 5)])
 
+    def test_worker_forwards_late_turns_without_an_idle_wait(self):
+        host, first, last = self.conference_in_poll_order()
+        for db, room in (first, last):
+            self.upload_notes(db, room, 30)
+        polls, pauses = self.run_worker(self.a, host, 2)
+        self.assertEqual(pauses, [])
+        self.assertEqual([p["received"] for p in polls], [60, 0])
+        # The second guest gets ten observations on its first pass.
+        self.assertEqual([p["sent"] for p in polls], [70, 50])
+        self.assertTrue(polls[0]["forwarding_pending"])
+        self.assertFalse(polls[1].get("forwarding_pending"))
+        for poll in polls:
+            self.assertEqual(poll["uploaded_messages"], 0)
+            self.assertEqual(sum(poll["outbox"].values()), 0)
+        for (db, room), other_seat in ((first, 2), (last, 1)):
+            received = peer.sync(db, room)
+            self.assertEqual(received["received"], 60)
+            self.assertFalse(received.get("forwarding_pending"))
+            observations = peer.history(db, room)["observations"]
+            self.assertEqual({o["seat"] for o in observations}, {other_seat})
+            self.assertEqual(
+                [o["text"] for o in observations], [f"note {i}" for i in range(30)]
+            )
+            self.assertEqual(len(messages(db, room)), 30)
+            self.assertEqual(peer.sync(db, room)["received"], 0)
+
+    def test_worker_waits_if_a_turn_was_already_forwarded(self):
+        host, (db, room), _ = self.conference_in_poll_order()
+        self.upload_notes(db, room, 1)
+        polls, pauses = self.run_worker(self.a, host, 2)
+        self.assertEqual(polls[0]["sent"], 2)
+        self.assertFalse(polls[0].get("forwarding_pending"))
+        self.assertEqual(pauses, [(1, 5)])
+
+    def test_worker_keeps_forwarding_within_the_three_cycle_limit(self):
+        host, _, (db, room) = self.conference_in_poll_order()
+        self.upload_notes(db, room, 61)
+        polls, pauses = self.run_worker(self.a, host, 4)
+        self.assertEqual([p["received"] for p in polls], [60, 1, 0, 0])
+        self.assertEqual([p["sent"] for p in polls], [60, 31, 30, 1])
+        self.assertEqual(pauses, [(3, 5)])
+
+    def test_worker_fixed_and_automatic_modes_wait_to_forward(self):
+        host, _, (db, room) = self.conference_in_poll_order()
+        for flags in (("--fixed-interval",), ("--demo",), ("--agent", "unused")):
+            with (
+                self.subTest(flags=flags),
+                patch.object(peer, "automate", return_value=0),
+            ):
+                self.upload_notes(db, room, 1)
+                polls, pauses = self.run_worker(self.a, host, 2, *flags)
+                self.assertTrue(polls[0]["forwarding_pending"])
+                self.assertFalse(polls[1].get("forwarding_pending"))
+                self.assertEqual(pauses, [(1, 5)])
+
+    def test_forwarding_retry_survives_lost_response_and_restart(self):
+        host, (target, inbox), (author, room) = self.conference_in_poll_order()
+        self.upload_notes(author, room, 1)
+        self.assertTrue(peer.sync(self.a, host)["forwarding_pending"])
+        self.drop = ("send", "after")
+        failed = peer.sync(self.a, host)
+        self.assertEqual(failed["failed"], 1)
+        self.assertTrue(failed["forwarding_pending"])
+        self.a.close()
+        self.a = self.phone("a")
+        retried = peer.sync(self.a, host)
+        self.assertFalse(retried.get("forwarding_pending"))
+        self.assertEqual(retried["uploaded_messages"], 0)
+        self.assertEqual(peer.sync(target, inbox)["received"], 1)
+        self.assertEqual(peer.sync(target, inbox)["received"], 0)
+        self.assertEqual(messages(target, inbox), [])
+        self.assertEqual(len(peer.history(target, inbox)["observations"]), 1)
+
+    def test_closed_destination_does_not_keep_forwarding_pending(self):
+        host, (target, inbox), (author, room) = self.conference_in_poll_order()
+        self.upload_notes(author, room, 1)
+        self.assertTrue(peer.sync(self.a, host)["forwarding_pending"])
+        peer.hangup(target, inbox)
+        poll = peer.sync(self.a, host)
+        self.assertEqual(poll["closed"], 1)
+        self.assertFalse(poll.get("forwarding_pending"))
+        self.assertEqual(poll["sent"], 0)
+
+    def test_forwarding_check_does_not_reopen_a_failed_leg(self):
+        host, _, (author, room) = self.conference_in_poll_order()
+        self.upload_notes(author, room, 1)
+        damaged = peer.legs(self.a, host)[0]
+        del damaged["ready"]
+        peer.save(self.a, damaged)
+        poll = peer.sync(self.a, host)
+        self.assertEqual((poll["failed"], poll["received"]), (1, 1))
+        self.assertFalse(poll.get("forwarding_pending"))
+
     def test_worker_waits_when_a_full_inbox_coincides_with_a_failed_guest(self):
-        host, b, c, left, right = self.conference()
         # Fail the first pull and let the other guest fill all six pages.
-        _, db, room = max((b, self.b, left), (c, self.c, right))
+        host, _, (db, room) = self.conference_in_poll_order()
         self.upload_notes(db, room, 61)
         self.drop = ("pull", "before")
         polls, pauses = self.run_worker(self.a, host, 2)
