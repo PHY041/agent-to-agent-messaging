@@ -72,6 +72,8 @@ For JSON, run `python3 link.py demo --file`. Expect `reply_to` to be 1 and `dupl
 
 For a large review, [continue with `next_cursor`](docs/handoff.md#page-through-outstanding-work) to see the remaining recipients, even when one question spans several pages. Start again without a cursor to see new arrivals.
 
+**No saved IDs or retry keys?** Call MCP `resume` to list pending replies, then pass their own IDs to `inbox` with `{"only":[4,2]}` if the list shows 4 and 2. Both calls run in the open server without launching a child process. With the [MCP dependencies](requirements-mcp.txt) installed, run `python -B bench_resume.py --mcp` to [time both steps and check which questions the replies answer](docs/handoff.md#how-fast-can-i-recover-replies-without-saved-ids).
+
 For a local assistant, [configure MCP tools](docs/adapters.md#generate-client-settings). For two service protocols, try the [Poppy to A2A example](#send-a-poppy-question-to-an-a2a-peer). Use a private directory on one trusted OS account. Anyone who can open the database can read its contents.
 
 ## Find a local client and check the connection
