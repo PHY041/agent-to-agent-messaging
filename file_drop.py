@@ -56,6 +56,10 @@ class MailboxRejected(ValueError):
             }.get(result.stderr, self.reason)
 
 
+class InvalidAckSelection(MailboxRejected):
+    """An unfiltered acknowledgment selected an unknown or unaddressed ID."""
+
+
 def mailbox(db, *args, body="", env=None, cwd=None):
     result = subprocess.run(
         mailbox_command(db, *args),
@@ -67,14 +71,20 @@ def mailbox(db, *args, body="", env=None, cwd=None):
         encoding="utf8",
         timeout=20,
     )
-    if args[:1] in (("ack",), ("ack-many",)) and "--replies-to" in args:
+    if args[:1] in (("ack",), ("ack-many",)):
+        # Partial output may follow a commit. Recognize only exact pre-write
+        # rejections for the requested kind of acknowledgment.
         if result.returncode == 1 and result.stdout == "":
-            from link import ACK_SELECTION_MISMATCH, CliError
+            if "--replies-to" in args:
+                from link import ACK_SELECTION_MISMATCH, CliError
 
-            # A partial response could follow a commit. Only accept the exact
-            # pre-write rejection for a guarded acknowledgment.
-            if result.stderr == json.dumps(ACK_SELECTION_MISMATCH) + "\n":
-                raise CliError(ACK_SELECTION_MISMATCH)
+                if result.stderr == json.dumps(ACK_SELECTION_MISMATCH) + "\n":
+                    raise CliError(ACK_SELECTION_MISMATCH)
+            elif result.stderr in (
+                '{"error": "Unknown message in room"}\n',
+                '{"error": "Message was not addressed to this role"}\n',
+            ):
+                raise InvalidAckSelection(result)
         if result.stderr:
             raise MailboxRejected(result)
     if result.returncode:

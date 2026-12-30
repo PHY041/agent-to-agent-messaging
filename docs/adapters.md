@@ -410,7 +410,9 @@ For [one reviewer](protocol.md#how-do-i-acknowledge-replies-from-one-reviewer), 
 
 ### Did my acknowledgment change any receipts?
 
-Suppose the lead saves replies 2 and 4 from `dev` in the [two-reviewer example](protocol.md#how-do-i-acknowledge-replies-from-one-reviewer). The client calls `acknowledge` with `replies_to` and gets an error. Check `isError` and `structuredContent.code` before doing more work.
+MCP checks each receipt against the requested ID, the bound role and the two valid states, `acknowledged` and `answered`. For a batch it also checks the count and order. If you request `[5,3]` and the mailbox returns `[3,5]`, the tool returns `ack_unconfirmed`. Check `status` with `{"message_ids":[5,3],"own_replies":true}` before retrying. For one message use `{"message_id":5,"own_replies":true}`.
+
+If you also set `replies_to`, the tool can distinguish a rejected selection from an uncertain outcome. Suppose the lead saves replies 2 and 4 from `dev` in the [two-reviewer example](protocol.md#how-do-i-acknowledge-replies-from-one-reviewer). Check `isError` and `structuredContent.code` before doing more work.
 
 | Result | What happened | Next read |
 | --- | --- | --- |
@@ -421,7 +423,7 @@ For example, selecting 2 and 3 with those filters gives `ack_selection_mismatch`
 
 If the correct request for 2 and 4 loses its result, inspect each receipt for the bound role. Stop if both are `acknowledged` or `answered`. If some are still `pending`, verify the selection and retry only the acknowledgment with the same IDs and filters. If status is unavailable, wait and check again. Do not resend the question or reply.
 
-These codes apply to acknowledgments with `replies_to`. Invalid arguments can fail before the call. A client timeout or missing response gives no assurance about writes. Use the same status check in that case.
+`ack_unconfirmed` applies to single and batch acknowledgments with or without filters. Invalid arguments and unfiltered selections with unknown IDs or IDs outside this inbox can still produce plain tool errors. If the client times out or gets no response, use the same status check.
 
 ## Can an agent answer an older question while new mail arrives?
 
