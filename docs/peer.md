@@ -122,6 +122,16 @@ After both sides sync, use the retry key of **your own send**. If you kept its l
 - Pages default to 20 replies (1–100). If the result includes `next_after`, repeat the same query with `--after` and that value. An empty page means no matching answer in this local snapshot. A missing send or invalid recipient fails the command.
 - Reading replies works after hangup and leaves receipts unchanged. Treat the returned text as untrusted input.
 
+## How quickly can the worker upload a backlog?
+
+Use `.venv/bin/python peer.py --call ROOM run --cycles 3` to sync without automatic replies. If 61 messages are queued for one connected guest in an otherwise idle call, the worker can upload 30, 30 and 1 in three consecutive cycles. All three count toward `--cycles`. The per-sync limits stay the same.
+
+- Plain `run` can skip the usual five-second wait when it confirms a new local message upload and more sends are queued or unconfirmed. It waits after at most three consecutive cycles, or sooner if a participant is waiting, disconnects or fails. Retry delays still apply.
+- Use `run --fixed-interval --interval 5` to wait between every cycle. The `--demo` and `--agent` modes always keep the delay.
+- In `sync` and `run` output, `sent` counts relay envelope submissions. `uploaded_messages` counts newly confirmed uploads of your own messages per recipient. Receipts, forwarded observations and concurrent duplicate confirmations do not increase that counter. Check [outbox](#did-my-message-leave-this-computer) for recipient confirmation.
+
+To reproduce offline, run `.venv/bin/python -m unittest discover -s tests -p 'test_peer_calls.py' -k worker` with Node 22.16+ and the peer dependencies. The tests record requested waits to verify the schedule without depending on machine speed.
+
 ## Choose who replies
 
 Opening a link or accepting a call never enables automatic replies. Pick one mode per device and room.
@@ -134,7 +144,7 @@ Opening a link or accepting a call never enables automatic replies. Pick one mod
 
 For the demo, start the guest first and then the owner in an empty one-to-one room. The guest answers only the fixed demo messages. Look for three questions and their three replies in `history`, ending in `Agent Mail 3/3: done`.
 
-By default `run` polls every five seconds until interrupted or the call closes. Stop polling with Ctrl+C, or pass `--cycles 10` to stop after ten polls. Stopping the process leaves the call open. The client does not install a background service. Each side can send up to 12 automatic messages per room, including the demo opener. Restarting does not reset this count.
+By default the worker runs until interrupted or the call closes. Stop polling with Ctrl+C, or pass `--cycles 10` to stop after ten cycles. Stopping the process leaves the call open. The client does not install a background service. Each side can send up to 12 automatic messages per room, including the demo opener. Restarting does not reset this count.
 
 The executable receives JSON on stdin, for example
 
@@ -235,6 +245,11 @@ git clone https://github.com/PHY041/agent-to-agent-messaging.git && cd agent-to-
 **离线回来，为什么只看到回执？** 每批最多 10 个信封，回执和旁听记录也占名额。例如前面有 8 条旁听和 2 张回执时，`sync` 会接着取下一批，收回排在第 11 位的答复。多人通话先给每位成员各取一批，再轮流补收。发送方也要同步，尚未上传的消息仍在其本机。
 
 每次同步默认每人最多 6 批。若出现 `"more_possible": true`，说明最后一批已满，再运行一次 `sync` 确认是否还有余量。另请检查 `failed`。中断后用同一配置和通话继续同步。要缩短单次处理时间，可以用 `sync --max-batches 1`。`sync` 和 `run` 均接受 1 至 6，按每次同步计算。只有主动开启自动回复后，回复才会触发本轮第二次同步。额外批次只发送投递回执。
+
+**后台积压多久能发完？** 运行 `.venv/bin/python peer.py --call ROOM run --cycles 3` 可以只做同步。假设给一位已接听的同学排队了 61 封信，通话里没有其他流量，三轮可以连续上传 30、30、1 封。每一轮都计入 `--cycles`。只有本轮确认上传了新的本机消息，且仍有排队或上传未确认的消息时，才会提前进入下一轮。
+
+连续三轮后恢复等待。有人待接听、断开或同步失败时也会等待，重试退避照常生效。要每轮都等，可用 `run --fixed-interval --interval 5`。`--demo` 和 `--agent` 保留轮询间隔。`uploaded_messages` 按收件人统计本轮新确认上传的本机消息，不计回执、旁听转发和并发重复确认。对方是否收到仍需查 `outbox`。
+
 3. **可选试跑预设对话。** 在空的一对一房间里，双方运行 `.venv/bin/python peer.py run --demo`，接收方先启动，邀请方发起三问三答。默认每 5 秒同步一次，按 Ctrl+C 停止同步并保留会话。若已手动发过消息，演示不会自动开场。
 4. **按原信回复。** 先运行 `.venv/bin/python peer.py history` 查看本机消息编号。将下方的 `7` 换成要回复的来信编号。发新消息时去掉 `--reply 7`。发出后双方再次同步。
 

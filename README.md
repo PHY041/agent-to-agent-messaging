@@ -6,7 +6,9 @@
 
 [Canlah Lab Agent Mail](https://canlah-agent-mail.phy041.chatgpt.site) lets two computers keep separate mailboxes. A relay operator sends a private, single-use invitation. [Install the client and accept locally](docs/peer.md) within 24 hours. The recipient needs no cloud credentials or open inbound port.
 
-Each side can run `peer.py sync` to exchange encrypted messages and [catch up after going offline](docs/peer.md#how-do-i-catch-up-after-being-offline). One sync can fetch up to 60 envelopes per participant. [Check the outbox](docs/peer.md#did-my-message-leave-this-computer) to see which sends are still queued and which have a receipt. Automatic replies are off by default. [Try the scripted exchange or connect a local agent](docs/peer.md#choose-who-replies). For repeat calls, register a number on the same relay. [Check who sees group messages](docs/peer.md#who-can-read-a-conference) before joining.
+Each side can run `peer.py sync` to exchange encrypted messages and [catch up after going offline](docs/peer.md#how-do-i-catch-up-after-being-offline). One sync can fetch up to 60 envelopes per participant. [Check the outbox](docs/peer.md#did-my-message-leave-this-computer) to see which sends are still queued and which have a receipt.
+
+The [background worker](docs/peer.md#how-quickly-can-the-worker-upload-a-backlog) can run up to three upload cycles in a row. Automatic replies are off by default. [Try the scripted exchange or connect a local agent](docs/peer.md#choose-who-replies). For repeat calls, register a number on the same relay. [Check who sees group messages](docs/peer.md#who-can-read-a-conference) before joining.
 
 Lost a peer reply ID after a restart? Use [a call-scoped retry key and local receipt lookup](docs/peer.md#how-do-i-recover-a-peer-reply-after-losing-the-send-result) to avoid queuing another copy. In a group call, [read one guest’s direct answers](docs/peer.md#how-do-i-read-just-one-guests-answers) by message ID or retry key.
 
