@@ -346,6 +346,39 @@ def valid_lookup_batch(data, count, members, role, details):
     return True
 
 
+def _valid_inbox_row(row, role, roster):
+    """Check the complete addressed message before returning any of its fields."""
+    if not isinstance(row, dict) or set(row) != {
+        "id",
+        "source",
+        "to",
+        "text",
+        "reply_to",
+    }:
+        return False
+    mid, parent = row["id"], row["reply_to"]
+    source, targets, text = row["source"], row["to"], row["text"]
+    return (
+        type(mid) is int
+        and 0 < mid <= MAX_ID
+        and isinstance(source, str)
+        and source in roster
+        and isinstance(targets, list)
+        and role in targets
+        and source not in targets
+        and all(isinstance(peer, str) and peer in roster for peer in targets)
+        and len(set(targets)) == len(targets)
+        and (
+            parent is None
+            or (type(parent) is int and 0 < parent < mid and targets == [role])
+        )
+        and isinstance(text, str)
+        and len(text) <= 2000
+        and bool(text.strip())
+        and text.isprintable()
+    )
+
+
 def valid_recheck(page, ids, room, role, members, *, pending_replies):
     """Returned messages and skipped IDs must partition this selection in order."""
     field = "handled_ids" if pending_replies else "answered_ids"
@@ -366,87 +399,50 @@ def valid_recheck(page, ids, room, role, members, *, pending_replies):
     expected = [mid for mid in ids if mid not in omitted]
     roster = set(members)
     for row, mid in zip(rows, expected, strict=True):
-        if not isinstance(row, dict) or set(row) != {
-            "id",
-            "source",
-            "to",
-            "text",
-            "reply_to",
-        }:
+        if not _valid_inbox_row(row, role, roster) or row["id"] != mid:
             return False
-        source, targets, text = row["source"], row["to"], row["text"]
         parent = row["reply_to"]
         if pending_replies:
             # A parent sent by this role cannot also be in its own inbox.
-            if not (
-                type(parent) is int
-                and 0 < parent < mid
-                and parent not in ids
-                and targets == [role]
-            ):
+            if parent is None or parent in ids:
                 return False
         elif parent is not None:
-            return False
-        if not (
-            type(row["id"]) is int
-            and row["id"] == mid
-            and isinstance(source, str)
-            and source in roster
-            and isinstance(targets, list)
-            and role in targets
-            and source not in targets
-            and all(isinstance(peer, str) and peer in roster for peer in targets)
-            and len(set(targets)) == len(targets)
-            and isinstance(text, str)
-            and len(text) <= 2000
-            and text.strip()
-            and text.isprintable()
-        ):
             return False
     return True
 
 
-def valid_reply_page(
-    page, room, role, members, after, limit, *, parent=None, author=None
+def valid_inbox_page(
+    page, room, role, members, after, limit, *, parent, by_key, author
 ):
-    """Accept one ordered page of direct replies to a single parent."""
+    """Verify the cursor and every row, including any direct reply constraints."""
     if not isinstance(page, dict) or page.get("room") != room:
         return False
+    direct = parent is not None or by_key
+    # Only direct reply pages have an implicit limit.
+    if direct and limit is None:
+        limit = 20
     rows = page.get("messages")
-    if not isinstance(rows, list) or len(rows) > limit:
+    if not isinstance(rows, list) or (limit is not None and len(rows) > limit):
         return False
     if page.keys() - {"room", "messages", "next_after"}:
         return False
+    roster = set(members)
     last = after
     for row in rows:
-        if not isinstance(row, dict) or set(row) != {
-            "id",
-            "source",
-            "to",
-            "text",
-            "reply_to",
-        }:
+        if not _valid_inbox_row(row, role, roster) or row["id"] <= last:
             return False
-        mid, original = row["id"], row["reply_to"]
-        if not (
-            type(mid) is int
-            and last < mid < 2**63
-            and type(original) is int
-            and 0 < original < mid
-            and (parent is None or parent == original)
-            and row["to"] == [role]
-            and row["source"] in members
-            and row["source"] != role
-            and (author is None or row["source"] == author)
-            and isinstance(row["text"], str)
-            and len(row["text"]) <= 2000
-            and row["text"].strip()
-            and row["text"].isprintable()
-        ):
-            return False
-        parent, last = original, mid
+        if direct:
+            # A key identifies one parent, even when its numeric ID was lost.
+            if parent is None:
+                parent = row["reply_to"]
+            if parent is None or row["reply_to"] != parent:
+                return False
+            if author is not None and row["source"] != author:
+                return False
+        last = row["id"]
     return "next_after" not in page or (
-        len(rows) == limit
+        limit is not None
+        and len(rows) == limit
         and type(page["next_after"]) is int
         and page["next_after"] == last
     )
@@ -662,12 +658,6 @@ def build(
         if guarded:
             raise ValueError("Use one numeric only ID without delivery filters.")
 
-        if not (replies_to or replies_to_key):
-            selector = ("--after", str(after))
-            if limit is not None:
-                selector += ("--limit", str(limit))
-            return inbox_result(mailbox(db, "inbox", room, "--as", role, *selector))
-
         if wait:
             selector = ("--after", str(after))
             if replies_to:
@@ -714,16 +704,17 @@ def build(
                     return lookup_error(exc)
                 if replies_from or pending_replies:
                     return lookup_error()
-                # Plain numeric lookups retain the same generic CLI rejection.
+                # Plain inbox and numeric lookups retain the generic CLI rejection.
                 raise MailboxRejected() from None
-        if not valid_reply_page(
+        if not valid_inbox_page(
             result,
             room,
             role,
             members,
             after,
-            limit or 20,
+            limit,
             parent=replies_to or None,
+            by_key=bool(replies_to_key),
             author=replies_from or None,
         ) or (wait and not result["messages"]):
             return lookup_error()

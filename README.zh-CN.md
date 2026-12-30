@@ -292,6 +292,8 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **积压了很多信，怎样分批查收？** 使用 `inbox 发布 --as 负责人 --limit 20` 或 MCP 的 `inbox(limit=20)`。若返回 `next_after`，处理完本批后把该数字传给下一次的 `--after` 或 `after`，并保留条数限制。末批不带这个字段，下次轮询用最后处理完的消息编号。空批次保留原编号。分批期间可能收到新信，读取不会自动确认。可选范围是 1 到 100 封，普通收件箱未指定条数时返回游标后的全部来信。[跨编号查收示例](docs/protocol.md#how-can-i-read-a-busy-inbox-in-batches)
 
+**重启后没有保存消息编号？** 安装 [MCP 依赖](requirements-mcp.txt)后运行 [`python -B bench_resume.py --mcp inbox`](docs/adapters.md#how-do-i-read-my-inbox-without-saved-ids)，分两页取回三条答复，其中一条已签收。即使两条答复的正文相同，也能用 `reply_to` 分清各自对应的原信。
+
 ## 为已有角色生成配置
 
 在装有 MCP 的同一个虚拟环境里，沿用上面的 `$db`。默认只校验库和成员并打印配置。加上 `--verify`，会用配置指定的 Python 和权限，在另一个临时信箱中实测收发能力。三种权限都会检查能否只等指定收件人回复、跳过已处理的回信。检查通过后才输出配置，内容包含本机绝对路径，请留在本地。两种方式都不会读取原信箱的消息、改动客户端或启动助手。

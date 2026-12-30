@@ -250,7 +250,32 @@ async def _parent_trial(session):
     return (middle - start, end - middle), (history["messages"], pending["messages"])
 
 
+async def _inbox_trial(session):
+    """Start without saved IDs and follow the first page's cursor."""
+    start = perf_counter_ns()
+    first = await call(session, "inbox", limit=2)
+    middle = perf_counter_ns()
+    last = await call(session, "inbox", after=first["next_after"], limit=2)
+    end = perf_counter_ns()
+
+    page = dict(room="demo", role="planner", access="read")
+    fields = dict(source="reviewer", to=["planner"])
+    initial = [dict(fields, id=i, reply_to=i - 1, text="OK") for i in (2, 4)]
+    update = dict(fields, id=5, reply_to=1, text="Rechecked A.")
+    require(
+        _same_json(first, dict(page, messages=initial, next_after=4)),
+        "Unexpected first inbox page",
+    )
+    require(
+        _same_json(last, dict(page, messages=[update])), "Unexpected final inbox page"
+    )
+    rows = first["messages"] + last["messages"]
+    return (middle - start, end - middle, end - start), rows
+
+
 async def _mcp_trial(session, operation="resume"):
+    if operation == "inbox":
+        return await _inbox_trial(session)
     if operation == "parent":
         return await _parent_trial(session)
     if operation == "sent":
@@ -322,17 +347,18 @@ async def measure_mcp(operation="resume"):
                 *f"reply demo {mid} --as reviewer --key answer-{label}".split(),
                 body="OK",
             )
-        if operation in ("status", "sent", "parent"):
-            # Leave the other question's answer pending to catch a missing parent filter.
-            handled = ("2",) if operation == "parent" else ("2", "4")
+        mixed = operation in ("parent", "inbox")
+        if operation in ("status", "sent") or mixed:
+            # Mix acknowledged and pending answers for parent and inbox reads.
+            handled = ("2",) if mixed else ("2", "4")
             local("ack-many", "demo", *handled, "--as", "planner")
             pending = local("resume", "demo", "--as", "planner")
-            expected = [4] if operation == "parent" else []
+            expected = [4] if mixed else []
             require(
                 [row["id"] for row in pending["replies"]] == expected,
                 "Unexpected pending replies",
             )
-        if operation in ("sent", "parent"):
+        if operation == "sent" or mixed:
             # A lost result leads to a retry. A later update has its own key.
             retry = local(
                 *"reply demo 1 --as reviewer --key answer-A".split(), body="OK"
@@ -360,6 +386,8 @@ async def measure_mcp(operation="resume"):
             answers, pending = answers
             extra["pending_reply_ids"] = [row["id"] for row in pending]
             fields = ("by_id_ms", "pending_by_key_ms")
+        elif operation == "inbox":
+            fields = ("first_page_ms", "next_page_ms", "total_ms")
         for field, values in zip(fields, zip(*samples), strict=True):
             extra[field] = _milliseconds(values)
         return dict(
@@ -383,9 +411,9 @@ if __name__ == "__main__":
     mode.add_argument(
         "--mcp",
         nargs="?",
-        choices=("resume", "status", "sent", "parent"),
+        choices=("resume", "status", "sent", "parent", "inbox"),
         const="resume",
-        help="Time pending (resume), acknowledged (status), sent or direct (parent) replies with the optional MCP SDK",
+        help="Time inbox paging or recovery of pending, acknowledged, sent or direct replies with the optional MCP SDK",
     )
     args = parser.parse_args()
     if args.mcp:

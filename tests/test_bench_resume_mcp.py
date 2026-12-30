@@ -58,6 +58,16 @@ class ResumeBenchmarkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["pending_reply_ids"], [5])
         self.assertNotIn("total_ms", report)
 
+    @unittest.skipUnless(find_spec("mcp"), "Install mcp to run the stdio benchmark")
+    def test_mcp_benchmark_pages_the_inbox_without_saved_ids(self):
+        self.check_handoff(
+            self.run_benchmark(mode=("inbox",)),
+            "first_page_ms",
+            [2, 4, 5],
+            [1, 3, 1],
+            rest=("next_page_ms", "total_ms"),
+        )
+
     def check_handoff(
         self,
         result,
@@ -78,6 +88,35 @@ class ResumeBenchmarkTest(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(report[field]["median"], 0)
             self.assertGreaterEqual(report[field]["p95"], report[field]["median"])
         return report
+
+    async def test_mcp_benchmark_checks_inbox_cursor_and_both_pages(self):
+        base = dict(room="demo", role="planner", access="read")
+        first = dict(id=2, source="reviewer", to=["planner"], text="OK", reply_to=1)
+        second = dict(first, id=4, reply_to=3)
+        update = dict(first, id=5, text="Rechecked A.")
+        page = dict(base, messages=[first, second], next_after=4)
+        tail = dict(base, messages=[update])
+        with patch("bench_resume.call", side_effect=[page, tail]) as read:
+            _, rows = await _mcp_trial(None, "inbox")
+            self.assertEqual(rows, [first, second, update])
+            self.assertEqual(read.await_args_list[0].args, (None, "inbox"))
+            self.assertEqual(read.await_args_list[0].kwargs, dict(limit=2))
+            read.assert_awaited_with(None, "inbox", after=4, limit=2)
+        for start, end in (
+            (dict(page, next_after=3), tail),
+            (dict(page, role="observer"), tail),
+            (dict(page, messages=[first, dict(second, reply_to=1)]), tail),
+            (page, dict(base, messages=[])),
+            (page, dict(base, messages=[second, update])),
+            (page, dict(base, messages=[dict(update, text="OK")])),
+            (page, dict(tail, next_after=5)),
+        ):
+            with patch("bench_resume.call", side_effect=[start, end]) as read:
+                with self.assertRaises(ValueError):
+                    await _mcp_trial(None, "inbox")
+                read.assert_awaited_with(
+                    None, "inbox", after=start["next_after"], limit=2
+                )
 
     async def test_mcp_benchmark_checks_both_parent_lookups(self):
         base = dict(room="demo", role="planner", access="read")
