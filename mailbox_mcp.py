@@ -15,7 +15,13 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 from pydantic import Field, StrictBool
 
-from file_drop import AddressOption, CollectionError, mailbox, valid_lookup
+from file_drop import (
+    AddressOption,
+    CollectionError,
+    InvalidAckSelection,
+    mailbox,
+    valid_lookup,
+)
 from link import (
     ACK_SELECTION_MISMATCH,
     CliError,
@@ -715,13 +721,18 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
         action = "ack-many" if batch else "ack"
         try:
             result = mailbox(db, action, room, *map(str, ids), "--as", role, *extra)
+        except InvalidAckSelection:
+            # Preserve the plain tool error for invalid inbox IDs.
+            raise
         except (OSError, subprocess.SubprocessError, ValueError, RecursionError) as exc:
-            if not replies_to:
-                raise
-            if isinstance(exc, CliError) and exc.report == ACK_SELECTION_MISMATCH:
+            if (
+                replies_to
+                and isinstance(exc, CliError)
+                and exc.report == ACK_SELECTION_MISMATCH
+            ):
                 return tool_result(ACK_SELECTION_MISMATCH, error=True)
             result = None
-        if replies_to and not valid_ack(result, ids, role, replies_to, batch=batch):
+        if not valid_ack(result, ids, role, replies_to, batch=batch):
             return tool_result(
                 {
                     "code": "ack_unconfirmed",
