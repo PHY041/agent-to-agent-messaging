@@ -190,7 +190,44 @@ def compare_replies(history, batch=100):
         return report
 
 
+async def _sent_trial(session):
+    """Keep every reply receipt but fetch each addressed question only once."""
+    start = perf_counter_ns()
+    summary = await call(session, "status", sent_replies=True)
+    middle = perf_counter_ns()
+    rows = summary["replies"]
+    parents = list(dict.fromkeys(row["reply_to"] for row in rows))
+    page = await call(session, "inbox", only=parents)
+    end = perf_counter_ns()
+
+    expected = dict(
+        room="demo",
+        role="reviewer",
+        replies=[
+            dict(id=5, reply_to=1, recipient="planner", status="pending"),
+            dict(id=4, reply_to=3, recipient="planner", status="acknowledged"),
+            dict(id=2, reply_to=1, recipient="planner", status="acknowledged"),
+        ],
+    )
+    require(_same_json(summary, expected), "Unexpected sent reply receipts")
+    questions = [
+        dict(
+            id=i,
+            source="planner",
+            to=["reviewer"],
+            reply_to=None,
+            text=f"Approve build {label}?",
+        )
+        for i, label in ((1, "A"), (3, "B"))
+    ]
+    inbox = dict(room="demo", role="reviewer", access="read", messages=questions)
+    require(_same_json(page, inbox), "Unexpected original questions")
+    return (middle - start, end - middle, end - start), rows
+
+
 async def _mcp_trial(session, operation="resume"):
+    if operation == "sent":
+        return await _sent_trial(session)
     by_id = operation == "status"
     options = dict(message_ids=[3, 1], details=True) if by_id else {}
     start = perf_counter_ns()
@@ -241,7 +278,7 @@ def _milliseconds(values):
 
 
 async def measure_mcp(operation="resume"):
-    """Time a warm read-only stdio session against four disposable messages."""
+    """Time a warm read-only stdio session against a disposable mailbox."""
     with TemporaryDirectory() as folder:
         root = Path(folder).resolve()
         db = root / "demo.db"
@@ -258,14 +295,25 @@ async def measure_mcp(operation="resume"):
                 *f"reply demo {mid} --as reviewer --key answer-{label}".split(),
                 body="OK",
             )
-        if operation == "status":
+        if operation in ("status", "sent"):
             local("ack-many", "demo", "2", "4", "--as", "planner")
             pending = local("resume", "demo", "--as", "planner")
             require(not pending["replies"], "Replies are still pending")
+        if operation == "sent":
+            # A lost result leads to a retry. A later update has its own key.
+            retry = local(
+                *"reply demo 1 --as reviewer --key answer-A".split(), body="OK"
+            )
+            require(_same_json(retry, dict(id=2, duplicate=True)), "Unexpected retry")
+            local(
+                *"reply demo 1 --as reviewer --key update-A".split(),
+                body="Rechecked A.",
+            )
+        role = "reviewer" if operation == "sent" else "planner"
         before = db.read_bytes()
         warmups, trials = 4, 40
         samples = []
-        async with client(root, server(db, "demo", "planner", "read")) as session:
+        async with client(root, server(db, "demo", role, "read")) as session:
             for i in range(warmups + trials):
                 sample, answers = await _mcp_trial(session, operation)
                 require(db.read_bytes() == before, "Handoff changed the mailbox")
@@ -297,9 +345,9 @@ if __name__ == "__main__":
     mode.add_argument(
         "--mcp",
         nargs="?",
-        choices=("resume", "status"),
+        choices=("resume", "status", "sent"),
         const="resume",
-        help="Time pending (resume) or acknowledged (status) replies and inbox with the optional MCP SDK",
+        help="Time recovery of pending (resume), acknowledged (status) or sent replies with the optional MCP SDK",
     )
     args = parser.parse_args()
     if args.mcp:
