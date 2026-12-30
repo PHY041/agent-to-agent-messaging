@@ -146,6 +146,23 @@ class RoomTest(unittest.TestCase):
                 self.call(command)
         self.assertEqual(self.call("status work 1")["recipients"]["dev"], "pending")
 
+    def test_room_receipt_never_grants_sender_details_or_a_batch(self):
+        self.call("send work --from lead --to dev --key q", "Ready?")
+        self.assertEqual(self.call("status work 1")["recipients"], {"dev": "pending"})
+        with self.assertRaises(ValueError):
+            self.call("status work 1 --as docs")
+        with link.read_snapshot(self.path) as db:
+            for command in (
+                "status work 1 --as docs --details",
+                "statuses work 1 --as docs",
+                "status work 1 --as unknown",
+                "status work 1",
+            ):
+                args = link.cli().parse_args(command.split())
+                args.room_receipt = True
+                with self.subTest(command=command), self.assertRaises(ValueError):
+                    link.handle(db, args)
+
     def test_mailbox_file_check_protects_every_mcp_writer(self):
         self.call("send work --from lead --to docs --key q", "Ready?")
         before = self.path.read_bytes()

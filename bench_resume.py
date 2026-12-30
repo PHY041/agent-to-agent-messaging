@@ -190,24 +190,41 @@ def compare_replies(history, batch=100):
         return report
 
 
-async def _mcp_trial(session):
+async def _mcp_trial(session, operation="resume"):
+    by_id = operation == "status"
+    options = dict(message_ids=[3, 1], details=True) if by_id else {}
     start = perf_counter_ns()
-    summary = await call(session, "resume")
+    summary = await call(session, operation, **options)
     middle = perf_counter_ns()
-    ids = [row["id"] for row in summary["replies"]]
+    if by_id:
+        ids = [i for row in summary["statuses"] for i in row["reply_ids"]["reviewer"]]
+    else:
+        ids = [row["id"] for row in summary["replies"]]
     page = await call(session, "inbox", only=ids)
     end = perf_counter_ns()
 
     # Both answers say OK. Check the parent and order independently of the text.
     replies = [dict(id=i, source="reviewer", reply_to=i - 1) for i in (4, 2)]
-    expected = dict(
-        room="demo",
-        role="planner",
-        incoming=[],
-        waiting_on=[],
-        replies=replies,
-        totals=dict(incoming=0, waiting_on=0, replies=2),
-    )
+    if by_id:
+        expected = dict(
+            statuses=[
+                dict(
+                    id=i,
+                    recipients={"reviewer": "answered"},
+                    reply_ids={"reviewer": [i + 1]},
+                )
+                for i in (3, 1)
+            ]
+        )
+    else:
+        expected = dict(
+            room="demo",
+            role="planner",
+            incoming=[],
+            waiting_on=[],
+            replies=replies,
+            totals=dict(incoming=0, waiting_on=0, replies=2),
+        )
     require(_same_json(summary, expected), "Unexpected handoff metadata")
     messages = [dict(row, to=["planner"], text="OK") for row in replies]
     answers = dict(room="demo", role="planner", access="read", messages=messages)
@@ -223,7 +240,7 @@ def _milliseconds(values):
     )
 
 
-async def measure_mcp():
+async def measure_mcp(operation="resume"):
     """Time a warm read-only stdio session against four disposable messages."""
     with TemporaryDirectory() as folder:
         root = Path(folder).resolve()
@@ -241,12 +258,16 @@ async def measure_mcp():
                 *f"reply demo {mid} --as reviewer --key answer-{label}".split(),
                 body="OK",
             )
+        if operation == "status":
+            local("ack-many", "demo", "2", "4", "--as", "planner")
+            pending = local("resume", "demo", "--as", "planner")
+            require(not pending["replies"], "Replies are still pending")
         before = db.read_bytes()
         warmups, trials = 4, 40
         samples = []
         async with client(root, server(db, "demo", "planner", "read")) as session:
             for i in range(warmups + trials):
-                sample, answers = await _mcp_trial(session)
+                sample, answers = await _mcp_trial(session, operation)
                 require(db.read_bytes() == before, "Handoff changed the mailbox")
                 if i >= warmups:
                     samples.append(sample)
@@ -259,7 +280,7 @@ async def measure_mcp():
             reply_ids=[row["id"] for row in answers],
             reply_to=[row["reply_to"] for row in answers],
             unchanged=True,
-            resume_ms=_milliseconds(find),
+            **{f"{operation}_ms": _milliseconds(find)},
             inbox_ms=_milliseconds(read),
             total_ms=_milliseconds(total),
         )
@@ -275,8 +296,10 @@ if __name__ == "__main__":
     )
     mode.add_argument(
         "--mcp",
-        action="store_true",
-        help="Time resume and inbox in a local MCP session (requires requirements-mcp.txt)",
+        nargs="?",
+        choices=("resume", "status"),
+        const="resume",
+        help="Time pending (resume) or acknowledged (status) replies and inbox with the optional MCP SDK",
     )
     args = parser.parse_args()
     if args.mcp:
@@ -285,7 +308,7 @@ if __name__ == "__main__":
                 "Install the optional SDK with python -m pip install -r requirements-mcp.txt"
             )
         try:
-            report = asyncio.run(asyncio.wait_for(measure_mcp(), timeout=60))
+            report = asyncio.run(asyncio.wait_for(measure_mcp(args.mcp), timeout=60))
         except Exception:
             parser.exit(
                 1, "Could not verify the local MCP handoff. Run python link.py check.\n"

@@ -1279,7 +1279,14 @@ def read_status(db, args):
             (args.room, *ids),
         ).fetchall()
         require(len(sources) == len(ids), "Unknown message in room")
-        if role is not None:
+        # MCP always binds a current room member. Only a single delivery
+        # receipt is visible room-wide. CLI --as still selects the sender.
+        if getattr(args, "room_receipt", False):
+            require(
+                args.action == "status" and not args.details and role is not None,
+                "Use a single message ID without details for a room receipt",
+            )
+        elif role is not None:
             require(
                 all(source == role for (source,) in sources),
                 "This role did not send the message",

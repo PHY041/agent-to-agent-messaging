@@ -274,6 +274,8 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **手上有多条审查请求，能一次查完吗？** 用 CLI 的 `statuses` 或 MCP 的 `status` 批量查收。在[另一间测试房的示例](docs/protocol.md#how-can-i-check-several-sent-messages-at-once)中，负责人先后发出两条原信。传入 `{"message_ids":[2,1],"details":true}`，先返回第 2 条的签收状态，再返回第 1 条的回信编号。每批接受同一角色发出的 1–100 个不同编号，混入其他发件人的消息会整批拒绝。
 
+**回信已经签收，还能找到吗？** 可以。原发件人用上面的编号查询，仍能拿到回信编号。MCP 在同一个只读快照中核对整批消息，无需启动子进程。安装 [MCP 依赖](requirements-mcp.txt)后运行 [`python -B bench_resume.py --mcp status`](docs/adapters.md#how-do-i-check-several-sent-messages-in-one-mcp-call)，能测量找回两封同文答复的耗时，并核对各自的原问题。
+
 **两封回信之间夹着别的消息，怎么只读回信？** 在[示例的下一步](docs/protocol.md#how-can-i-read-several-replies-without-the-messages-in-between)，两条原信都有了回复。按 `reply_ids` 提供的编号，用 CLI 的 `inbox review --as lead --ids 5 3` 或给 MCP 的 `inbox` 传入 `{"only":[5,3]}`。结果按指定顺序返回，跳过第 4 封。若有一个编号不属于该收件箱，整批都不返回正文。按编号取信时保留原轮询游标，避免漏掉跳过的信。
 
 保存回信后，用 `ack-many review 5 3 --as lead` 或给 MCP 的 `acknowledge` 传入 `{"message_ids":[5,3]}`，一次确认两封。任何一个编号无效，整批状态保持不变。[断线后用相同编号重试](docs/protocol.md#how-do-i-retry-several-acknowledgments-after-a-disconnect)，已回复的消息仍显示 `answered`。只读客户端没有确认权限。
