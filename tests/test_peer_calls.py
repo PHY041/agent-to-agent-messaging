@@ -626,10 +626,7 @@ class CallTests(unittest.TestCase):
         self.assertEqual(peer.sync(self.b, guest)["received"], 41)
         self.assertEqual(peer.sync(self.a, room)["sent"], 1)
 
-    def run_uploads(self, room, count, cycles, *flags):
-        with peer.transaction(self.a):
-            for i in range(count):
-                peer.post(self.a, room, f"note {i}")
+    def run_worker(self, db, room, cycles, *flags):
         argv = ["peer.py", "--call", room, "run", "--cycles", str(cycles), *flags]
         output = io.StringIO()
         pauses = []
@@ -642,12 +639,137 @@ class CallTests(unittest.TestCase):
             patch.object(peer.time, "sleep", record_pause),
             redirect_stdout(output),
         ):
-            peer.dispatch(self.a, peer.options())
-        queued = [
-            json.loads(line)["outbox"]["queued"]
-            for line in output.getvalue().splitlines()
-        ]
-        return queued, pauses
+            peer.dispatch(db, peer.options())
+        return [json.loads(line) for line in output.getvalue().splitlines()], pauses
+
+    def queue_notes(self, db, room, count):
+        with peer.transaction(db):
+            for i in range(count):
+                peer.post(db, room, f"note {i}")
+
+    def run_uploads(self, room, count, cycles, *flags):
+        self.queue_notes(self.a, room, count)
+        polls, pauses = self.run_worker(self.a, room, cycles, *flags)
+        return [p["outbox"]["queued"] for p in polls], pauses
+
+    def upload_notes(self, db, room, count):
+        self.queue_notes(db, room, count)
+        for _ in range(0, count, 30):
+            peer.sync(db, room)
+        self.assertEqual(peer.outbox(db, room)["queued"], 0)
+
+    def test_worker_catches_up_on_messages_and_receipts_without_a_pause(self):
+        room, guest = self.connect()
+        self.upload_notes(self.a, room, 61)
+        for db, call in ((self.b, guest), (self.a, room)):
+            polls, pauses = self.run_worker(db, call, 2)
+            self.assertEqual([p["received"] for p in polls], [60, 1])
+            self.assertEqual(pauses, [])
+            self.assertEqual(peer.sync(db, call)["received"], 0)
+        self.assertEqual(
+            [m[1] for m in messages(self.b, guest)], [f"note {i}" for i in range(61)]
+        )
+        self.assertEqual(peer.outbox(self.a, room)["acknowledged"], 61)
+
+    def test_worker_stops_after_one_cycle_even_with_a_full_page(self):
+        room, guest = self.connect()
+        self.upload_notes(self.a, room, 61)
+        polls, pauses = self.run_worker(self.b, guest, 1)
+        self.assertEqual([p["received"] for p in polls], [60])
+        self.assertEqual(pauses, [])
+        self.assertEqual(peer.sync(self.b, guest)["received"], 1)
+
+    def test_worker_waits_after_three_full_receive_cycles(self):
+        room, guest = self.connect()
+        self.upload_notes(self.a, room, 181)
+        polls, pauses = self.run_worker(self.b, guest, 4)
+        self.assertEqual([p["received"] for p in polls], [60, 60, 60, 1])
+        self.assertEqual(pauses, [(3, 5)])
+
+    def test_worker_advances_only_one_empty_poll_at_exactly_sixty(self):
+        room, guest = self.connect()
+        self.upload_notes(self.a, room, 60)
+        events = []
+
+        def record(origin, op, token, data):
+            if op == "pull":
+                events.append(op)
+            return self.request(origin, op, token, data)
+
+        with (
+            patch.object(peer, "request", record),
+            patch.object(peer.time, "sleep", events.append),
+            patch("sys.argv", ["peer.py", "run", "--cycles", "3"]),
+            redirect_stdout(io.StringIO()),
+        ):
+            peer.dispatch(self.b, peer.options())
+        self.assertEqual(events, ["pull"] * 7 + [5, "pull"])
+        self.assertEqual(len(messages(self.b, guest)), 60)
+
+    def test_worker_keeps_receive_delay_with_explicit_limits_or_automation(self):
+        room, guest = self.connect()
+        for flags in (
+            ("--max-batches", "1"),
+            ("--max-batches", "6"),
+            ("--fixed-interval",),
+            ("--demo",),
+            ("--agent", "unused"),
+        ):
+            with (
+                self.subTest(flags=flags),
+                patch.object(peer, "automate", return_value=0),
+            ):
+                count = 11 if flags == ("--max-batches", "1") else 61
+                self.upload_notes(self.a, room, count)
+                polls, pauses = self.run_worker(self.b, guest, 2, *flags)
+                self.assertEqual([p["received"] for p in polls], [count - 1, 1])
+                self.assertEqual(pauses, [(1, 5)])
+
+    def test_worker_waits_if_two_short_inboxes_total_sixty(self):
+        host, _, _, left, right = self.conference()
+        self.upload_notes(self.b, left, 30)
+        self.upload_notes(self.c, right, 30)
+        polls, pauses = self.run_worker(self.a, host, 2)
+        self.assertEqual(polls[0]["received"], 60)
+        self.assertEqual(pauses, [(1, 5)])
+
+    def test_worker_waits_when_a_full_inbox_coincides_with_a_failed_guest(self):
+        host, b, c, left, right = self.conference()
+        # Fail the first pull and let the other guest fill all six pages.
+        _, db, room = max((b, self.b, left), (c, self.c, right))
+        self.upload_notes(db, room, 61)
+        self.drop = ("pull", "before")
+        polls, pauses = self.run_worker(self.a, host, 2)
+        self.assertEqual(polls[0]["failed"], 1)
+        self.assertTrue(polls[0]["more_possible"])
+        self.assertEqual([p["received"] for p in polls], [60, 1])
+        self.assertEqual(pauses, [(1, 5)])
+
+    def test_worker_explicit_batch_limit_preserves_upload_schedule(self):
+        room, guest = self.connect()
+        self.upload_notes(self.b, guest, 11)
+        result = self.run_uploads(room, 31, 2, "--max-batches", "1")
+        self.assertEqual(result, ([1, 0], []))
+        self.assertEqual(len(messages(self.a, room)), 42)
+
+    def test_worker_backs_off_when_the_followup_pull_is_rate_limited(self):
+        room, guest = self.connect()
+        self.upload_notes(self.a, room, 61)
+        pulls = 0
+
+        def limited(origin, op, token, data):
+            nonlocal pulls
+            if op == "pull":
+                pulls += 1
+                if pulls == 7:
+                    raise peer.Refused(429)
+            return self.request(origin, op, token, data)
+
+        with patch.object(peer, "request", limited), redirect_stderr(io.StringIO()):
+            polls, pauses = self.run_worker(self.b, guest, 3)
+        self.assertEqual(pauses, [(1, 10)])
+        self.assertEqual([p["received"] for p in polls], [60, 1])
+        self.assertEqual(len(messages(self.b, guest)), 61)
 
     def test_worker_uploads_three_batches_without_sleep_and_delivers_once(self):
         room, guest = self.connect()
