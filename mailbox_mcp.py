@@ -661,7 +661,6 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
             return tool_result(page)
         if limit or before:
             raise ValueError("Use limit and before only with sent_replies=true.")
-        extra = ("--details",) if details else ()
         if own_replies:
             if key or keys or details:
                 raise ValueError("Omit key, keys and details with own_replies.")
@@ -690,19 +689,15 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
             if not valid:
                 return lookup_error()
         elif keys:
+            if len(keys) != len(set(keys)):
+                raise ValueError("Use distinct message keys.")
             for token in keys:
                 validate_key(token)
             try:
-                data = mailbox(
-                    db,
-                    "lookup-many",
-                    room,
-                    "--as",
-                    role,
-                    *(f"--key={token}" for token in keys),
-                    *extra,
+                data = await _read_receipts(
+                    db, room, role, "lookup-many", keys=keys, details=details
                 )
-            except (OSError, subprocess.SubprocessError, ValueError):
+            except _READ_ERRORS:
                 return lookup_error()
             if not valid_lookup_batch(data, len(keys), members, role, details):
                 return lookup_error()
@@ -717,6 +712,7 @@ def build(db: Path, room: str, role: str, writable: bool, *, reply_only=False):
             if not valid_lookup(data, members, details):
                 return lookup_error()
         elif message_ids is not None:
+            extra = ("--details",) if details else ()
             data = mailbox(
                 db, "statuses", room, *map(str, message_ids), "--as", role, *extra
             )

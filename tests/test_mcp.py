@@ -21,7 +21,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from file_drop import CollectionError, exchange, mailbox
-from link import LOOKUP_NOT_FOUND, post
+from link import CliError, LOOKUP_NOT_FOUND, post, read_snapshot
 from mail_check import isolated_env
 from mailbox_mcp import build
 
@@ -756,7 +756,11 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             dict(id=2, reply_to=1, recipients={"editor": private}),
             dict(id=2, reply_to=1, recipients={"editor": "pending"}, text=private),
         ):
-            for request in (dict(key="test-key"), dict(message_id=1, own_replies=True)):
+            for request in (
+                dict(key="test-key"),
+                dict(keys=["test-key", "other"]),
+                dict(message_id=1, own_replies=True),
+            ):
                 with (
                     self.subTest(request=request, failure=failure),
                     patch("mailbox_mcp.handle", side_effect=[failure]),
@@ -903,7 +907,46 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 [dict(index=i, code="lookup_not_found") for i in range(100)],
             )
 
-    async def test_status_keys_use_one_child_and_reject_unverified_rows(self):
+    async def test_status_recovery_reads_all_keys_in_one_fresh_snapshot(self):
+        app = build(self.db, "desk", "editor", False)
+        question = SimpleNamespace(room="desk", role="editor", key="-问题", text="OK?")
+        answer = SimpleNamespace(room="desk", role="reviewer", key="null", text="Yes")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            mid = post(db, question, ["reviewer"])["id"]
+        query = dict(keys=["null", "-问题"], details=True)
+        with (
+            patch("file_drop.subprocess.run", side_effect=AssertionError) as child,
+            patch("mailbox_mcp.read_snapshot", wraps=read_snapshot) as snapshot,
+        ):
+            pending = await app.call_tool("status", query)
+            snapshot.assert_called_once_with(self.db)
+            self.assertEqual(
+                pending.structuredContent["statuses"][1]["reply_ids"], {"reviewer": []}
+            )
+            with closing(sqlite3.connect(self.db)) as db, db:
+                rid = post(db, answer, ["editor"], mid)["id"]
+            before = self.db.read_bytes()
+            snapshot.reset_mock()
+            found = await app.call_tool("status", query)
+            snapshot.assert_called_once_with(self.db)
+            child.assert_not_called()
+        rows = found.structuredContent["statuses"]
+        self.assertEqual(rows[0], dict(index=0, code="lookup_not_found"))
+        self.assertEqual(rows[1]["reply_ids"], {"reviewer": [rid]})
+        expected = mailbox(
+            self.db,
+            "lookup-many",
+            "desk",
+            "--as",
+            "editor",
+            "--key=null",
+            "--key=-问题",
+            "--details",
+        )
+        self.assertEqual(found.structuredContent, expected)
+        self.assertEqual(self.db.read_bytes(), before)
+
+    async def test_status_keys_reject_unverified_rows(self):
         app = build(self.db, "desk", "editor", False)
         first = dict(
             index=0,
@@ -914,21 +957,11 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         )
         second = dict(index=1, code="lookup_not_found")
         args = dict(keys=["-first", "other"], details=True)
-        with patch(
-            "mailbox_mcp.mailbox", return_value=dict(statuses=[first, second])
-        ) as child:
+        # Only an indexed row can establish a miss in a completed batch.
+        with patch("mailbox_mcp.handle", side_effect=CliError(LOOKUP_NOT_FOUND)):
             result = await app.call_tool("status", args)
-            self.assertFalse(result.isError)
-            child.assert_called_once_with(
-                self.db,
-                "lookup-many",
-                "desk",
-                "--as",
-                "editor",
-                "--key=-first",
-                "--key=other",
-                "--details",
-            )
+            self.assertTrue(result.isError)
+            self.assertEqual(result.structuredContent["code"], "lookup_unavailable")
         for rows in (
             [first],
             [second, first],
@@ -948,7 +981,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         ):
             with (
                 self.subTest(rows=rows),
-                patch("mailbox_mcp.mailbox", return_value=dict(statuses=rows)),
+                patch("mailbox_mcp.handle", return_value=dict(statuses=rows)),
             ):
                 failure = await app.call_tool("status", args)
                 self.assertTrue(failure.isError)

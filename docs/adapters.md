@@ -274,9 +274,9 @@ These checks confirm a local mailbox record. The sender may still need to open t
 
 ### Can I check a reply without starting another process?
 
-Yes. An open MCP session handles `status` with a single `key` and `status` with `own_replies=true` inside the server. Each call opens a fresh read-only SQLite snapshot and checks the room and role. You can see a reply committed between calls. To check up to 100 questions in one snapshot, [pass their IDs together](#how-do-i-find-my-own-replies-after-a-restart). A failed read gives no permission to resend.
+Yes. An open MCP session handles `status` with `key`, `keys` or [`own_replies=true`](#how-do-i-find-my-own-replies-after-a-restart) inside the server. Each call opens a fresh read-only SQLite snapshot and checks the room and role. To see which requests had answers at the same point in time, [pass up to 100 distinct keys together](#how-can-i-recover-several-replies-with-only-retry-keys). If another reviewer replies during the read, repeat the call to see the new reply. A failed read gives no permission to resend.
 
-With the [MCP dependencies](#test-without-a-model) installed, run `python -B -m unittest tests.test_mcp -k status_recovery`. The tests block child process launches during the reads, commit a reply between calls, and check cancellation and failed reads.
+With the [MCP dependencies](#test-without-a-model) installed, run `python -B -m unittest tests.test_mcp -k status_recovery -k status_keys`. The tests block child process launches during the reads, commit a reply between calls, compare a batch against the CLI and check cancellation and failed reads.
 
 ### Check a file reply against MCP
 

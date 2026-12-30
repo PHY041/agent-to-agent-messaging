@@ -244,7 +244,9 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **只记得重试键，怎么确认回信已经保存？** 运行 `python3 link.py --db "$db" lookup 发布 --as 复核 --key 复核回信`，或以“复核”身份给 MCP 的 `status` 传入 `{"key":"复核回信"}`。上例会查到回信编号 2、原信编号 1 和负责人的收件状态。若 MCP 返回 [`reply_unconfirmed`](docs/adapters.md#did-my-reply-reach-the-right-question)，先[按键找回编号](docs/protocol.md#how-can-i-recover-a-lost-message-id)，核对 `reply_to` 是否指向要回复的原信，避免换键重发。已连接的 MCP 会话按单个键或用 `own_replies=true` 查回信时，[无需启动子进程](docs/adapters.md#can-i-check-a-reply-without-starting-another-process)，每次都重新读取已提交的记录。
 
-**会话重开后，只剩一批发信时的重试键，怎么找回对应的答复？** 以原发件人身份运行 [`lookup-many` 并加上 `--details`](docs/protocol.md#how-can-i-recover-several-sent-messages-by-key)，每个键写一次 `--key`，或给 [MCP `status`](docs/adapters.md#how-can-i-recover-several-replies-with-only-retry-keys) 传入 `{"keys":["check-1","check-2"],"details":true}`。把返回的回信编号交给 `inbox --ids` 或 MCP `inbox`，一次最多读 100 封。在 `lookup`、`send` 或 `reply` 中重复传入 `--key` 会报 [`repeated_selector`](docs/protocol.md#why-did-the-cli-reject-a-repeated-option)。重试时只传一次原来的键。
+**重连后，怎么一次看清哪些代码审查请求有了答复？** 以原发件人身份给 [MCP `status`](docs/adapters.md#how-can-i-recover-several-replies-with-only-retry-keys) 传入 `{"keys":["check-1","check-2"],"details":true}`。服务在同一个只读快照中核对最多 100 个不同的重试键，无需启动子进程。结果按输入顺序排列，查不到的键也保留原位置。把返回的回信编号交给 MCP `inbox` 或 `inbox --ids`，一次最多读 100 封。
+
+用命令行做同样的核对时，运行 [`lookup-many` 并加上 `--details`](docs/protocol.md#how-can-i-recover-several-sent-messages-by-key)，每个键写一次 `--key`。在 `lookup`、`send` 或 `reply` 中重复传入 `--key` 会报 [`repeated_selector`](docs/protocol.md#why-did-the-cli-reject-a-repeated-option)。重试时只传一次原来的键。
 
 **查不到就能重发吗？** 先看[错误码](docs/protocol.md#did-the-lookup-fail-or-is-the-key-missing)。`lookup_not_found` 表示本次查询还没看到匹配记录，原来的写入可能尚未提交。批量查询时，查不到的键在对应行返回 `statuses[i].code`。整次查询失败时，CLI 从标准错误读取 `code`，MCP 从 `structuredContent.code` 读取。`lookup_unavailable` 表示无法核实。等写入结束或信箱恢复后，用同一键再查一次。
 
