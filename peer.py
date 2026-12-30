@@ -848,20 +848,23 @@ def automate(db, room, *, demo=False, agent=None, limit=LIMIT):
 def run(db, room, args):
     check(1 <= args.limit <= LIMIT and 1 <= args.interval <= 3600 and args.cycles >= 0)
     # Never accelerate automatic replies. Every pass still consumes one cycle.
-    quick_uploads = not (
+    quick_cycles = not (
         args.demo or args.agent or getattr(args, "fixed_interval", False)
     )
+    # An explicit receive budget keeps the usual delay, even if set to six.
+    default_batches = args.max_batches is None
+    max_batches = MAX_BATCHES if default_batches else args.max_batches
     count, failures, consecutive = 0, 0, 0
     while (not args.cycles or count < args.cycles) and legs(db, room):
         count += 1
         consecutive += 1
         try:
-            stats = sync(db, room, max_batches=args.max_batches)
+            stats = sync(db, room, max_batches=max_batches)
             if automate(db, room, demo=args.demo, agent=args.agent, limit=args.limit):
                 # Report the last poll's participant states and backlog hint.
                 # Closed legs drop out of the second poll, so keep those too.
                 first = stats
-                stats = sync(db, room, max_batches=args.max_batches)
+                stats = sync(db, room, max_batches=max_batches)
                 for field in ("sent", "uploaded_messages", "received", "closed"):
                     stats[field] += first[field]
             failures = 0
@@ -870,11 +873,16 @@ def run(db, room, args):
             ):
                 print(json.dumps(stats), flush=True)
             pending = stats["outbox"]
+            more_uploads = stats["uploaded_messages"] and (
+                pending["queued"] or pending["upload_unconfirmed"]
+            )
+            # Only a full last page on one leg qualifies. The next cycle may
+            # find nothing, in which case it goes back to the normal delay.
+            more_incoming = default_batches and stats.get("more_possible")
             if (
-                quick_uploads
+                quick_cycles
                 and consecutive < MAX_CONSECUTIVE_CYCLES
-                and stats["uploaded_messages"]
-                and (pending["queued"] or pending["upload_unconfirmed"])
+                and (more_uploads or more_incoming)
                 and not (stats["waiting"] or stats["failed"] or stats["closed"])
             ):
                 continue
@@ -980,7 +988,12 @@ def options():
         help="Page size from 1 to 100 (default 20)",
     )
     worker = subs.add_parser(
-        "run", help="Sync this call. No automated replies by default."
+        "run",
+        help="Sync this call. No automated replies by default.",
+        description=(
+            "Pending uploads or a full sixth page can shorten the wait. "
+            "Set --max-batches to disable early polling for incoming mail alone."
+        ),
     )
     for cmd in (sync_cmd, worker):
         cmd.add_argument(
@@ -1005,10 +1018,10 @@ def options():
     worker.add_argument(
         "--fixed-interval",
         action="store_true",
-        help="Always wait between cycles, even with uploads still queued",
+        help="Always wait between cycles, even with queued uploads or a full inbox page",
     )
     args = parser.parse_args()
-    if args.command in ("sync", "run") and args.max_batches is None:
+    if args.command == "sync" and args.max_batches is None:
         args.max_batches = MAX_BATCHES
     if args.home is None:
         args.home = Path.home() / ".agent-mail" / "peer"
