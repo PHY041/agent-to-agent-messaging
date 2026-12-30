@@ -923,7 +923,7 @@ class CallTests(unittest.TestCase):
         peer.answer(self.b, ORIGIN, ring["id"], conference=True)
         self.assertEqual(self.run_uploads(host, 31, 2), ([32, 31], [(1, 5)]))
 
-    def conference_with_ringing_guest(self):
+    def conference_with_ringing_guest(self, backlog=0):
         late = self.phone("late")
         peer.register(self.a, ORIGIN, self.issuer)
         numbers = [
@@ -937,10 +937,45 @@ class CallTests(unittest.TestCase):
             guests.append((db, room))
         [(ring, _)] = peer.incoming(late, ORIGIN)
         self.assertEqual(peer.sync(self.a, host)["waiting"], 1)
+        # The two active guests will send their receipts before their turns.
+        if backlog:
+            self.queue_notes(self.a, host, backlog)
+            for _ in range(0, backlog, 30):
+                peer.sync(self.a, host)
         for i, (db, room) in enumerate(guests):
+            for _ in range(0, backlog, 60):
+                peer.sync(db, room)
             post(db, room, f"turn {i}")
             peer.sync(db, room)
         return host, guests, late, ring["id"]
+
+    def test_worker_reaches_turns_behind_receipts_while_ringing(self):
+        host, guests, _, pair = self.conference_with_ringing_guest(backlog=61)
+        with patch.object(peer, "request", wraps=self.request) as request:
+            polls, pauses = self.run_worker(self.a, host, 3)
+        self.assertEqual(pauses, [])
+        self.assertEqual([p["received"] for p in polls], [120, 4, 0])
+        self.assertEqual([p["sent"] for p in polls], [0, 3, 1])
+        self.assertEqual([p["waiting"] for p in polls], [1, 1, 1])
+        self.assertEqual(
+            [
+                c.args[1]
+                for c in request.call_args_list
+                if c.args[3].get("pair") == pair
+            ],
+            ["status"],
+        )
+        self.assertEqual(polls[-1]["outbox"]["queued"], 61)
+        self.assertEqual(polls[-1]["outbox"]["acknowledged"], 122)
+        for db, room in guests:
+            peer.sync(db, room)
+            self.assertEqual(len(peer.history(db, room)["observations"]), 1)
+
+    def test_worker_explicit_page_budget_still_waits_while_ringing(self):
+        host, *_ = self.conference_with_ringing_guest(backlog=11)
+        polls, pauses = self.run_worker(self.a, host, 3, "--max-batches", "1")
+        self.assertEqual([p["received"] for p in polls], [20, 4, 0])
+        self.assertEqual(pauses, [(1, 5)])
 
     def test_worker_forwards_while_ringing_without_polling_the_invitee_again(self):
         host, guests, late, pair = self.conference_with_ringing_guest()

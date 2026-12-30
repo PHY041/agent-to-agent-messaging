@@ -909,10 +909,12 @@ def run(db, room, args):
             # Only a full last page on one leg qualifies. The next cycle may
             # find nothing, in which case it goes back to the normal delay.
             more_incoming = default_batches and stats.get("more_possible")
-            # A queued host upload may be for someone still ringing. The
-            # forwarding hint only covers guests who have already joined.
-            more_work = stats.get("forwarding_pending") or (
-                not stats["waiting"] and (more_uploads or more_incoming)
+            # Full inboxes and pending forwards belong to paired guests.
+            # Queued host uploads may be for someone still ringing.
+            more_work = (
+                more_incoming
+                or stats.get("forwarding_pending")
+                or (more_uploads and not stats["waiting"])
             )
             if (
                 quick_cycles
