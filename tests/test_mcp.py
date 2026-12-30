@@ -351,17 +351,21 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(retry, dict(id=1, duplicate=True))
 
     async def test_mailbox_file_changed_during_read(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            note = SimpleNamespace(room="desk", role="reviewer", key="q", text="First")
+            post(db, note, ["editor"])
         app = build(self.db, "desk", "editor", False)
 
-        def switch(*args):
+        def switch(path):
             self.replace_mailbox()
-            return mailbox(*args)
+            return read_snapshot(path)
 
-        with patch("mailbox_mcp.mailbox", side_effect=switch) as child:
+        with patch("mailbox_mcp.read_snapshot", side_effect=switch) as snapshot:
             result = await app.call_tool("inbox", dict(limit=1))
-            child.assert_called_once()
-            self.assertTrue(result.isError)
-            self.assertEqual(result.structuredContent["code"], "mailbox_changed")
+            snapshot.assert_called_once_with(self.db)
+        self.assertTrue(result.isError)
+        self.assertEqual(result.structuredContent["code"], "mailbox_changed")
+        self.assertNotIn("Different review", str(result))
 
     async def test_resume_detects_mailbox_file_changed_during_read(self):
         app = build(self.db, "desk", "editor", False)
@@ -1671,6 +1675,104 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("statuses", result.structuredContent)
                 self.assertNotIn("unrelated", str(result))
 
+    async def test_inbox_pages_follow_new_mail_in_fresh_snapshots(self):
+        def send(role, key, targets, parent=None):
+            note = SimpleNamespace(room="desk", role=role, key=key, text=key)
+            return post(db, note, targets, parent)["id"]
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            first = send("editor", "First", ["observer", "reviewer"])
+            reply = send("reviewer", "Done", ["editor"], first)
+            send("editor", "Hidden", ["observer"])
+            follow = send("editor", "Follow", ["reviewer"], reply)
+        app = build(self.db, "desk", "reviewer", False)
+
+        async def page(**query):
+            before = self.db.read_bytes()
+            with patch("mailbox_mcp.read_snapshot", wraps=read_snapshot) as snapshot:
+                result = await app.call_tool("inbox", query)
+                snapshot.assert_called_once_with(self.db)
+            self.assertEqual(before, self.db.read_bytes())
+            self.assertFalse(result.isError)
+            self.assertNotIn("Hidden", str(result))
+            return result.structuredContent
+
+        with patch("file_drop.subprocess.run", side_effect=AssertionError) as child:
+            start = await page(limit=1)
+            self.assertEqual(start["next_after"], first)
+            self.assertEqual(start["messages"][0]["to"], ["observer", "reviewer"])
+            with closing(sqlite3.connect(self.db)) as db, db:
+                last = send("observer", "New", ["reviewer"])
+                send("observer", "HiddenTail", ["editor"])
+            tail = await page(after=start["next_after"], limit=2)
+            self.assertEqual([r["id"] for r in tail["messages"]], [follow, last])
+            self.assertEqual(tail["messages"][0]["reply_to"], reply)
+            self.assertNotIn("next_after", tail)
+            self.assertEqual((await page(after=last))["messages"], [])
+            self.assertEqual(
+                (await page())["messages"], start["messages"] + tail["messages"]
+            )
+            child.assert_not_called()
+
+    async def test_inbox_pages_preserve_unbounded_reads_and_cancel_inflight_queries(
+        self,
+    ):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            for mid in range(1, 102):
+                note = SimpleNamespace(
+                    room="desk", role="editor", key=str(mid), text="Ready?"
+                )
+                post(db, note, ["reviewer"])
+        app = build(self.db, "desk", "reviewer", False)
+        await self.assert_read_interrupted(app, "inbox", {})
+        result = await app.call_tool("inbox", {})
+        self.assertEqual(
+            [r["id"] for r in result.structuredContent["messages"]], list(range(1, 102))
+        )
+        self.assertNotIn("next_after", result.structuredContent)
+
+    async def test_inbox_pages_reject_invalid_rows_and_cursors_before_returning_text(
+        self,
+    ):
+        app = build(self.db, "desk", "reviewer", False)
+        row = dict(
+            id=2, source="editor", to=["reviewer"], text="Private", reply_to=None
+        )
+        last = dict(row, id=4, reply_to=3)
+        page = dict(room="desk", messages=[row, last])
+        for bad in (
+            dict(page, room="other"),
+            dict(page, token="secret"),
+            dict(page, next_after=True),
+            dict(page, next_after=3),
+            dict(page, messages=[row], next_after=2),
+            dict(page, messages=[last, row]),
+            dict(page, messages=[row, last, last]),
+            *(
+                dict(page, messages=[row, dict(last, **change)])
+                for change in (
+                    dict(id=2),
+                    dict(reply_to=True),
+                    dict(reply_to=4),
+                    dict(source="outsider"),
+                    dict(to=["observer"]),
+                    dict(to=["reviewer", "observer"]),
+                    dict(text=b"Private"),
+                    dict(text=" "),
+                    dict(token="secret"),
+                )
+            ),
+        ):
+            with self.subTest(page=bad), patch("mailbox_mcp.handle", return_value=bad):
+                failure = await app.call_tool("inbox", dict(after=1, limit=2))
+                self.assertTrue(failure.isError)
+                self.assertEqual(
+                    failure.structuredContent["code"], "lookup_unavailable"
+                )
+                self.assertNotIn("Private", str(failure))
+        with patch("mailbox_mcp.handle", return_value=dict(page, next_after=4)):
+            self.assertTrue((await app.call_tool("inbox", {})).isError)
+
     async def test_exact_inbox_uses_one_fresh_snapshot_per_call(self):
         def send(role, target, key, parent=None):
             note = SimpleNamespace(room="desk", role=role, key=key, text=key)
@@ -1710,7 +1812,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
     async def test_exact_inbox_preserves_rejection_without_leaking_read_errors(self):
         app = build(self.db, "desk", "reviewer", False)
         for failure in (OSError, sqlite3.OperationalError, TimeoutError, ValueError):
-            for query in (dict(only=[2, 1]), dict(replies_to=1)):
+            for query in ({}, dict(limit=3), dict(only=[2, 1]), dict(replies_to=1)):
                 with (
                     self.subTest(query=query, failure=failure),
                     patch("mailbox_mcp.handle", side_effect=failure("Private")) as read,
