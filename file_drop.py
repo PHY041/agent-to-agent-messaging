@@ -85,6 +85,16 @@ def mailbox(db, *args, body="", env=None, cwd=None):
         encoding="utf8",
         timeout=20,
     )
+    if (
+        result.returncode == 1
+        and result.stdout == ""
+        and args[:1] in (("ack",), ("reply",))
+        and any(arg.startswith("--expect-fingerprint=") for arg in args)
+    ):
+        from link import CliError, MESSAGE_CHANGED
+
+        if result.stderr == json.dumps(MESSAGE_CHANGED) + "\n":
+            raise CliError(MESSAGE_CHANGED)
     if args[:1] in (("ack",), ("ack-many",)):
         # Partial output may follow a commit. Recognize only exact pre-write
         # rejections for the requested kind of acknowledgment.

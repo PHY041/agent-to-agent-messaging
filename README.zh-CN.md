@@ -234,6 +234,8 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **两次代码评审的房间名和消息编号都一样，会回错信箱吗？** 运行中的 MCP 服务会检查两次调用之间有没有换文件。希望重启后也识别换库，生成配置时给 [`connect` 加上 `--pin-file`](docs/adapters.md#how-do-i-keep-the-same-mailbox-across-mcp-restarts)。遇到 `mailbox_changed` 时先放回原文件，核对回执再决定是否重试。
 
+**评审人说的“同意”是针对哪个版本？** 备份原地恢复后，编号和答复可能没变，原问题却变了。首次确认消息时用 `inbox --only 2 --fingerprint` 保存[消息指纹](docs/protocol.md#how-do-i-reopen-the-same-message-after-a-restore)。下次查收、签收或回复时带上 `--expect-fingerprint` 和原值，MCP 使用 `expected_fingerprint`。如果返回 `message_changed`，先核对原信，避免把旧结论用到新版本上。
+
 **群发后怎么逐人核对？** 把所有收件人写在同一个 `--to` 后面，例如 `--to 开发 复核`。[重复写 `--to`](docs/protocol.md#why-did-the-cli-reject-a-repeated-option) 会停止发送。用上面的 `status 发布 1 --details` 查看 `recipients` 和 `reply_ids`。开发已确认收件（`acknowledged`），复核已回复（`answered`），回信编号为 2。能否发布还要看验收结果。
 
 **谁还欠一封回信？** 运行 `python3 link.py --db "$db" resume 发布 --as 负责人 --explain zh`，可以看到开发已确认收件、尚未回复，复核已回复第 1 条原信。把开发那一行的 `inbox` 命令接在 `python3 link.py --db "$db"` 后面，就能[只等开发的答复](docs/handoff.md#how-do-i-wait-for-one-reviewer-after-a-handoff)，最多等 30 秒。命令会跳过负责人在其他会话中已签收或已跟进的回信，查收不会自动签收。

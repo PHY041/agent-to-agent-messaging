@@ -32,6 +32,7 @@ from link import (
     LOOKUP_NOT_FOUND,
     LOOKUP_UNAVAILABLE,
     MAX_ID,
+    MESSAGE_CHANGED,
     check_address,
     checked_mailbox_file,
     handle,
@@ -51,6 +52,9 @@ ReplyAuthor = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
 ResumeCursor = Annotated[str, Field(strict=True, min_length=1, max_length=300)]
 Recipients = Annotated[list[str], Field(min_length=1, max_length=32)]
 Note = Annotated[str, Field(min_length=1, max_length=2000)]
+Fingerprint = Annotated[
+    str, Field(strict=True, min_length=64, max_length=64, pattern="^[0-9a-f]{64}$")
+]
 Key = Annotated[
     str,
     Field(
@@ -537,6 +541,8 @@ def build(
         pending_replies: StrictBool = False,
         wait: Wait = Field(default_factory=int),
         replies_from: ReplyAuthor = Field(default_factory=str),
+        fingerprint: StrictBool = False,
+        expected_fingerprint: Fingerprint = Field(default_factory=str),
     ) -> Annotated[CallToolResult, dict[str, Any]]:
         """Read addressed messages after a cursor, by parent, or by exact IDs.
 
@@ -555,6 +561,11 @@ def build(
         both parent selectors and limit, and leave after at zero. Use each reply's own id
         from resume. Every selected ID must belong to this inbox. Reading never
         acknowledges.
+
+        To reopen one message, pass a single numeric only ID and
+        fingerprint=true. Save the returned fingerprint privately. Supply
+        it as expected_fingerprint on a later read, reply or acknowledgment.
+        Omit delivery filters. On message_changed, stop and check the original.
 
         To recheck a saved list of incoming questions, pass their original IDs
         as only and set unanswered=true. Pending and acknowledged questions
@@ -609,7 +620,27 @@ def build(
                     "Set only, replies_to or replies_to_key with pending_replies=true."
                 )
             selector += ("--pending-replies" if pending_replies else "--unanswered",)
-        if wait:
+        if fingerprint or expected_fingerprint:
+            if type(only) is not int or unanswered or pending_replies:
+                raise ValueError("Use one numeric only ID without delivery filters.")
+            try:
+                result = await _read_receipts(
+                    db,
+                    room,
+                    role,
+                    "inbox",
+                    only=only,
+                    after=None,
+                    fingerprint=True,
+                    expect_fingerprint=expected_fingerprint or None,
+                )
+            except CliError as exc:
+                if exc.report == MESSAGE_CHANGED:
+                    return tool_result(MESSAGE_CHANGED, error=True)
+                return lookup_error()
+            except _READ_ERRORS:
+                return lookup_error()
+        elif wait:
             try:
                 result = await _wait_for_page(
                     db, room, role, selector, wait, bool(replies_to_key)
@@ -797,6 +828,7 @@ def build(
         message_ids: MessageIDs | None = None,
         replies_to: MessageID = Field(default_factory=int),
         replies_from: ReplyAuthor = Field(default_factory=str),
+        expected_fingerprint: Fingerprint = Field(default_factory=str),
     ) -> Annotated[CallToolResult, dict[str, Any]]:
         """Record receipt for one message_id or 1-100 distinct message_ids.
 
@@ -805,6 +837,8 @@ def build(
         Set replies_to to require every ID to be a direct reply to that
         message you sent. Add replies_from to accept replies from just one
         recipient of that message. Keep the same filters and IDs on retry.
+        For one message_id, pass its saved inbox fingerprint as expected_fingerprint
+        to check the message before recording receipt. Stop on message_changed.
         On ack_selection_mismatch, recheck the inbox and correct the IDs.
         On ack_unconfirmed, check status with own_replies=true before retrying.
         A receipt does not mean the requested work is done.
@@ -817,6 +851,10 @@ def build(
                 raise ValueError("Set replies_to with replies_from.")
             extra += ("--replies-from", name(replies_from))
         batch = message_ids is not None
+        if expected_fingerprint:
+            if batch:
+                raise ValueError("Use a single message_id with expected_fingerprint.")
+            extra += (f"--expect-fingerprint={expected_fingerprint}",)
         ids = message_ids if batch else [message_id]
         if len(set(ids)) != len(ids):
             raise ValueError("Use distinct message IDs.")
@@ -830,6 +868,12 @@ def build(
             raise
         except (OSError, subprocess.SubprocessError, ValueError, RecursionError) as exc:
             if (
+                expected_fingerprint
+                and isinstance(exc, CliError)
+                and exc.report == MESSAGE_CHANGED
+            ):
+                return tool_result(MESSAGE_CHANGED, error=True)
+            if (
                 replies_to
                 and isinstance(exc, CliError)
                 and exc.report == ACK_SELECTION_MISMATCH
@@ -842,7 +886,11 @@ def build(
 
     @app.tool()
     def reply(
-        message_id: MessageID, text: Note, key: Key, if_unanswered: StrictBool = False
+        message_id: MessageID,
+        text: Note,
+        key: Key,
+        if_unanswered: StrictBool = False,
+        expected_fingerprint: Fingerprint = Field(default_factory=str),
     ) -> Annotated[CallToolResult, dict[str, Any]]:
         """Write to the original sender. Never forward unrelated context.
 
@@ -852,10 +900,14 @@ def build(
         reply_not_started, check that status before retrying with the
         original key and text. On reply_unconfirmed, look up the key
         with status and check reply_to before considering a retry.
-        An identical key retry returns its ID.
+        An identical key retry returns its ID. Pass the original message's
+        inbox fingerprint as expected_fingerprint on every attempt to check
+        the message before writing or retrying. Stop on message_changed.
         """
         validate_note(text, key)
         extra = ("--if-unanswered",) if if_unanswered else ()
+        if expected_fingerprint:
+            extra += (f"--expect-fingerprint={expected_fingerprint}",)
         try:
             result = mailbox(
                 db,
@@ -888,6 +940,9 @@ def build(
                 return tool_result(result)
         except InvalidReply:
             raise
+        except CliError as exc:
+            if expected_fingerprint and exc.report == MESSAGE_CHANGED:
+                return tool_result(MESSAGE_CHANGED, error=True)
         except CollectionError as exc:
             if if_unanswered and exc.report["code"] in (
                 "reply_already_recorded",

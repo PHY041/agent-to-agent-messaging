@@ -57,6 +57,95 @@ class RoomTest(unittest.TestCase):
         self.assertEqual(self.call("inbox work --as docs")["messages"], [note])
         self.assertEqual(self.call("thread work")["messages"], [note, response])
 
+    def test_fingerprint_survives_receipts_replies_and_retries(self):
+        self.call("send work --from lead --to dev docs --key q", "进度？🌱")
+        read = "inbox work --as dev --only 1"
+        plain = self.call(read)
+        self.assertNotIn("fingerprint", plain)
+        saved = self.call(read + " --fingerprint")
+        token = saved["fingerprint"]
+        # Preserve the wire format for receipts saved by older clients.
+        self.assertEqual(
+            token, "63f0d9d944736a6a625e9ecf77013aa0b9b0aa3fcf4259d284fa3e3bc2bf9c3b"
+        )
+        self.assertEqual(saved, dict(plain, fingerprint=token))
+        guard = f" --expect-fingerprint={token}"
+        self.call("ack work 1 --as dev" + guard)
+        self.call("reply work 1 --as docs --key peer", "Ready")
+        self.assertEqual(self.call(read + guard), saved)
+        reply = "reply work 1 --as dev --key answer --if-unanswered" + guard
+        self.assertEqual(self.call(reply, "OK"), dict(id=3, duplicate=False))
+        self.assertEqual(self.call(reply, "OK"), dict(id=3, duplicate=True))
+        self.assertEqual(self.call(read + guard), saved)
+        self.assertEqual(self.call("ack work 1 --as dev" + guard)["status"], "answered")
+
+    def test_fingerprint_checks_the_selected_delivery_before_writing(self):
+        self.call("send work --from lead --to dev docs --key q", "First")
+        self.call("send work --from lead --to dev docs --key another", "First")
+        saved = self.call("inbox work --as dev --only 1 --fingerprint")
+        guard = " --expect-fingerprint=" + saved["fingerprint"]
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE messages SET body='Replacement' WHERE id=1")
+        before = self.path.read_bytes()
+        for command in (
+            "inbox work --as dev --only 1",
+            "inbox work --as dev --only 2",
+            "ack work 1 --as dev",
+            "reply work 1 --as dev --key answer --if-unanswered",
+        ):
+            with (
+                self.subTest(command=command),
+                self.assertRaises(link.CliError) as caught,
+            ):
+                self.call(command + guard, "OK")
+            self.assertEqual(caught.exception.report["code"], "message_changed")
+            for private in ("Replacement", "First", saved["fingerprint"]):
+                self.assertNotIn(private, str(caught.exception.report))
+            self.assertEqual(self.path.read_bytes(), before)
+
+    def test_fingerprint_binds_an_identical_answer_to_its_question(self):
+        self.call("send work --from lead --to dev --key q", "Review build A?")
+        self.call("reply work 1 --as dev --key answer", "OK")
+        read = "inbox work --as lead --only 2"
+        saved = self.call(read + " --fingerprint")
+        self.assertNotIn("Review build A?", str(saved))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE messages SET body='Review build B?' WHERE id=1")
+        self.assertEqual(self.call(read)["messages"], saved["messages"])
+        guard = " --expect-fingerprint=" + saved["fingerprint"]
+        before = self.path.read_bytes()
+        for command in (
+            read,
+            "ack work 2 --as lead --replies-to 1",
+            "reply work 2 --as lead --key next",
+        ):
+            with self.subTest(command=command):
+                with self.assertRaises(link.CliError) as caught:
+                    self.call(command + guard, "Thanks")
+                self.assertEqual(caught.exception.report["code"], "message_changed")
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_fingerprint_requires_one_addressed_message(self):
+        self.call("send work --from lead --to dev docs --key q", "Ready?")
+        read = "inbox work --as dev --only 1"
+        token = self.call(read + " --fingerprint")["fingerprint"]
+        guard = " --expect-fingerprint=" + token
+        for command in (
+            "inbox work --as dev --fingerprint",
+            "inbox work --as dev --ids 1" + guard,
+            "inbox work --as extra --only 1 --fingerprint",
+            "inbox work --as docs --only 1" + guard,
+            read + " --unanswered --fingerprint",
+            read + " --pending-replies" + guard,
+            read + " --expect-fingerprint=",
+            read + " --expect-fingerprint=bad",
+            read + guard + guard,
+            "ack work 1 --as dev --expect-fingerprint=bad",
+        ):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                self.call(command)
+        self.assertEqual(self.call("status work 1")["recipients"]["dev"], "pending")
+
     def test_mailbox_file_check_protects_every_mcp_writer(self):
         self.call("send work --from lead --to docs --key q", "Ready?")
         before = self.path.read_bytes()

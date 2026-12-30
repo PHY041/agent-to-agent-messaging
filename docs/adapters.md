@@ -250,6 +250,16 @@ Reproduce with the [MCP dependencies](../requirements-mcp.txt) and temporary loc
 python -B -m unittest discover -s tests -k mailbox_file -v
 ```
 
+### How do I check a saved message before replying?
+
+File pinning can miss an in-place restore. On a trusted first read, call `inbox(only=2, fingerprint=true)` and privately save the top-level `fingerprint` with this role and ID. A reply's fingerprint includes its immediate parent. Use the same saved value across CLI and MCP.
+
+- Reopen with `inbox(only=2, expected_fingerprint=fp)`. Use a single number and omit delivery filters.
+- To acknowledge the same reply, call `acknowledge(message_id=2, replies_to=1, expected_fingerprint=fp)`.
+- To answer it, call `reply(message_id=2, text="Thanks", key="thanks", expected_fingerprint=fp)`. Keep the fingerprint, key and text on retry.
+
+Here `fp` stands for the saved 64-character lowercase hex string. A mismatch returns `message_changed` without revealing the new text or changing the delivery. Stop and check the original. See [what the fingerprint covers](protocol.md#how-do-i-reopen-the-same-message-after-a-restore) before using it to resume a review.
+
 ### How do I recheck questions after a handoff?
 
 Pass the `id` values from the `incoming` list in `resume` to `inbox` with `{"only":[1,3],"unanswered":true}`. In the [reviewer example](handoff.md#how-do-i-read-only-the-questions-i-still-need-to-answer), another session has answered question 3. The read returns question 1 in `messages` and `[3]` in `answered_ids`. Each list follows the requested order. The call leaves receipts unchanged and adds no new questions.
