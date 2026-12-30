@@ -124,6 +124,42 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
             db.execute("UPDATE messages SET body='Different review'")
         return parked
 
+    async def test_pin_file_reopens_original_after_normal_writes(self):
+        original = mailbox_file_id(self.db)
+        mailbox(
+            self.db,
+            "send",
+            "desk",
+            "--from",
+            "editor",
+            "--to",
+            "reviewer",
+            "--key=q",
+            body="Review?",
+        )
+        flags = (f"--expect-file={original}", "--reply-only")
+        args = dict(message_id=1, key="a", text="Ready", if_unanswered=True)
+        async with self.client("reviewer", *flags) as first:
+            answer = await first.call_tool("reply", args)
+            self.assertEqual(answer.structuredContent, dict(id=2, duplicate=False))
+
+        parked = self.replace_mailbox()
+        with patch("mailbox_mcp.check_address", side_effect=AssertionError):
+            for expected in (original, "", "bad"):
+                with self.assertRaises(CliError) as caught:
+                    build(self.db, "desk", "reviewer", True, expected_file=expected)
+                self.assertEqual(caught.exception.report["code"], "mailbox_changed")
+            self.db.unlink()
+            with self.assertRaises(CliError):
+                build(self.db, "desk", "reviewer", True, expected_file=original)
+            self.assertFalse(self.db.exists())
+        parked.rename(self.db)
+        async with self.client("reviewer", *flags) as restarted:
+            status = await restarted.call_tool("status", dict(key="a"))
+            self.assertEqual(status.structuredContent["reply_to"], 1)
+            retry = await restarted.call_tool("reply", args)
+            self.assertEqual(retry.structuredContent, dict(id=2, duplicate=True))
+
     def test_mailbox_file_changed_during_startup(self):
         def switch(*args):
             members = check_address(*args)

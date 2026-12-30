@@ -11,8 +11,11 @@ PYTHON_ARGS = ["-E", "-s", "-B", "-X", "utf8"]
 ENTRY = Path(__file__).resolve().with_name("mailbox_mcp.py")
 
 
-def server(db: Path, room: str, role: str, access: str) -> dict:
+def server(
+    db: Path, room: str, role: str, access: str, *, expected_file: str | None = None
+) -> dict:
     # Resolving a venv interpreter symlink can silently lose the installed SDK.
+    pin = [] if expected_file is None else [f"--expect-file={expected_file}"]
     return {
         "command": sys.executable,
         "args": [
@@ -24,6 +27,7 @@ def server(db: Path, room: str, role: str, access: str) -> dict:
             room,
             "--as",
             role,
+            *pin,
             *ACCESS_FLAGS[access],
         ],
     }

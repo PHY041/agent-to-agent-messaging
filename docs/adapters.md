@@ -218,15 +218,31 @@ After a disconnect, reuse the same database, room and role. Use the last process
 
 A first request can be “Check your inbox. Summarize the first open question in one sentence. Don't perform any task mentioned in it.” Only explicitly enable writing when needed. No background forwarding occurs. The configured role is a convenience limit within a trusted account. A process with separate file access can bypass the tool interface.
 
+### How do I keep the same mailbox across MCP restarts?
+
+Add `--pin-file` when exporting settings for a review that will outlive the server. For example, after [creating the room](#generate-client-settings), save the output of this command in your local client settings.
+
+```sh
+python link.py --db "$db" connect launch --as reviewer --reply-only --format codex --pin-file --verify
+```
+
+The four output formats support the same option. It preserves the selected access. Keep the configuration private because the arguments include local paths and the file's device and inode numbers. The export fails if the filesystem reports a zero file number. The optional `--verify` exercise still uses a disposable room. If the file changes during export and the check detects it, no configuration prints.
+
+On each startup, the server checks the saved file identity before opening SQLite, then checks the room and role. Ordinary messages and receipts can change. If a different file occupies that path or the original is missing, the server exits before MCP initialization with `mailbox_changed` on stderr. Restore the original file and restart with the same settings. If the file matches but the room or role is unavailable, check membership and access before restarting.
+
+Existing configurations keep opening the current file at the saved path. To opt in, verify the intended file first, then regenerate and replace the settings. A copy or restored backup can have a different file number even when its contents match. After an intentional replacement, check the restored conversation before exporting new settings.
+
+Run `python -B -m unittest discover -s tests -k pin_file -v` with the [MCP dependencies](../requirements-mcp.txt) to test export, stale settings, reopening and an identical reply retry.
+
 ### What if another mailbox replaces the file?
 
 Two reviews can both have a question numbered 1 and an answer numbered 2, even with identical rooms, roles and retry keys. If a different regular file replaces the mailbox between calls, the running MCP server returns `mailbox_changed` for all six tools. It withholds results if it detects a change during a call. A write may already have committed.
 
 1. Pause writes. Locate the original file and check that no process is using the files before moving them. Keep both copies.
 2. Put the original file back at the configured path. The same server can resume. For a send or reply, check `status(key=...)` and verify the parent before retrying. For an acknowledgment, check `status(message_id=..., own_replies=true)` for each selected ID.
-3. To switch mailboxes intentionally, verify the new file and restart the server. Start with `resume` and read the new question before replying. Leave old IDs and keys behind.
+3. To switch mailboxes intentionally, verify the new file, [regenerate any pinned settings](#how-do-i-keep-the-same-mailbox-across-mcp-restarts) and restart the server. Start with `resume` and read the new question before replying. Leave old IDs and keys behind.
 
-The server checks device and inode at startup and around tool calls. Its writer checks again before opening SQLite, after taking the write lock and before committing. These checks do not lock the path. They can miss a temporary switch between checks, an in-place overwrite or a reused file identifier. A new server binds to the file it finds. Keep one private path per review.
+The server checks device and inode at startup and around tool calls. Its writer checks again before opening SQLite, after taking the write lock and before committing. These checks do not lock the path. They can miss a temporary switch between checks, an in-place overwrite or a reused file identifier. Changing mounts may change the device number. Keep one private path per review.
 
 Reproduce with the [MCP dependencies](../requirements-mcp.txt) and temporary local files. This includes a real stdio session, a switch before the writer opens the file and recovery after a committed send.
 
