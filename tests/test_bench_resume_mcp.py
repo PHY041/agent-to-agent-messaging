@@ -46,7 +46,27 @@ class ResumeBenchmarkTest(unittest.IsolatedAsyncioTestCase):
             self.run_benchmark(mode=("sent",)), "sent_ms", [5, 4, 2], [1, 3, 1]
         )
 
-    def check_handoff(self, result, first_step, reply_ids=(4, 2), parents=(3, 1)):
+    @unittest.skipUnless(find_spec("mcp"), "Install mcp to run the stdio benchmark")
+    def test_mcp_benchmark_recovers_direct_replies_by_parent(self):
+        report = self.check_handoff(
+            self.run_benchmark(mode=("parent",)),
+            "by_id_ms",
+            [2, 5],
+            [1, 1],
+            rest=("pending_by_key_ms",),
+        )
+        self.assertEqual(report["pending_reply_ids"], [5])
+        self.assertNotIn("total_ms", report)
+
+    def check_handoff(
+        self,
+        result,
+        first_step,
+        reply_ids=(4, 2),
+        parents=(3, 1),
+        *,
+        rest=("inbox_ms", "total_ms"),
+    ):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)["mcp"]
         self.assertEqual(report["completed"], 40)
@@ -54,9 +74,38 @@ class ResumeBenchmarkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["reply_ids"], list(reply_ids))
         self.assertEqual(report["reply_to"], list(parents))
         self.assertTrue(report["unchanged"])
-        for field in (first_step, "inbox_ms", "total_ms"):
+        for field in (first_step, *rest):
             self.assertGreaterEqual(report[field]["median"], 0)
             self.assertGreaterEqual(report[field]["p95"], report[field]["median"])
+        return report
+
+    async def test_mcp_benchmark_checks_both_parent_lookups(self):
+        base = dict(room="demo", role="planner", access="read")
+        fields = dict(source="reviewer", to=["planner"], reply_to=1)
+        first = dict(fields, id=2, text="OK")
+        unrelated = dict(first, id=4, reply_to=3)
+        update = dict(fields, id=5, text="Rechecked A.")
+        history = dict(base, messages=[first, update])
+        pending = dict(base, messages=[update])
+        with patch("bench_resume.call", side_effect=[history, pending]) as read:
+            await _mcp_trial(None, "parent")
+            self.assertEqual(read.await_args_list[0].args, (None, "inbox"))
+            self.assertEqual(read.await_args_list[0].kwargs, dict(replies_to=1))
+            read.assert_awaited_with(
+                None, "inbox", replies_to_key="question-A", pending_replies=True
+            )
+        for old, new in (
+            (pending, pending),
+            (history, history),
+            (dict(base, messages=[unrelated, update]), pending),
+            (history, dict(base, messages=[unrelated, update])),
+            (history, dict(base, messages=[dict(update, reply_to=3)])),
+            (history, dict(base, messages=[dict(update, text="OK")])),
+            (history, dict(pending, next_after=5)),
+        ):
+            with patch("bench_resume.call", side_effect=[old, new]):
+                with self.assertRaises(ValueError):
+                    await _mcp_trial(None, "parent")
 
     async def test_mcp_benchmark_reads_each_parent_once_without_losing_receipts(self):
         rows = [

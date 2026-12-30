@@ -225,7 +225,34 @@ async def _sent_trial(session):
     return (middle - start, end - middle, end - start), rows
 
 
+async def _parent_trial(session):
+    """Time two independent ways to reopen answers to the first question."""
+    start = perf_counter_ns()
+    history = await call(session, "inbox", replies_to=1)
+    middle = perf_counter_ns()
+    pending = await call(
+        session, "inbox", replies_to_key="question-A", pending_replies=True
+    )
+    end = perf_counter_ns()
+
+    fields = dict(source="reviewer", to=["planner"], reply_to=1)
+    first = dict(fields, id=2, text="OK")
+    update = dict(fields, id=5, text="Rechecked A.")
+    page = dict(room="demo", role="planner", access="read")
+    require(
+        _same_json(history, dict(page, messages=[first, update])),
+        "Unexpected direct reply history",
+    )
+    require(
+        _same_json(pending, dict(page, messages=[update])),
+        "Unexpected pending direct replies",
+    )
+    return (middle - start, end - middle), (history["messages"], pending["messages"])
+
+
 async def _mcp_trial(session, operation="resume"):
+    if operation == "parent":
+        return await _parent_trial(session)
     if operation == "sent":
         return await _sent_trial(session)
     by_id = operation == "status"
@@ -295,11 +322,17 @@ async def measure_mcp(operation="resume"):
                 *f"reply demo {mid} --as reviewer --key answer-{label}".split(),
                 body="OK",
             )
-        if operation in ("status", "sent"):
-            local("ack-many", "demo", "2", "4", "--as", "planner")
+        if operation in ("status", "sent", "parent"):
+            # Leave the other question's answer pending to catch a missing parent filter.
+            handled = ("2",) if operation == "parent" else ("2", "4")
+            local("ack-many", "demo", *handled, "--as", "planner")
             pending = local("resume", "demo", "--as", "planner")
-            require(not pending["replies"], "Replies are still pending")
-        if operation == "sent":
+            expected = [4] if operation == "parent" else []
+            require(
+                [row["id"] for row in pending["replies"]] == expected,
+                "Unexpected pending replies",
+            )
+        if operation in ("sent", "parent"):
             # A lost result leads to a retry. A later update has its own key.
             retry = local(
                 *"reply demo 1 --as reviewer --key answer-A".split(), body="OK"
@@ -321,16 +354,21 @@ async def measure_mcp(operation="resume"):
                     samples.append(sample)
         require(len(samples) == trials, "Incomplete handoff trials")
         require(db.read_bytes() == before, "Shutdown changed the mailbox")
-        find, read, total = zip(*samples)
+        fields = (f"{operation}_ms", "inbox_ms", "total_ms")
+        extra = {}
+        if operation == "parent":
+            answers, pending = answers
+            extra["pending_reply_ids"] = [row["id"] for row in pending]
+            fields = ("by_id_ms", "pending_by_key_ms")
+        for field, values in zip(fields, zip(*samples), strict=True):
+            extra[field] = _milliseconds(values)
         return dict(
             warmups=warmups,
             completed=len(samples),
             reply_ids=[row["id"] for row in answers],
             reply_to=[row["reply_to"] for row in answers],
             unchanged=True,
-            **{f"{operation}_ms": _milliseconds(find)},
-            inbox_ms=_milliseconds(read),
-            total_ms=_milliseconds(total),
+            **extra,
         )
 
 
@@ -345,9 +383,9 @@ if __name__ == "__main__":
     mode.add_argument(
         "--mcp",
         nargs="?",
-        choices=("resume", "status", "sent"),
+        choices=("resume", "status", "sent", "parent"),
         const="resume",
-        help="Time recovery of pending (resume), acknowledged (status) or sent replies with the optional MCP SDK",
+        help="Time pending (resume), acknowledged (status), sent or direct (parent) replies with the optional MCP SDK",
     )
     args = parser.parse_args()
     if args.mcp:

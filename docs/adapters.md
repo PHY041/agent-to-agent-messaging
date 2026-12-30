@@ -294,6 +294,19 @@ With `only`, the example also returns `[4,3]` in `handled_ids`. Select 1–100 d
 
 If `check` or `connect --verify` stops at [`pending_replies_schema` or `pending_replies`](#why-did-the-mcp-check-stop), use `mailbox_mcp.py`, `mail_check.py` and `link.py` from the same checkout. Retry with the same permissions.
 
+### How do I benchmark direct reply reads?
+
+With the [MCP dependencies](#test-without-a-model) installed, run `python -B bench_resume.py --mcp parent`. It opens a fresh read-only session as the planner. The planner acknowledged reply 2 to question 1. Retrying that answer with its original key returns ID 2 again. A deliberate update gets ID 5. Reply 4 to question 3 is still pending.
+
+| Read in this example | Expected IDs | Timing field |
+| --- | --- | --- |
+| `inbox(replies_to=1)` | `reply_ids` is `[2,5]`, both with `reply_to` 1 | `by_id_ms` |
+| `inbox(replies_to_key="question-A", pending_replies=true)` | `pending_reply_ids` is `[5]` | `pending_by_key_ms` |
+
+Check that `mcp.completed` is 40 and `unchanged` is true. Each field reports the median and 95th percentile of one independent call after four warmups. The calls select different messages. Timing excludes mailbox setup, server startup and verification.
+
+Without `wait`, each call reads one fresh snapshot inside the MCP server. It checks the sender and original question before reading answers and validates the whole page before returning any text. A later page can see newly committed answers. Keep the same parent and filters when continuing with `next_after`. [Waiting](#how-do-i-wait-for-a-direct-reply-over-mcp) still uses a separate process.
+
 ### What if two clients answer for the same role?
 
 Suppose a file assistant and an MCP client both handle question 1 as the reviewer in the same mailbox. On the file side, use [`collect --if-unanswered`](#file-capable-assistants) for a single check or [`collect --wait 30`](#when-should-a-job-check-for-a-reply-again) to wait for the file. Give the MCP client `--reply-only` or `--write` and call `reply` with the following arguments.

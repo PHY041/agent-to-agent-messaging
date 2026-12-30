@@ -647,29 +647,39 @@ def build(
                 # Plain reads retain the CLI's rejection without exposing SQLite errors.
                 raise MailboxRejected() from None
 
-        selector = ("--after", str(after))
-        if replies_to:
-            selector += ("--replies-to", str(replies_to))
-        elif replies_to_key:
+        if replies_to_key:
             validate_key(replies_to_key)
-            selector += (f"--replies-to-key={replies_to_key}",)
         if replies_from:
-            selector += ("--replies-from", name(replies_from))
-        if limit is not None:
-            selector += ("--limit", str(limit))
+            name(replies_from)
         if unanswered:
             raise ValueError(
                 "Set only to the selected question IDs with unanswered=true."
             )
-        if pending_replies:
-            if not (replies_to or replies_to_key):
-                raise ValueError(
-                    "Set only, replies_to or replies_to_key with pending_replies=true."
-                )
-            selector += ("--pending-replies",)
+        if pending_replies and not (replies_to or replies_to_key):
+            raise ValueError(
+                "Set only, replies_to or replies_to_key with pending_replies=true."
+            )
         if guarded:
             raise ValueError("Use one numeric only ID without delivery filters.")
+
+        if not (replies_to or replies_to_key):
+            selector = ("--after", str(after))
+            if limit is not None:
+                selector += ("--limit", str(limit))
+            return inbox_result(mailbox(db, "inbox", room, "--as", role, *selector))
+
         if wait:
+            selector = ("--after", str(after))
+            if replies_to:
+                selector += ("--replies-to", str(replies_to))
+            else:
+                selector += (f"--replies-to-key={replies_to_key}",)
+            if replies_from:
+                selector += ("--replies-from", replies_from)
+            if limit is not None:
+                selector += ("--limit", str(limit))
+            if pending_replies:
+                selector += ("--pending-replies",)
             try:
                 result = await _wait_for_page(
                     db, room, role, selector, wait, bool(replies_to_key)
@@ -686,30 +696,37 @@ def build(
                 return lookup_error()
         else:
             try:
-                result = mailbox(db, "inbox", room, "--as", role, *selector)
-            except (
-                OSError,
-                subprocess.SubprocessError,
-                ValueError,
-                RecursionError,
-            ) as exc:
+                result = await _read_mailbox(
+                    db,
+                    room,
+                    role,
+                    "inbox",
+                    only=None,
+                    after=after,
+                    limit=limit,
+                    replies_to=replies_to or None,
+                    replies_to_key=replies_to_key or None,
+                    replies_from=replies_from or None,
+                    pending_replies=pending_replies,
+                )
+            except _READ_ERRORS as exc:
                 if replies_to_key:
                     return lookup_error(exc)
                 if replies_from or pending_replies:
                     return lookup_error()
-                raise
-        if replies_to_key or replies_from or wait or (replies_to and pending_replies):
-            if not valid_reply_page(
-                result,
-                room,
-                role,
-                members,
-                after,
-                limit or 20,
-                parent=replies_to or None,
-                author=replies_from or None,
-            ) or (wait and not result["messages"]):
-                return lookup_error()
+                # Plain numeric lookups retain the same generic CLI rejection.
+                raise MailboxRejected() from None
+        if not valid_reply_page(
+            result,
+            room,
+            role,
+            members,
+            after,
+            limit or 20,
+            parent=replies_to or None,
+            author=replies_from or None,
+        ) or (wait and not result["messages"]):
+            return lookup_error()
         return inbox_result(result)
 
     @app.tool()

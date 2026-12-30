@@ -266,6 +266,8 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **第 1 条原信还有哪些答复待处理？** 运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --replies-to 1 --pending-replies`，或给 MCP 的 `inbox` 传入 `{"replies_to_key":"首轮","pending_replies":true}`。[按原信编号或重试键查收](docs/protocol.md#which-direct-replies-still-need-review)都会跳过负责人已签收或已跟进的答复，无需先找回信编号。
 
+安装 [MCP 依赖](requirements-mcp.txt)后，运行 [`python -B bench_resume.py --mcp parent`](docs/adapters.md#how-do-i-benchmark-direct-reply-reads) 模拟重新接手。发件人按原信编号可读到第 2、5 条答复，按重试键只查待处理答复时只返回第 5 条。另一个问题的待处理答复不会混进来。
+
 按原信查收默认每页 20 封。翻页时保持原信和筛选条件不变，把返回的 `next_after` 数字传给 `--after` 或 MCP 的 `after`。每种查法分别保存进度。[两人复核、重试和翻页示例](docs/protocol.md#how-do-i-read-direct-replies-to-one-question)
 
 **怎么只等第 1 条原信的新答复？** 处理完第 2 条回信后，给 [MCP 的 `inbox`](docs/adapters.md#how-do-i-wait-for-a-direct-reply-over-mcp) 传入 `{"replies_to":1,"after":2,"wait":30}`，或运行 `python3 link.py --db "$db" inbox 发布 --as 负责人 --replies-to 1 --after 2 --wait 30`。两种方式都[最多等 30 秒](docs/protocol.md#how-do-i-wait-for-a-new-reply-to-one-question)，其他通知仍留在收件箱。遇到 `reply_timeout`，用相同的原信编号和游标再查，不要直接重发。
