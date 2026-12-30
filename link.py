@@ -1616,15 +1616,14 @@ def mailbox_transaction(args):
         except FileExistsError:
             pass
     require(path.is_file(), "Create the room database first")
-    if args.action not in ("create", "send", "ack", "ack-many", "reply"):
-        # Keep the path diagnostics above, but never create a replacement on open.
-        with read_snapshot(path) as db:
-            yield db
-        return
-    with closing(sqlite3.connect(path)) as db, db:
+    write = args.action in ("create", "send", "ack", "ack-many", "reply")
+    # If the file moves after is_file(), neither reads nor writes may recreate it.
+    # Only the exclusive open above can create a new mailbox.
+    uri = path.as_uri() + ("?mode=rw" if write else "?mode=ro")
+    with closing(sqlite3.connect(uri, uri=True)) as db, db:
         db.execute("PRAGMA foreign_keys=ON")
         try:
-            db.execute("BEGIN IMMEDIATE")
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         except sqlite3.OperationalError:
             # This statement precedes every write. Errors from handle, commit
             # or printing the receipt must never produce this diagnostic.

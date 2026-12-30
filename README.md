@@ -127,7 +127,7 @@ python3 link.py --db "$db" inbox launch --as planner --only 2
 
 The fresh database gives the first question ID 1. In an existing room, use the ID returned by `send`. Keep the database path if you want to return later.
 
-**Can't find the mailbox after reopening your terminal?** If the file disappears just before SQLite opens it, the read fails without creating an empty database. [Find the original mailbox](docs/protocol.md#what-if-the-mailbox-file-is-missing) and repeat the read before resending anything.
+**Can't find the mailbox after reopening your terminal?** If the file disappears just before SQLite opens it, reads and writes fail without creating a replacement. [Find the original mailbox](docs/protocol.md#what-if-the-mailbox-file-is-missing) and check the original request before resending anything.
 
 Run `python3 link.py --db "$db" resume launch --as planner --explain` to see who still owes a reply without reading message text. Append the editor's `inbox` command to `python3 link.py --db "$db"` to [wait up to 30 seconds for a pending reply](docs/handoff.md#how-do-i-wait-for-one-reviewer-after-a-handoff). It skips replies another planner session has acknowledged or answered. On `reply_timeout`, remove `--pending-replies --wait 30` to check the editor's history for question 1 before resending.
 

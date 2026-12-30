@@ -109,7 +109,8 @@ class RoomTest(unittest.TestCase):
         with closing(connect(self.path)) as writer, writer:
             writer.execute("BEGIN IMMEDIATE")
             with patch(
-                "sqlite3.connect", side_effect=lambda path: connect(path, timeout=0)
+                "sqlite3.connect",
+                side_effect=lambda *a, **kw: connect(*a, timeout=0, **kw),
             ):
                 with self.assertRaises(link.CliError) as failed:
                     self.call(guarded, "Reviewed")
@@ -1329,11 +1330,28 @@ class RoomTest(unittest.TestCase):
             with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
                 db.execute("UPDATE rooms SET name=name")
 
+    def interrupted_open(self, command, original, index):
+        # Use a fresh path for each case, even if a failed open left a file.
+        self.path = self.path.with_name(f"review #测试 %23 {index}.db")
+        self.path.write_bytes(original)
+        parked = self.path.with_suffix(".offline")
+        connect = sqlite3.connect
+
+        def move_before_open(*args, **kwargs):
+            self.path.rename(parked)
+            return connect(*args, **kwargs)
+
+        with patch("sqlite3.connect", side_effect=move_before_open):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.call(command, "Synthetic")
+        self.assertFalse(self.path.exists())
+        self.assertEqual(parked.read_bytes(), original)
+        parked.rename(self.path)
+
     def test_reads_do_not_recreate_a_mailbox_moved_during_open(self):
         self.call("send work --from lead --to dev --key q", "Ready?")
         self.call("reply work 1 --as dev --key a", "Yes")
         original = self.path.read_bytes()
-        connect = sqlite3.connect
         for index, command in enumerate(
             (
                 "inbox work --as lead --only 2",
@@ -1345,24 +1363,27 @@ class RoomTest(unittest.TestCase):
             )
         ):
             with self.subTest(command=command):
-                # Use a fresh path for each case, even if a failed read left a file.
-                self.path = self.path.with_name(f"review #测试 %23 {index}.db")
-                self.path.write_bytes(original)
-                parked = self.path.with_suffix(".offline")
                 expected = self.call(command)
-
-                def move_before_open(*args, **kwargs):
-                    self.path.rename(parked)
-                    return connect(*args, **kwargs)
-
-                with patch("sqlite3.connect", side_effect=move_before_open):
-                    with self.assertRaises((ValueError, sqlite3.OperationalError)):
-                        self.call(command)
-                self.assertFalse(self.path.exists())
-                self.assertEqual(parked.read_bytes(), original)
-                parked.rename(self.path)
+                self.interrupted_open(command, original, index)
                 self.assertEqual(self.call(command), expected)
                 self.assertEqual(self.path.read_bytes(), original)
+
+    def test_writes_do_not_recreate_a_mailbox_moved_during_open(self):
+        self.call("send work --from lead --to dev --key q", "Ready?")
+        self.call("send work --from lead --to dev --key other", "Next?")
+        original = self.path.read_bytes()
+        for index, command in enumerate(
+            (
+                "send work --from lead --to dev --key next",
+                "reply work 1 --as dev --key answer --if-unanswered",
+                "ack work 1 --as dev",
+                "ack-many work 1 2 --as dev",
+                "create another lead dev",
+            )
+        ):
+            with self.subTest(command=command):
+                self.interrupted_open(command, original, index)
+                self.call(command, "Synthetic")
 
     def test_lookup_cannot_recreate_a_mailbox_lost_during_open(self):
         connect = sqlite3.connect

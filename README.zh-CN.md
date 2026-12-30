@@ -230,7 +230,7 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 第一条消息在全新数据库的编号为 1。实际接入时使用发送命令返回的编号。在其他终端使用同一个数据库路径和角色，就能继续查收。希望长期使用时，请将数据库放在自己的私密持久目录。
 
-**重开终端后找不到信箱怎么办？** 即使信箱在 SQLite 打开前一刻被移走，查询也会报错，原路径不会留下新建的空库。先[找到原信箱](docs/protocol.md#what-if-the-mailbox-file-is-missing)，用原来的房间和角色重新查收，避免重复发送。
+**重开终端后找不到信箱怎么办？** 如果信箱在 SQLite 打开前一刻被移走，读写都会报错，原路径不会留下新建的空库。先[找到原信箱](docs/protocol.md#what-if-the-mailbox-file-is-missing)，用原来的房间和角色重新查收，避免重复发送。
 
 **群发后怎么逐人核对？** 把所有收件人写在同一个 `--to` 后面，例如 `--to 开发 复核`。[重复写 `--to`](docs/protocol.md#why-did-the-cli-reject-a-repeated-option) 会停止发送。用上面的 `status 发布 1 --details` 查看 `recipients` 和 `reply_ids`。开发已确认收件（`acknowledged`），复核已回复（`answered`），回信编号为 2。能否发布还要看验收结果。
 

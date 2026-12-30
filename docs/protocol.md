@@ -54,13 +54,13 @@ For `resume`, pass the whole `next_cursor` back unchanged, even when the next pa
 
 ### What if the mailbox file is missing?
 
-If a read fails, check the path passed to `--db`. A relative path starts in the current working directory, which may have changed since you sent the question. The mailbox readers open SQLite in read-only mode. If the file disappears between the path check and the open, the command fails without creating an empty database at the old path.
+If a mailbox command fails, check the path passed to `--db`. A relative path starts in the current working directory, which may have changed since you sent the question. Reads use read-only SQLite connections. Writes also require an existing file. Only `create` can make a new file, before SQLite opens it. If the file disappears between the path check and the open, the command fails without creating a replacement.
 
 1. Locate the original mailbox. A different database can have the same room, roles and message IDs. Running `create` cannot recover your history.
 2. Point `--db` at the original file and repeat the read with the same room and role. For the example below, use `python3 link.py --db "$db" resume review --as lead`.
 3. [Check the original request](#how-can-i-recover-a-lost-message-id) before considering a resend. A failed read tells you nothing about whether the answer arrived.
 
-To reproduce the interrupted open with a temporary mailbox, run `python3 -B -m unittest tests.test_link -k reads_do_not_recreate`. The test restores the original file and compares each read with its earlier result.
+To reproduce interrupted reads and writes with a temporary mailbox, run `python3 -B -m unittest tests.test_link -k do_not_recreate`. The tests restore the original file, compare each read with its earlier result and check that writes work again.
 
 ### How can I recover a lost message ID?
 
