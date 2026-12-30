@@ -250,6 +250,8 @@ python3 link.py --db "$db" inbox 发布 --as 负责人
 
 **会话重开后，编号和重试键都丢了，怎么查自己回过哪些信？** 以“复核”身份给 [MCP `status`](docs/adapters.md#how-do-i-find-sent-replies-without-ids-or-keys) 传入 `{"sent_replies":true}`，或运行 `python3 link.py --db "$db" sent-replies 发布 --as 复核`。两种方式都能[从新到旧查看这个角色发出的回信](docs/protocol.md#how-do-i-find-replies-i-sent-without-an-id-or-key)。上例中，回信 2 的 `reply_to` 指向原信 1，`pending` 表示负责人尚未签收或回复这封回信。
 
+同一问题答过两次，就保留两条回执，原信只取一次。安装 [MCP 依赖](requirements-mcp.txt)后，运行 [`python -B bench_resume.py --mcp sent`](docs/adapters.md#how-do-i-reopen-the-questions-behind-several-replies)，可以从三封回信找回两个原问题，验证同键重试没有多存一封。
+
 **只记得重试键，怎么确认回信已经保存？** 运行 `python3 link.py --db "$db" lookup 发布 --as 复核 --key 复核回信`，或以“复核”身份给 MCP 的 `status` 传入 `{"key":"复核回信"}`。上例会查到回信编号 2、原信编号 1 和负责人的收件状态。若 MCP 返回 [`reply_unconfirmed`](docs/adapters.md#did-my-reply-reach-the-right-question)，先[按键找回编号](docs/protocol.md#how-can-i-recover-a-lost-message-id)，核对 `reply_to` 是否指向要回复的原信，避免换键重发。已连接的 MCP 会话按单个键或用 `own_replies=true` 查回信时，[无需启动子进程](docs/adapters.md#can-i-check-a-reply-without-starting-another-process)，每次都重新读取已提交的记录。
 
 **重连后，怎么一次看清哪些代码审查请求有了答复？** 以原发件人身份给 [MCP `status`](docs/adapters.md#how-can-i-recover-several-replies-with-only-retry-keys) 传入 `{"keys":["check-1","check-2"],"details":true}`。一次最多核对 100 个不同的重试键，查不到的键也保留原位置。把回信编号交给 [MCP `inbox`](docs/adapters.md#how-do-i-read-saved-message-ids-in-order)，例如 `{"only":[4,2]}`。两次调用各自打开新的只读快照，无需启动子进程。你会先读到编号 4 的回信，再读到编号 2 的回信。命令行可用 `inbox --ids 4 2`。

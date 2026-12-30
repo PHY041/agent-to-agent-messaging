@@ -324,9 +324,9 @@ These checks confirm a local mailbox record. The sender may still need to open t
 
 ### Can I check a reply without starting another process?
 
-Yes. An open MCP session handles `status` with [`message_id` or `message_ids`](#how-do-i-check-several-sent-messages-in-one-mcp-call), `key`, `keys` or [`own_replies=true`](#how-do-i-find-my-own-replies-after-a-restart) inside the server. Each call opens a fresh read-only SQLite snapshot and checks the room and role. To see which requests had answers at the same point in time, [pass up to 100 distinct keys together](#how-can-i-recover-several-replies-with-only-retry-keys). If another reviewer replies during the read, repeat the call to see the new reply. A failed read gives no permission to resend.
+Yes. Every MCP `status` call now runs inside the open server, including [pages of replies you sent](#how-do-i-find-sent-replies-without-ids-or-keys). Each call opens a fresh read-only SQLite snapshot and checks the room and role. To see which requests had answers at the same point in time, pass up to 100 distinct [message IDs](#how-do-i-check-several-sent-messages-in-one-mcp-call) or [retry keys](#how-can-i-recover-several-replies-with-only-retry-keys) together. If another reviewer replies during the read, repeat the call to see the new reply. A failed read gives no permission to resend.
 
-With the [MCP dependencies](#test-without-a-model) installed, run `python -B -m unittest tests.test_mcp -k status_recovery -k status_keys -k status_by_id`. The tests block child process launches during the reads, commit a reply between calls, compare a batch against the CLI and check cancellation and failed reads.
+With the [MCP dependencies](#test-without-a-model) installed, run `python -B -m unittest tests.test_mcp -k status_recovery -k status_keys -k status_by_id -k sent_replies`. The tests block child process launches during the reads, commit a reply between calls, compare a batch against the CLI and check cancellation and failed reads.
 
 ### Check a file reply against MCP
 
@@ -367,6 +367,22 @@ Reconnect as the reviewer in the [three-question example](protocol.md#how-can-i-
 The lead acknowledged reply 6. To read its parent, pass the `reply_to` ID to `inbox` with `{"only":1}`. To continue, pass `next_before` to `status` with `{"sent_replies":true,"limit":1,"before":6}`. This returns reply 4 to question 2 and skips the separate note 5.
 
 Only `limit` (1–100, default 20) and `before` go with `sent_replies=true`. The cursor must be a reply ID sent by this role in this room. Each page excludes the cursor and matches the [CLI result](protocol.md#how-do-i-find-replies-i-sent-without-an-id-or-key). Stop when `next_before` is absent. An empty `replies` list means no matching replies on this read. A cursor from another role or an unverified result gives `lookup_unavailable`. Neither outcome authorizes a resend.
+
+Each page checks current receipts without reading message bodies or retry keys. If someone acknowledges an older reply between pages, the next page reflects that change. Omit `before` to refresh the newest replies.
+
+### How do I reopen the questions behind several replies?
+
+Keep every row from `status(sent_replies=true)`. Several replies can have the same `reply_to`. Pass each distinct parent ID to `inbox` once, in order of first appearance, then match each receipt to the returned message by ID. For one page in Python, use `list(dict.fromkeys(row["reply_to"] for row in page["replies"]))`. Skip the inbox call if the list is empty.
+
+With the [MCP dependencies](#test-without-a-model) installed, run `python -B bench_resume.py --mcp sent`. In this separate example, the planner acknowledges two answers. The reviewer retries the first answer with its original key, then sends a new update with a different key.
+
+| Result | Expected value |
+| --- | --- |
+| Reply IDs, newest first | `[5,4,2]` |
+| Their original questions in `reply_to` | `[1,3,1]` |
+| One read of both questions | `inbox(only=[1,3])` |
+
+The benchmark verifies that the retry returned ID 2, the update is pending and the other two replies are acknowledged. Check `mcp.completed` for 40 and `unchanged` for true. After four warmups, `sent_ms`, `inbox_ms` and `total_ms` report the median and 95th percentile in one read-only local stdio session. The total includes selecting unique IDs and excludes setup, startup and result checks.
 
 ### Can I check what I sent if I lost the message ID?
 

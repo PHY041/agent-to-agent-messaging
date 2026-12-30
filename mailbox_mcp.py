@@ -762,19 +762,16 @@ def build(
             if own_replies or details:
                 raise ValueError("Omit own_replies and details with sent_replies.")
             page_size = limit or 20
-            cursor = ("--before", str(before)) if before else ()
             try:
-                page = mailbox(
+                page = await _read_mailbox(
                     db,
-                    "sent-replies",
                     room,
-                    "--as",
                     role,
-                    "--limit",
-                    str(page_size),
-                    *cursor,
+                    "sent-replies",
+                    limit=page_size,
+                    before=before or None,
                 )
-            except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+            except _READ_ERRORS:
                 return lookup_error()
             if not valid_sent_replies(page, room, role, members, page_size, before):
                 return lookup_error()

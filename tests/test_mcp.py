@@ -670,6 +670,59 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 [(last, mid, "Ready.")],
             )
 
+    async def test_sent_replies_reads_fresh_metadata_on_each_page(self):
+        def send(source, target, key, parent=None):
+            note = SimpleNamespace(room="desk", role=source, key=key, text="Private")
+            return post(db, note, [target], parent)["id"]
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            question = send("editor", "reviewer", "q")
+            first = send("reviewer", "editor", "first", question)
+            second = send("reviewer", "editor", "second", question)
+        app = build(self.db, "desk", "reviewer", False)
+
+        async def page(**options):
+            return await self.read_metadata(app, "status", sent_replies=True, **options)
+
+        with patch("file_drop.subprocess.run", side_effect=AssertionError) as child:
+            start = await page(limit=1)
+            self.assertEqual(start["next_before"], second)
+            with closing(sqlite3.connect(self.db)) as db, db:
+                send("editor", "reviewer", "follow", first)
+                newest = send("reviewer", "editor", "update", question)
+            tail = await page(before=start["next_before"])
+            answered = dict(
+                id=first, reply_to=question, recipient="editor", status="answered"
+            )
+            self.assertEqual(
+                tail, dict(room="desk", role="reviewer", replies=[answered])
+            )
+            fresh = await page()
+            self.assertEqual(
+                fresh["replies"],
+                [dict(answered, id=i, status="pending") for i in (newest, second)]
+                + [answered],
+            )
+            child.assert_not_called()
+
+    async def test_sent_replies_cancels_an_inflight_read_and_handles_failures(self):
+        app = build(self.db, "desk", "reviewer", False)
+        request = dict(sent_replies=True)
+        await self.assert_read_interrupted(app, "status", request)
+        for failure in (OSError, TimeoutError, sqlite3.OperationalError, ValueError):
+            with (
+                self.subTest(failure=failure),
+                patch("mailbox_mcp.handle", side_effect=failure("Private")),
+            ):
+                result = await app.call_tool("status", request)
+                self.assertTrue(result.isError)
+                self.assertEqual(result.structuredContent["code"], "lookup_unavailable")
+                self.assertNotIn("Private", str(result))
+                self.assertNotIn("replies", result.structuredContent)
+        self.assertEqual(
+            (await self.read_metadata(app, "status", **request))["replies"], []
+        )
+
     async def test_sent_replies_match_cli_pages_after_read_only_reconnect(self):
         send = ("send", "desk", "--from", "editor", "--to", "reviewer", "observer")
         mid = mailbox(self.db, *send, "--key", "draft", body="Review?")["id"]
@@ -763,18 +816,15 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         first = dict(id=8, reply_to=2, recipient="editor", status="answered")
         last = dict(id=5, reply_to=1, recipient="observer", status="pending")
         page = dict(room="desk", role="reviewer", replies=[first, last], next_before=5)
-        with patch("mailbox_mcp.mailbox", return_value=page) as child:
+        with patch("mailbox_mcp._read_mailbox", return_value=page) as read:
             result = await app.call_tool("status", args)
-            child.assert_called_once_with(
+            read.assert_awaited_once_with(
                 self.db,
-                "sent-replies",
                 "desk",
-                "--as",
                 "reviewer",
-                "--limit",
-                "2",
-                "--before",
-                "9",
+                "sent-replies",
+                limit=2,
+                before=9,
             )
             self.assertFalse(result.isError)
             self.assertEqual(result.structuredContent, page)
@@ -808,7 +858,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         ):
             with (
                 self.subTest(invalid=invalid),
-                patch("mailbox_mcp.mailbox", return_value=invalid),
+                patch("mailbox_mcp._read_mailbox", return_value=invalid),
             ):
                 failure = await app.call_tool("status", args)
                 self.assertTrue(failure.isError)
