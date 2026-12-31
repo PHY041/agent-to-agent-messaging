@@ -1431,6 +1431,84 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("statuses", failure.structuredContent)
                 self.assertNotIn("private-detail", str(failure))
 
+    async def test_sent_question_requires_explicit_access_in_every_mode(self):
+        for write, reply in ((False, False), (False, True), (True, False)):
+            default = build(self.db, "desk", "editor", write, reply_only=reply)
+            enabled = build(
+                self.db, "desk", "editor", write, reply_only=reply, read_sent=True
+            )
+            names = {tool.name for tool in await default.list_tools()}
+            self.assertNotIn("sent_question", names)
+            self.assertEqual(
+                {tool.name for tool in await enabled.list_tools()},
+                names | {"sent_question"},
+            )
+            with self.assertRaises(ValueError):
+                await default.call_tool("sent_question", dict(message_id=1))
+
+    async def test_sent_question_reads_only_the_bound_senders_original_over_stdio(self):
+        mailbox(self.db, "create", "other", "editor", "reviewer")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            note = SimpleNamespace(
+                room="desk", role="editor", key="first", text="初稿？"
+            )
+            mid = post(db, note, ["reviewer"])["id"]
+            note.role, note.text = "reviewer", "Unrelated"
+            post(db, note, ["editor"], mid)
+            note.key = "second"
+            foreign = post(db, note, ["editor"])["id"]
+            note.role = "editor"
+            reply = post(db, note, ["reviewer"], foreign)["id"]
+            note.room = "other"
+            outside = post(db, note, ["reviewer"])["id"]
+        before = self.db.read_bytes()
+        async with self.client("editor", "--read-sent") as reader:
+            result = await reader.call_tool("sent_question", dict(message_id=mid))
+            self.assertFalse(result.isError)
+            self.assertEqual(result.structuredContent, dict(id=mid, text="初稿？"))
+            self.assertEqual(
+                json.loads(result.content[0].text), result.structuredContent
+            )
+            for invalid in (foreign, reply, outside, 999):
+                bad = await reader.call_tool("sent_question", dict(message_id=invalid))
+                self.assertTrue(bad.isError)
+                self.assertEqual(bad.structuredContent["code"], "lookup_unavailable")
+                self.assertNotIn("Unrelated", str(bad))
+            for args in (
+                {},
+                dict(message_id=True),
+                dict(message_id=str(mid)),
+                dict(message_id=0),
+                dict(message_id=2**63),
+                dict(message_id=foreign, role="reviewer"),
+            ):
+                bad = await reader.call_tool("sent_question", args)
+                self.assertTrue(bad.isError)
+                self.assertNotIn("text", bad.structuredContent or {})
+        self.assertEqual(self.db.read_bytes(), before)
+
+    async def test_sent_question_rejects_unverified_results_and_replaced_files(self):
+        app = build(self.db, "desk", "editor", False, read_sent=True)
+        query = dict(message_id=1)
+        for row in (
+            dict(id=True, text="Private"),
+            dict(id=2, text="Private"),
+            dict(id=1, text="Private", key="retry"),
+            dict(id=1, text=b"Private"),
+            dict(id=1, text=" "),
+        ):
+            with patch("mailbox_mcp._read_mailbox", return_value=row):
+                bad = await app.call_tool("sent_question", query)
+                self.assertTrue(bad.isError)
+                self.assertEqual(bad.structuredContent["code"], "lookup_unavailable")
+                self.assertNotIn("Private", str(bad))
+        self.replace_mailbox()
+        with patch("mailbox_mcp._read_mailbox") as read:
+            bad = await app.call_tool("sent_question", query)
+            read.assert_not_called()
+        self.assertTrue(bad.isError)
+        self.assertEqual(bad.structuredContent["code"], "mailbox_changed")
+
     async def test_status_open_questions_page_by_original_after_it_closes(self):
         def send(role, key, recipients, parent=None):
             note = SimpleNamespace(room="desk", role=role, key=key, text="Private")

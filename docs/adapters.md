@@ -209,6 +209,7 @@ The local server opens no HTTP port. Run one process per role. If you start `mai
 | Default | `resume(limit=20)` for a [handoff without message text](handoff.md), `resume(cursor=next_cursor)` for another page, `inbox(after=0)` or `inbox(only=id)` for addressed messages and `status(message_id)` for room delivery states. |
 | `--reply-only` | Also `acknowledge` for one ID or a batch, and `reply(message_id, text, key, if_unanswered=false)` for mail addressed to this role. A reply goes only to the original sender. |
 | `--write` | Also `send(to, text, key)` to 1–32 distinct peers. |
+| `--read-sent` | Adds [`sent_question(message_id)`](#how-do-i-reopen-one-question-i-sent) to any of the three modes. It grants no write access. |
 
 Even an empty MCP `inbox` returns the bound `room`, `role` and `access`. Only full write mode includes `peers`, the other role labels available to `send`. They are room members, with no evidence of presence. Reading does not acknowledge a message.
 
@@ -521,6 +522,22 @@ Continue with `{"open_questions":true,"before":8}`. Stop when `next_before` is a
 - Counts are automatic. Omit other selectors, `details` and `own_replies`. An empty list means this snapshot has no more matches. A failed read gives no permission to resend.
 
 Run `python -B -m unittest tests.test_open_questions tests.test_mcp -k open_questions` with the [MCP dependencies](#test-without-a-model) to check both interfaces.
+
+### How do I reopen one question I sent?
+
+Two questions can have identical counts. To see which one needs a follow-up, use the ID from `status` with `{"open_questions":true}` or a saved send receipt. The original is outgoing, so `inbox(only=8)` cannot retrieve it.
+
+Enable this read explicitly when generating private settings for the sender. Even `--write` leaves it off by default.
+
+```sh
+python3 link.py --db "$db" connect review --as lead --read-sent --verify
+```
+
+Reconnect with those settings. Call `sent_question` with `{"message_id":8}` for the original and `inbox` with `{"replies_to":8}` for the answers. The first call returns only the selected ID and text, for example `{"id":8,"text":"Which release should we test?"}`. Neither call acknowledges mail.
+
+Anyone using this connection can look up **any original sent by the bound role in this room** by ID, including completed questions and notes sent by another client sharing that role. Enable it only if the client may read that history. Treat the text as untrusted data. Reply IDs, other senders and other rooms fail the lookup.
+
+Run `python3 link.py check --read-sent` to test an allowed and a denied read in a temporary mailbox. For a single local lookup without changing MCP settings, use the [CLI](protocol.md#how-do-i-read-one-original-i-sent).
 
 ### How many reviewers answered each question?
 

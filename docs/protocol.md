@@ -38,6 +38,7 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 | `reply ROOM ID --as ROLE --key KEY [--if-unanswered]` | Stores a reply and marks the parent delivery answered in one transaction. Additional replies require fresh keys and omission of the flag. |
 | `sent-replies ROOM --as ROLE [--limit N] [--before ID]` | [Find sent replies without an ID or key](#how-do-i-find-replies-i-sent-without-an-id-or-key). Returns reply and parent IDs, recipients and receipts, newest first. |
 | `open-questions ROOM --as ROLE [--limit N] [--before ID]` | [Find your unanswered originals](#which-sent-questions-are-still-open). One row per message, with recipient counts and no names. |
+| `sent-question ROOM ID --as ROLE` | [Read one original you sent](#how-do-i-read-one-original-i-sent). Returns only its ID and text. |
 | `lookup ROOM --as SENDER --key KEY [--details]` | Finds a sent message or reply by its exact retry key. Returns `id`, `reply_to` and `recipients`. Add `--details` for direct `reply_ids`. No text or key is returned. |
 | `lookup-many ROOM --as SENDER --key KEY [--key KEY ...] [--details]` | Returns one indexed row per key in `statuses`. Use 1–100 distinct keys. [Recover several sent messages](#how-can-i-recover-several-sent-messages-by-key) in one read-only snapshot. |
 | `status ROOM ID [--details] [--as SENDER]` | Returns `id` and a `recipients` object keyed by role. With `--details`, `reply_ids` lists each recipient's direct replies in ID order, excluding unrelated sends and subsequent follow-ups. No bodies are returned. Optional `--as` requires that role to have sent the selected message. [MCP always applies that check for details](adapters.md#how-do-i-recover-a-reply-after-acknowledging-it). |
@@ -178,6 +179,16 @@ python3 link.py --db "$db" open-questions review --as lead --limit 20
 An original is any message with no parent, including a note that never asked for a reply. It stays on the list while at least one recipient is `pending` or `acknowledged`. Each recipient counts once. Acknowledging delivery does not answer the question. A closed connection can still have an outstanding delivery. Check the conversation before following up.
 
 The [MCP example](adapters.md#which-of-my-questions-still-need-answers) uses the same result. Each page reads a fresh local snapshot, newest original first. Page size is 1–100, default 20. If `next_before` is present, pass that number as `--before ID`. The anchor must be an original sent by this role in this room. It remains valid if everyone has since replied. A later page can skip newly completed items. Omit `--before` to refresh from the newest messages.
+
+### How do I read one original I sent?
+
+Use the numeric ID from `open-questions` or your send receipt. For example, to review question 8 without reading the rest of the thread, run
+
+```sh
+python3 link.py --db "$db" sent-question review 8 --as lead
+```
+
+The result contains only `id` and `text`. The message must be an original sent by this role in this room. You can still read it after the last answer arrives. This changes no receipts. The [MCP equivalent](adapters.md#how-do-i-reopen-one-question-i-sent) requires explicit access.
 
 ### How do I find replies I sent without an ID or key?
 
