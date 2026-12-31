@@ -346,6 +346,36 @@ def valid_lookup_batch(data, count, members, role, details):
     return True
 
 
+def valid_count_rows(data, ids, members, role):
+    """Verify every sender-scoped ID receipt before returning any counts."""
+    if not isinstance(data, dict) or set(data) != {"statuses"}:
+        return False
+    rows = data["statuses"]
+    if not isinstance(rows, list) or len(rows) != len(ids):
+        return False
+    peers = set(members) - {role}
+    return all(
+        isinstance(row, dict)
+        and set(row) == {"id", "recipients"}
+        and row["id"] == mid
+        and valid_lookup(dict(row, reply_to=None), peers, False)
+        for row, mid in zip(rows, ids)
+    )
+
+
+def counted_receipt(row):
+    """Project a validated receipt onto counts only, preserving key positions."""
+    if "code" in row:
+        return dict(index=row["index"], code="lookup_not_found")
+    counts = dict(pending=0, acknowledged=0, answered=0)
+    for state in row["recipients"].values():
+        counts[state] += 1
+    result = dict(id=row["id"], total=len(row["recipients"]), counts=counts)
+    if "index" in row:
+        result["index"] = row["index"]
+    return result
+
+
 def _valid_inbox_row(row, role, roster):
     """Check the complete addressed message before returning any of its fields."""
     if not isinstance(row, dict) or set(row) != {
@@ -724,6 +754,7 @@ def build(
     async def status(
         message_id: MessageID | None = None,
         details: StrictBool = False,
+        counts: StrictBool = False,
         message_ids: MessageIDs | None = None,
         # Keep a string annotation so FastMCP preserves the literal key "null".
         # Only an omitted field can use the empty default. Key requires min_length=1.
@@ -737,12 +768,17 @@ def build(
     ) -> Annotated[CallToolResult, dict[str, Any]]:
         """Choose one of message_id, message_ids, key, keys or sent_replies=true.
 
+        For messages you sent, counts=true returns the ID, total recipients
+        and pending, acknowledged and answered counts without recipient names.
+        Multiple replies from one role count once per message. Omit details,
+        own_replies and sent_replies. Key batches preserve indexes and misses.
+
         Lost both IDs and keys? Set sent_replies=true to list your replies
         newest first with id, reply_to, recipient and delivery status. Only
         this mode accepts limit (1-100, default 20) and before. Pass next_before
         as before for older replies. Read a parent with inbox(only=reply_to).
 
-        A key recovers your sent message ID, reply_to and receipts without text.
+        By default a key recovers the ID, reply_to and receipts without text.
         lookup_not_found means no match in this snapshot. On lookup_unavailable,
         repeat the lookup after restoring access. Neither error authorizes a resend.
         A batch returns statuses for 1-100 distinct messages you sent in request order.
@@ -766,6 +802,8 @@ def build(
             raise ValueError(
                 "Choose one of message_id, message_ids, key, keys or sent_replies=true."
             )
+        if counts and (details or own_replies or sent_replies):
+            raise ValueError("Omit details, own_replies and sent_replies with counts.")
         if sent_replies:
             if own_replies or details:
                 raise ValueError("Omit own_replies and details with sent_replies.")
@@ -834,8 +872,23 @@ def build(
                 )
             except _READ_ERRORS as exc:
                 return lookup_error(exc)
-            if not valid_lookup(data, members, details):
+            allowed = set(members) - {role} if counts else members
+            if not valid_lookup(data, allowed, details):
                 return lookup_error()
+        elif counts:
+            # A plain single-ID receipt is room-visible. Counted reads always
+            # use the sender-only batch path, even for a single message.
+            ids = message_ids if message_ids is not None else [message_id]
+            try:
+                data = await _read_mailbox(
+                    db, room, role, "statuses", ids=ids, details=False
+                )
+            except _READ_ERRORS:
+                return lookup_error()
+            if not valid_count_rows(data, ids, members, role):
+                return lookup_error()
+            if message_ids is None:
+                data = data["statuses"][0]
         else:
             batch = message_ids is not None
             try:
@@ -849,9 +902,13 @@ def build(
                     details=details,
                     room_receipt=not batch and not details,
                 )
-                return tool_result(data)
             except _READ_ERRORS:
                 raise MailboxRejected() from None
+        if counts:
+            if message_ids is not None or keys:
+                data = {"statuses": [counted_receipt(row) for row in data["statuses"]]}
+            else:
+                data = counted_receipt(data)
         return tool_result(data)
 
     if not (writable or reply_only):

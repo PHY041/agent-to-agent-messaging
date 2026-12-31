@@ -506,6 +506,31 @@ When `isError` is true, check `structuredContent.code`.
 
 If the host times out first, the outcome is unknown. Keep the parent and cursor for the next read. Never automatically resend the question.
 
+### How many reviewers answered each question?
+
+Two answers can come from one reviewer. To hand off progress without listing recipients, reconnect as the sender and call MCP `status` with your original IDs. Read-only access is enough.
+
+```json
+{"message_ids":[2,1],"counts":true}
+```
+
+Suppose question 2 is still pending. For question 1, one reviewer replied twice and the other acknowledged delivery. The result preserves your order.
+
+```json
+{"statuses":[
+  {"id":2,"total":1,"counts":{"pending":1,"acknowledged":0,"answered":0}},
+  {"id":1,"total":2,"counts":{"pending":0,"acknowledged":1,"answered":1}}
+]}
+```
+
+Each original recipient counts once per message. Compare `counts.answered` with `total` to see whether every recipient replied. The response omits names, guest numbers, message text, retry keys and reply IDs. These three mailbox states cannot tell you whether a message left the computer. To check uploads, use the [peer outbox](peer.md#how-many-reviewers-answered-this-question).
+
+- Use one selector with `counts: true`. A single `message_id` or `key` returns one result. A batch takes 1–100 distinct `message_ids` or `keys` in one read-only snapshot. Even a single ID must belong to the sending role.
+- An unavailable ID fails the entire batch. A missing key keeps its zero-based `index` and `lookup_not_found` in a key batch. An unverified read returns no partial counts. Check before resending.
+- Omit `details`, `own_replies` and `sent_replies`. Without `counts`, a normal receipt can list recipients. Counts do not change anyone's access to the conversation.
+
+With the [MCP dependencies](#test-without-a-model) installed, run `python -B -m unittest tests.test_mcp -k test_status_counts_` to reproduce this example and check missing keys, sender scope and batch limits.
+
 ### How do I check several sent messages in one MCP call?
 
 As the lead in the [two-question example](protocol.md#how-can-i-check-several-sent-messages-at-once), call `status` with `{"message_ids":[2,1],"details":true}`. The running MCP server checks the whole batch in one fresh read-only snapshot. It returns a `statuses` list in your input order, including reply IDs even after acknowledgment. Omit `details` to skip the reply ID lists.
