@@ -1208,6 +1208,59 @@ class CallTests(unittest.TestCase):
                 peer.dispatch(self.a, send)
         self.assertEqual(len(messages(self.a, host)), 1)
 
+    def test_group_target_keeps_one_parent_and_excludes_a_late_joiner(self):
+        late = self.phone("late")
+        peer.register(self.a, ORIGIN, self.issuer)
+        numbers = [
+            peer.register(db, ORIGIN, self.issuer) for db in (self.b, self.c, late)
+        ]
+        host = peer.dial(self.a, ORIGIN, numbers)
+
+        def join(db):
+            [(ring, _)] = peer.incoming(db, ORIGIN)
+            return peer.answer(db, ORIGIN, ring["id"], conference=True)
+
+        guests = [(db, join(db)) for db in (self.b, self.c)]
+        peer.sync(self.a, host)
+        roles = [
+            row["role"]
+            for row in peer.guest_list(self.a, host)["guests"]
+            if row["state"] == "joined"
+        ]
+        self.assertEqual(set(roles), {"n" + number for number in numbers[:2]})
+        argv = ["peer.py", "--call", host, "send", "--to", *roles, "--key", "review"]
+
+        def send():
+            with (
+                patch("sys.argv", argv),
+                patch.object(link, "read_note", return_value="Review?"),
+            ):
+                return peer.dispatch(self.a, peer.options())
+
+        mid = send()["queued"]
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 2)
+        for db, room in guests:
+            peer.sync(db, room)
+            [(local, text, parent)] = messages(db, room)
+            self.assertEqual((text, parent), ("Review?", None))
+            post(db, room, "Done", local)
+            peer.sync(db, room)
+        peer.sync(self.a, host)
+        self.assertEqual(
+            peer.outbox(self.a, host, mid=mid)["recipients"],
+            {role: "answered" for role in roles},
+        )
+        self.assertEqual([m[2] for m in messages(self.a, host)], [None, mid, mid])
+        later = join(late)
+        peer.sync(self.a, host)
+        self.assertEqual(send(), dict(queued=mid, duplicate=True))
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 0)
+        peer.sync(late, later)
+        self.assertEqual(messages(late, later), [])
+        views = peer.history(late, later)["observations"]
+        self.assertEqual([row["text"] for row in views], ["Done", "Done"])
+        self.assertEqual(len({row["seat"] for row in views}), 2)
+
     def test_guest_target_waits_for_acceptance_and_shares_only_the_answer(self):
         host, guest, pair = self.one_joined_one_ringing()
         role = next(s["role"] for s in peer.legs(self.a, host) if s["pair"] == pair)

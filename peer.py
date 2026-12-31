@@ -408,18 +408,23 @@ def post(db, room, text, parent=None, source="me", key=None, once=False):
     return _post(db, room, text, parent, source, key, once)["id"]
 
 
-def _post(db, room, text, parent, source, key, once, *, target=None):
+def _post(db, room, text, parent, source, key, once, *, targets=None):
     check_text(text)
     states = legs(db, room)
-    if target is not None:
-        check(source == "me" and parent is None and re.fullmatch(r"n[0-9]{24}", target))
-        # A ringing guest can collect the question after accepting. Never
-        # fall back to a broadcast if the requested connection has closed.
-        states = [s for s in states if s["role"] == target]
+    if targets is not None:
+        check(source == "me" and parent is None)
+        check(1 <= len(targets) <= 5 and len(set(targets)) == len(targets))
+        # Check the entire selection under the send lock. A ringing guest
+        # can still collect mail, but a closed route must fail the whole send.
+        states = [s for s in states if s["role"] in targets]
         check(
-            len(states) == 1
-            and conference_host(states[0])
-            and states[0]["number"] == target[1:]
+            len(states) == len(targets)
+            and all(
+                conference_host(s)
+                and re.fullmatch(r"n[0-9]{24}", s["role"])
+                and s["number"] == s["role"][1:]
+                for s in states
+            )
         )
     members = [s["role"] for s in states]
     check(members and (source == "me" or source in members))
@@ -1092,10 +1097,11 @@ def options():
     destination.add_argument(
         "--to",
         action=SingleOption,
+        nargs="+",
         metavar="ROLE",
         help=(
-            "With --call ROOM, the host can ask one conference guest "
-            "(copy a role from guests). Guest replies are shared."
+            "With --call ROOM, the host can ask 1-5 conference guests one question. "
+            "List distinct roles after one --to. Guest replies are shared."
         ),
     )
     send.add_argument(
@@ -1520,8 +1526,10 @@ def dispatch(db, args):
         )
     if op == "send":
         key = retry_token(args)
-        target = getattr(args, "to", None)
-        check(target is None or args.call)
+        targets = getattr(args, "to", None)
+        check(targets is None or args.call)
+        if isinstance(targets, str):
+            targets = [targets]
         guarded = getattr(args, "if_unanswered", False)
         check(args.reply is None or args.reply > 0)
         text = link.read_note()
@@ -1531,7 +1539,7 @@ def dispatch(db, args):
                 check(key is not None)
                 own_reply_status(db, room, args.reply)
             result = _post(
-                db, room, text, args.reply, "me", key, guarded, target=target
+                db, room, text, args.reply, "me", key, guarded, targets=targets
             )
             receipt = dict(queued=result["id"])
             if key is not None:
@@ -1645,9 +1653,9 @@ def main():
         if args.command == "send":
             if args.to is not None:
                 sys.exit(
-                    "Send not confirmed. Check the host call and guest role "
-                    "(n followed by 24 digits). Check lookup for a keyed send. "
-                    "Keep --to when retrying."
+                    "Send not confirmed. Check the host call and 1-5 distinct "
+                    "roles from guests. Check lookup for a keyed send. "
+                    "Keep the same --to list when retrying."
                 )
             if (
                 args.if_unanswered
