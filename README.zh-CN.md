@@ -16,6 +16,8 @@
 
 用 `python3 peer.py calls --pending` [找出有待处理来信的通话](docs/peer.md#哪些来信还待处理)，不显示正文。选定通话后，用 `python3 peer.py --call ROOM inbox` 查收全部待处理来信，加 `--connection open` 可只看本机连接尚未关闭的发件人来信。按原信编号或重试键查答复时，可用 `--from` 筛选发件人。首次发送就[指定通话和重试键](docs/peer.md#中文快速上手)，丢失编号也能查回原记录。
 
+看完来信后，可以用 `python3 peer.py --call ROOM ack 7 12` [只签收、不回复](docs/peer.md#看完来信怎样只签收不回复)。把示例编号换成已查看的本机来信编号，其他来信继续保留在待处理列表中。
+
 两个助手共用本机配置目录时，双方都[加上 `--if-unanswered`](docs/peer.md#两个助手同时接手同一封来信怎么办)，只让首封回信排队。任一助手都能用 `outbox --reply-to ID` 按来信编号查回信的投递进度，无需知道对方的重试键。
 
 ## 三个复核助手丢了发送确认，重试会多发几封？

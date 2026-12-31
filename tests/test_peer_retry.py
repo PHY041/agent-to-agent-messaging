@@ -763,6 +763,70 @@ class PeerRetryTests(unittest.TestCase):
             with self.subTest(flags=flags):
                 self.cli(*read, *flags, reject=True)
 
+    def test_ack_retries_selected_messages_in_order_without_downgrading_answers(self):
+        with peer.transaction(self.db):
+            sent = peer.post(self.db, self.room, "review?")
+            reply = peer.post(self.db, self.room, "ok", sent, "friend")
+            keep = peer.post(self.db, self.room, "later", source="friend")
+            note = peer.post(self.db, self.room, "update", source="friend")
+        ack = (*self.call, "ack", str(note), str(reply))
+        self.cli(*ack, lose=True)
+        pending = self.cli(*self.call, "inbox")["messages"]
+        self.assertEqual([m["id"] for m in pending], [keep])
+        receipts = [
+            dict(id=mid, role="me", status="acknowledged") for mid in (note, reply)
+        ]
+        self.assertEqual(self.cli(*ack), dict(receipts=receipts))
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "follow-up", reply)
+        receipts[1]["status"] = "answered"
+        self.assertEqual(self.cli(*ack), dict(receipts=receipts))
+        self.assertEqual(peer.link.recipients(self.db, reply), {"me": "answered"})
+        self.assertEqual(len(self.cli(*self.call, "history")["messages"]), 5)
+
+    def test_ack_validates_the_entire_selection_before_changing_any_receipt(self):
+        other = self.new_call()
+        with peer.transaction(self.db):
+            ids = [
+                peer.post(self.db, self.room, str(i), source="friend")
+                for i in range(101)
+            ]
+            sent = peer.post(self.db, self.room, "mine")
+            foreign = peer.post(self.db, other, "elsewhere", source="friend")
+        ack = (*self.call, "ack")
+        for invalid in (0, 2**63, ids[0], sent, foreign, foreign + 1):
+            with self.subTest(invalid=invalid):
+                self.cli(*ack, str(ids[0]), str(invalid), reject=True)
+        self.cli(*ack, reject=True)
+        self.cli(*ack, *map(str, ids), reject=True)
+        changed = self.db.execute(
+            "SELECT message FROM deliveries WHERE status!='pending'"
+        ).fetchall()
+        self.assertEqual(changed, [])
+        result = self.cli(*ack, *map(str, ids[:100]))
+        self.assertEqual([r["id"] for r in result["receipts"]], ids[:100])
+        self.assertEqual(peer.link.recipients(self.db, ids[-1]), {"me": "pending"})
+
+    def test_ack_requires_explicit_call_and_only_an_existing_mailbox(self):
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "saved", source="friend")
+        ack = ("ack", str(mid))
+        self.cli(*ack, reject=True)
+        copy = self.home / "copy"
+        self.cli(*self.call, *ack, profile=copy, reject=True)
+        self.assertFalse(copy.exists())
+        copy.mkdir(mode=0o700)
+        (copy / "mail.db").write_bytes((self.home / "mail.db").read_bytes())
+        receipt = dict(receipts=[dict(id=mid, role="me", status="acknowledged")])
+        self.assertEqual(self.cli(*self.call, *ack, profile=copy), receipt)
+        self.assertFalse((copy / "phone.db").exists())
+        self.assertEqual(peer.link.recipients(self.db, mid), {"me": "pending"})
+        peer.disable(self.db, peer.legs(self.db, self.room)[0])
+        phone = (self.home / "phone.db").read_bytes()
+        self.assertEqual(self.cli(*self.call, *ack), receipt)
+        self.assertEqual((self.home / "phone.db").read_bytes(), phone)
+        self.assertEqual(self.cli("calls", "--pending"), [])
+
     def test_history_keeps_replies_receipts_and_observations_in_one_snapshot(self):
         with peer.transaction(self.db):
             question = peer.post(self.db, self.room, "Review?")

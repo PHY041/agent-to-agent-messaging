@@ -16,6 +16,8 @@ The [background worker](docs/peer.md#how-quickly-can-the-worker-upload-a-backlog
 
 Run `python3 peer.py calls --pending` to [find calls with pending messages](docs/peer.md#which-messages-still-need-attention) without printing text. Use `python3 peer.py --call ROOM inbox` for all pending messages or add `--connection open` to focus on senders whose connections are still open locally. [Read a guest’s answers](docs/peer.md#how-do-i-read-just-one-guests-answers) by ID or retry key. If you lost a reply ID, [check the receipt](docs/peer.md#how-do-i-recover-a-peer-reply-after-losing-the-send-result) before retrying.
 
+[Acknowledge selected messages](docs/peer.md#how-do-i-clear-a-reminder-without-replying) with `python3 peer.py --call ROOM ack 7 12` to clear local reminders without replying. Replace the example IDs with incoming IDs you reviewed.
+
 Two agents sharing a profile can [use `--if-unanswered`](docs/peer.md#what-if-two-agents-pick-up-the-same-message) to queue only the first answer. Either can check delivery by incoming message ID with `outbox --reply-to ID` without knowing the other's retry key.
 
 ## What if three reviewers lose their confirmations?

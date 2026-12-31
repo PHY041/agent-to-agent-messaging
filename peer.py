@@ -1135,6 +1135,17 @@ def options():
             "local databases. An open connection does not imply the peer is online."
         ),
     )
+    ack = subs.add_parser(
+        "ack",
+        allow_abbrev=False,
+        help="Mark selected incoming messages as received locally without replying",
+        description=(
+            "Use --call ROOM before ack. Supply 1-100 distinct local IDs from "
+            "inbox or replies. If any ID is invalid, none are acknowledged. "
+            "This changes only the local mailbox and never syncs."
+        ),
+    )
+    ack.add_argument("ids", metavar="ID", type=int, nargs="+")
     for page in (inbox, replies):
         page.add_argument(
             "--after", type=int, action=SingleOption, help="Previous next_after"
@@ -1184,7 +1195,7 @@ def options():
     if args.home is None:
         args.home = Path.home() / ".agent-mail" / "peer"
     needs_call = (
-        args.command in ("inbox", "replies", "outbox")
+        args.command in ("inbox", "replies", "outbox", "ack")
         or getattr(args, "key", None) is not None
     )
     if args.call == "" or (needs_call and not args.call):
@@ -1294,8 +1305,22 @@ def pending_calls(db):
     return list(calls.values())
 
 
+def ack_command(args):
+    check(args.call)
+    return argparse.Namespace(
+        action="ack-many",
+        db=args.home / "mail.db",
+        room=args.call,
+        role="me",
+        ids=args.ids,
+    )
+
+
 def dispatch(db, args):
     op, origin = args.command, args.origin
+    if op == "ack":
+        check(db.in_transaction)
+        return link.handle(db, ack_command(args))
     if op == "calls":
         if getattr(args, "pending", False):
             return pending_calls(db)
@@ -1465,6 +1490,10 @@ def main():
         if args.command in ("lookup", "inbox", "replies", "outbox", "calls", "history"):
             check_home(args.home)
             database = link.read_snapshot(args.home / "mail.db")
+        elif args.command == "ack":
+            # Lock the existing mailbox only. Never initialize a profile or phone.
+            check_home(args.home)
+            database = link.mailbox_transaction(ack_command(args))
         else:
             database = closing(store(args.home))
         with database as db:
@@ -1493,6 +1522,11 @@ def main():
         subprocess.SubprocessError,
         RecursionError,
     ) as exc:
+        if args.command == "ack":
+            sys.exit(
+                "Acknowledgment not confirmed. Check the profile, call and "
+                "1-100 distinct incoming IDs. Retry with the same selection."
+            )
         if args.command == "history":
             sys.exit(
                 "Cannot read history. Check both database files and use --call ROOM "
