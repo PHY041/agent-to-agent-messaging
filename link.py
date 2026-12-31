@@ -249,6 +249,11 @@ def cli():
     )
     scenario = check.add_mutually_exclusive_group()
     scenario.add_argument(
+        "--read-sent",
+        action="store_true",
+        help="Also verify reading an original sent by the configured role.",
+    )
+    scenario.add_argument(
         "--file",
         action="store_true",
         help="With --reply-only, verify that file collection and MCP reject "
@@ -271,6 +276,11 @@ def cli():
     )
     connect.add_argument("room", metavar="ROOM")
     _add_role(connect)
+    connect.add_argument(
+        "--read-sent",
+        action="store_true",
+        help="Allow the MCP client to reopen this role's original messages by ID.",
+    )
     connect.add_argument(
         "--format", choices=("mcp", "codex", "acp", "dsh-patch"), default="mcp"
     )
@@ -339,6 +349,14 @@ def cli():
         description="List your replies newest first, with their parent IDs and "
         "the recipient's delivery state. No text or retry keys are read.",
     )
+    original = commands.add_parser(
+        "sent-question",
+        allow_abbrev=False,
+        help="Read the text of one original message sent by your role",
+    )
+    original.add_argument("room", metavar="ROOM")
+    original.add_argument("id", metavar="ID", type=_selector_id)
+    _add_role(original, metavar="ROLE")
     questions = commands.add_parser(
         "open-questions",
         allow_abbrev=False,
@@ -929,6 +947,20 @@ def _check_page(after, limit):
     require(0 <= after <= MAX_ID, "Invalid cursor")
     if limit is not None:
         require(type(limit) is int and 1 <= limit <= 100, "Use a limit from 1 to 100")
+
+
+def valid_sent_question(row, mid):
+    """Only the selected original's local ID and one printable line may leave."""
+    return (
+        isinstance(row, dict)
+        and set(row) == {"id", "text"}
+        and type(row["id"]) is int
+        and row["id"] == mid
+        and isinstance(row["text"], str)
+        and 0 < len(row["text"]) <= 2000
+        and bool(row["text"].strip())
+        and row["text"].isprintable()
+    )
 
 
 def recipient_counts(row):
@@ -1567,6 +1599,17 @@ def handle(db, args):
         return sent_replies(db, room, args.role, roles, args.limit, args.before)
     if action == "open-questions":
         return open_questions(db, room, args.role, roles, args.limit, args.before)
+    if action == "sent-question":
+        _validate_ids([args.id])
+        row = db.execute(
+            """SELECT id, body FROM messages
+               WHERE id=? AND room=? AND source=? AND reply_to IS NULL""",
+            (args.id, room, args.role),
+        ).fetchone()
+        require(row, "Original unavailable for this sender")
+        result = dict(id=row[0], text=row[1])
+        require(valid_sent_question(result, args.id), "Invalid original message")
+        return result
     if action == "send":
         targets = set(args.to)
         require(
@@ -1683,10 +1726,18 @@ def main(argv=None):
                 parser.error("The temporary file and MCP check requires --reply-only")
             try:
                 result = run_check(
-                    args.access, args.dsh, batch=args.batch, file=args.file
+                    args.access,
+                    args.dsh,
+                    batch=args.batch,
+                    file=args.file,
+                    read_sent=args.read_sent,
                 )
             except MissingMcpSdk as exc:
-                raise CliError(exc.report(batch=args.batch, file=args.file)) from exc
+                raise CliError(
+                    exc.report(
+                        batch=args.batch, file=args.file, read_sent=args.read_sent
+                    )
+                ) from exc
             except CheckFailed as exc:
                 raise CliError(exc.report) from exc
         print(json.dumps(result, ensure_ascii=False))
@@ -1701,17 +1752,25 @@ def main(argv=None):
         if args.pin_file:
             checked_mailbox_file(args.db, expected)
         config = server(
-            args.db, args.room, args.role, args.access, expected_file=expected
+            args.db,
+            args.room,
+            args.role,
+            args.access,
+            expected_file=expected,
+            read_sent=args.read_sent,
         )
         if args.verify:
             from mail_check import CheckFailed, MissingMcpSdk, verify_runtime
 
             try:
-                verify_runtime(config["command"], args.access)
+                if args.read_sent:
+                    verify_runtime(config["command"], args.access, read_sent=True)
+                else:
+                    verify_runtime(config["command"], args.access)
             except CheckFailed as exc:
                 raise CliError(exc.report) from exc
             except MissingMcpSdk as exc:
-                report = exc.report()
+                report = exc.report(read_sent=args.read_sent)
                 report["hint"] = (
                     "The server ignores PYTHONPATH and user-site packages. "
                     "Use a virtual environment with MCP and rerun connect --verify."
@@ -1832,7 +1891,7 @@ def run_mailbox_command(args):
         if args.replies_to is not None:
             require(1 <= args.replies_to <= MAX_ID, "Invalid parent ID")
     if (
-        args.action in ("sent-replies", "open-questions")
+        args.action in ("sent-replies", "open-questions", "sent-question")
         or getattr(args, "own_replies", False)
         or getattr(args, "unanswered", False)
         or (pending and not pending_page)

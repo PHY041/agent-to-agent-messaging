@@ -59,6 +59,9 @@ class ConnectTest(unittest.TestCase):
             ("check", "--batch"),
             ("check", "--reply-only", "--batch"),
             ("check", "--write", "--batch", "--dsh"),
+            ("check", "--write", "--batch", "--read-sent"),
+            ("check", "--reply-only", "--file", "--read-sent"),
+            ("check", "--dsh", "--read-sent"),
             ("check", "--reply-only", "--write"),
             ("check", "--dsh", "unknown"),
             ("check", "--dsh", "exchange"),
@@ -105,6 +108,25 @@ class ConnectTest(unittest.TestCase):
                     },
                 )
             self.assertEqual(self.db.read_bytes(), original)
+
+    def test_sent_question_access_is_explicit_and_survives_export(self):
+        for flags in ([], ["--reply-only"], ["--write"]):
+            plain = json.loads(self.connect(*flags))["mcpServers"]["agent_mail"]
+            self.assertNotIn("--read-sent", plain["args"])
+            config = json.loads(self.connect(*flags, "--read-sent"))
+            args = config["mcpServers"]["agent_mail"]["args"]
+            self.assertEqual(args, [*plain["args"], "--read-sent"])
+        with patch("mail_check.find_spec", return_value=None):
+            with self.assertRaises(link.CliError) as missing:
+                run("check", "--read-sent")
+            self.assertIn("--read-sent", missing.exception.report["mcp_check"])
+
+    @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
+    def test_sent_question_verified_config_does_not_touch_the_mailbox(self):
+        before = self.db.read_bytes()
+        flags = ("--read-sent", "--pin-file")
+        self.assertEqual(self.connect("--verify", *flags), self.connect(*flags))
+        self.assertEqual(self.db.read_bytes(), before)
 
     def test_formats_preserve_arguments(self):
         settings = json.loads(self.connect("--reply-only"))["mcpServers"]["agent_mail"]
@@ -428,6 +450,20 @@ class ConnectTest(unittest.TestCase):
             )
             with patch("mail_check.subprocess.run", return_value=child):
                 self.assertEqual(self.connect("--verify", *flags), self.connect(*flags))
+            with patch("mail_check.subprocess.run", return_value=child) as launch:
+                with self.assertRaisesRegex(ValueError, "MCP verification failed"):
+                    self.connect("--verify", "--read-sent", *flags)
+                self.assertIn("--read-sent", launch.call_args.args[0])
+                verified = dict(
+                    complete, independent_mcp=dict(result, sent_question="verified")
+                )
+                launch.return_value = subprocess.CompletedProcess(
+                    [], 0, json.dumps(verified).encode(), b""
+                )
+                self.assertEqual(
+                    self.connect("--verify", "--read-sent", *flags),
+                    self.connect("--read-sent", *flags),
+                )
             for field in (
                 "unanswered",
                 "pending_replies",
@@ -621,6 +657,7 @@ class CheckTest(unittest.TestCase):
                 (["--reply-only"], ["--dsh", "exchange"]),
                 (["--write"], ["--dsh", "patch"]),
                 (["--write", "--batch"], []),
+                (["--read-sent"], []),
             ]:
                 with self.subTest(access=access):
                     result = subprocess.run(

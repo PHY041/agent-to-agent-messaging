@@ -12,7 +12,13 @@ ENTRY = Path(__file__).resolve().with_name("mailbox_mcp.py")
 
 
 def server(
-    db: Path, room: str, role: str, access: str, *, expected_file: str | None = None
+    db: Path,
+    room: str,
+    role: str,
+    access: str,
+    *,
+    expected_file: str | None = None,
+    read_sent: bool = False,
 ) -> dict:
     # Resolving a venv interpreter symlink can silently lose the installed SDK.
     pin = [] if expected_file is None else [f"--expect-file={expected_file}"]
@@ -29,6 +35,7 @@ def server(
             role,
             *pin,
             *ACCESS_FLAGS[access],
+            *(["--read-sent"] if read_sent else []),
         ],
     }
 

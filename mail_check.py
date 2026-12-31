@@ -14,7 +14,7 @@ from time import monotonic
 
 from connection import ACCESS_FLAGS, PYTHON_ARGS, server
 from file_drop import CollectionError, mailbox
-from link import MAX_ID, require
+from link import LOOKUP_UNAVAILABLE, MAX_ID, require
 
 
 class MissingMcpSdk(ValueError):
@@ -24,7 +24,7 @@ class MissingMcpSdk(ValueError):
         super().__init__("Use a Python environment with the optional MCP SDK installed")
         self.access = access
 
-    def report(self, *, batch=False, file=False) -> dict:
+    def report(self, *, batch=False, file=False, read_sent=False) -> dict:
         windows = os.name == "nt"
         launcher = "py -3.11" if windows else "python3.11"
         python = "./.venv/Scripts/python.exe" if windows else "./.venv/bin/python"
@@ -33,6 +33,8 @@ class MissingMcpSdk(ValueError):
             retry.append("--batch")
         if file:
             retry.append("--file")
+        if read_sent:
+            retry.append("--read-sent")
         demo = "py -3 link.py demo" if windows else "python3 link.py demo"
         return {
             "error": str(self),
@@ -75,7 +77,7 @@ def isolated_env(root: Path) -> dict:
     return env
 
 
-def _check_child_failure(child, access):
+def _check_child_failure(child, access, *, read_sent=False):
     """Recognize only exact diagnostics this interpreter can generate itself."""
     if (
         child.returncode != 1
@@ -85,7 +87,7 @@ def _check_child_failure(child, access):
         return
     lines = child.stderr.splitlines()
     missing = MissingMcpSdk(access)
-    if lines == [json.dumps(missing.report()).encode("ascii")]:
+    if lines == [json.dumps(missing.report(read_sent=read_sent)).encode("ascii")]:
         raise missing
     for stage in CheckFailed.stages(access):
         for timed_out in (False, True):
@@ -94,16 +96,19 @@ def _check_child_failure(child, access):
                 raise error
 
 
-def verify_runtime(python: str, access: str) -> None:
+def verify_runtime(python: str, access: str, *, read_sent=False) -> None:
     """Run the disposable check with the server's Python flags, without a user address."""
+    flags = [*ACCESS_FLAGS[access]]
+    if read_sent:
+        flags.append("--read-sent")
     command = [
         python,
         *PYTHON_ARGS,
         str(Path(__file__).resolve().with_name("link.py")),
         "check",
-        *ACCESS_FLAGS[access],
+        *flags,
     ]
-    retry = " ".join(["python", "link.py", "check", *ACCESS_FLAGS[access]])
+    retry = " ".join(["python", "link.py", "check", *flags])
     failure = (
         "MCP verification failed. Verify requirements-mcp.txt in the virtual "
         f"environment and run {retry} before exporting settings."
@@ -123,7 +128,7 @@ def verify_runtime(python: str, access: str) -> None:
         raise ValueError(failure) from None
     # Never forward child output, tracebacks, paths or settings on failure.
     if child.returncode:
-        _check_child_failure(child, access)
+        _check_child_failure(child, access, read_sent=read_sent)
         raise ValueError(failure)
     try:
         report = json.loads(child.stdout)
@@ -144,6 +149,8 @@ def verify_runtime(python: str, access: str) -> None:
         reply="disabled",
         send="disabled",
     )
+    if read_sent:
+        expected["sent_question"] = "verified"
     if access != "read":
         expected.update(
             reply="verified",
@@ -592,7 +599,7 @@ async def _check_acknowledgment(reader, local, question, controls):
     await _check_reply_receipts(local, [acknowledged, *controls])
 
 
-async def round_trip(root, access, progress=None):
+async def round_trip(root, access, progress=None, *, read_sent=False):
     if progress is None:
         progress = _CheckProgress()
     local = isolated_mailbox(root)
@@ -600,9 +607,11 @@ async def round_trip(root, access, progress=None):
     progress.stage = "send_question"
     earlier, answer_id = await asyncio.to_thread(_answered_question, local)
     db = root / "demo.db"
-    config = server(db, "demo", "reader", access)
+    config = server(db, "demo", "reader", access, read_sent=read_sent)
     read_tools = {"inbox", "resume", "status"}
     expected = read_tools.copy()
+    if read_sent:
+        expected.add("sent_question")
     if access != "read":
         expected.update(("acknowledge", "reply"))
     if access == "write":
@@ -698,6 +707,20 @@ async def round_trip(root, access, progress=None):
             reply="disabled",
             send="verified" if access == "write" else "disabled",
         )
+        if read_sent:
+            progress.stage = "sent_question"
+            original = pending["reply_to"]
+            saved = await call(reader, "sent_question", message_id=original)
+            require(
+                _same_json(saved, dict(id=original, text="Ready for review?")),
+                "Unexpected sent question",
+            )
+            foreign = await reader.call_tool("sent_question", dict(message_id=mid))
+            require(
+                foreign.isError and foreign.structuredContent == LOOKUP_UNAVAILABLE,
+                "Unexpected sender scope",
+            )
+            report["sent_question"] = "verified"
         if access == "read":
             return report
         progress.stage = "acknowledge"
@@ -868,6 +891,7 @@ class CheckFailed(ValueError):
     label = "Temporary MCP check"
     prefix = "mcp_check"
     read = {
+        "sent_question": "Check the sender's original with python link.py check --read-sent.",
         "create_mailbox": "Check temporary directory access and run python link.py demo.",
         "open_session": "Check requirements-mcp.txt in the same Python environment and retry python link.py check.",
         "send_question": "Run python link.py demo to check local delivery, then retry the MCP check.",
@@ -1143,7 +1167,7 @@ def _check_timed_out(exc):
     return isinstance(exc, (asyncio.TimeoutError, subprocess.TimeoutExpired))
 
 
-def _run_mcp_check(access, batch, file=False):
+def _run_mcp_check(access, batch, file=False, *, read_sent=False):
     progress = _CheckProgress()
     failure = CheckFailed
     try:
@@ -1156,7 +1180,7 @@ def _run_mcp_check(access, batch, file=False):
             elif batch:
                 check = batch_round_trip(root, progress)
             else:
-                check = round_trip(root, access, progress)
+                check = round_trip(root, access, progress, read_sent=read_sent)
             result = asyncio.run(asyncio.wait_for(check, 45))
             progress.stage = "cleanup"
     except Exception as exc:
@@ -1169,7 +1193,13 @@ def _run_mcp_check(access, batch, file=False):
     return result
 
 
-def run_check(access: str, dsh: str | None, *, batch=False, file=False) -> dict:
+def run_check(
+    access: str, dsh: str | None, *, batch=False, file=False, read_sent=False
+) -> dict:
+    require(
+        not read_sent or (not file and not batch and dsh is None),
+        "Use --read-sent without --batch, --file or --dsh",
+    )
     require(
         not file or (access == "reply-only" and not batch and dsh is None),
         "The file check requires --reply-only without --batch or --dsh",
@@ -1180,7 +1210,7 @@ def run_check(access: str, dsh: str | None, *, batch=False, file=False) -> dict:
     )
     if find_spec("mcp") is None:
         raise MissingMcpSdk(access)
-    result = _run_mcp_check(access, batch, file)
+    result = _run_mcp_check(access, batch, file, read_sent=read_sent)
     if file:
         return dict(scope="temporary", access=access, file_mcp=result)
     if batch:
