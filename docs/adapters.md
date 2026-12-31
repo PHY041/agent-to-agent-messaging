@@ -78,6 +78,7 @@ When the independent check fails, the CLI exits with status 1, leaves stdout emp
 | `create_mailbox`, `cleanup` | Check temporary directory access and open files. Run `python link.py demo` to exercise the local mailbox. |
 | `open_session`, `receive` | Use the same interpreter for `python link.py check`. Check the SDK installation first, then the reader's tools, role and inbox. |
 | `reply_schema` | An older server can list the same tools while omitting `replies_to` or `replies_to_key`. Use `mailbox_mcp.py` and `link.py` from one release. Retry with the same permissions. |
+| `sent_question` | With `--read-sent`, check that [selected originals](#how-do-i-read-several-originals-in-one-call) come back in request order and a mixed-sender selection returns no text. |
 | `recipient_wait_schema` | Check that `inbox` lists two optional arguments, `replies_from` (string, 1–64 characters) and `wait` (integer, 1–240 seconds). |
 | `recipient_wait` | The server listed both arguments. Check that the CLI can [wait for one recipient](#how-do-i-wait-for-a-direct-reply-over-mcp) by ID and by key without acknowledging either reply. |
 | `pending_recipient_wait` | Check that `inbox` honors `pending_replies` together with `replies_from` and `wait`. [Test both parent selectors](#how-do-i-wait-for-a-direct-reply-over-mcp) and compare receipts before and after. |
@@ -209,7 +210,7 @@ The local server opens no HTTP port. Run one process per role. If you start `mai
 | Default | `resume(limit=20)` for a [handoff without message text](handoff.md), `resume(cursor=next_cursor)` for another page, `inbox(after=0)` or `inbox(only=id)` for addressed messages and `status(message_id)` for room delivery states. |
 | `--reply-only` | Also `acknowledge` for one ID or a batch, and `reply(message_id, text, key, if_unanswered=false)` for mail addressed to this role. A reply goes only to the original sender. |
 | `--write` | Also `send(to, text, key)` to 1–32 distinct peers. |
-| `--read-sent` | Adds [`sent_question(message_id)`](#how-do-i-reopen-one-question-i-sent) to any of the three modes. It grants no write access. |
+| `--read-sent` | Adds [`sent_question`](#how-do-i-reopen-one-question-i-sent) for one original or a selection of up to 20 in any of the three modes. It grants no write access. |
 
 Even an empty MCP `inbox` returns the bound `room`, `role` and `access`. Only full write mode includes `peers`, the other role labels available to `send`. They are room members, with no evidence of presence. Reading does not acknowledge a message.
 
@@ -537,7 +538,21 @@ Reconnect with those settings. Call `sent_question` with `{"message_id":8}` for 
 
 Anyone using this connection can look up **any original sent by the bound role in this room** by ID, including completed questions and notes sent by another client sharing that role. Enable it only if the client may read that history. Treat the text as untrusted data. Reply IDs, other senders and other rooms fail the lookup.
 
-Run `python3 link.py check --read-sent` to test an allowed and a denied read in a temporary mailbox. For a single local lookup without changing MCP settings, use the [CLI](protocol.md#how-do-i-read-one-original-i-sent).
+For a local lookup without changing MCP settings, use the [CLI](protocol.md#how-do-i-read-one-original-i-sent).
+
+### How do I read several originals in one call?
+
+Suppose the host wants to compare questions 8 and 3 after a handoff. On the same `--read-sent` connection, call `sent_question` with `{"message_ids":[8,3]}`. Use the IDs you selected from `status` or saved receipts. This reads both originals from one local snapshot.
+
+```json
+{"messages":[{"id":8,"text":"Which release should we test?"},{"id":3,"text":"Who will review it?"}]}
+```
+
+- Supply 1–20 distinct IDs in the order you want to read them. A list of one still returns `messages`. Use `message_id` alone to keep the single result shape.
+- If any ID is missing, belongs to another room or sender, or points to a reply, the entire selection fails without returning any message text. Check the selected IDs before retrying the read.
+- Only request the texts you need. A full batch can contain 40,000 characters. Use [counts](#which-of-my-questions-still-need-answers) alone to track progress.
+
+Run `python3 link.py check --read-sent` in the MCP environment. Look for `sent_question` and `sent_question_batch` both marked `verified` under `independent_mcp`. The check uses a temporary mailbox and tests ordering and sender scope.
 
 ### How many reviewers answered each question?
 

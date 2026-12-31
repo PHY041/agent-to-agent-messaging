@@ -38,7 +38,7 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 | `reply ROOM ID --as ROLE --key KEY [--if-unanswered]` | Stores a reply and marks the parent delivery answered in one transaction. Additional replies require fresh keys and omission of the flag. |
 | `sent-replies ROOM --as ROLE [--limit N] [--before ID]` | [Find sent replies without an ID or key](#how-do-i-find-replies-i-sent-without-an-id-or-key). Returns reply and parent IDs, recipients and receipts, newest first. |
 | `open-questions ROOM --as ROLE [--limit N] [--before ID]` | [Find your unanswered originals](#which-sent-questions-are-still-open). One row per message, with recipient counts and no names. |
-| `sent-question ROOM ID --as ROLE` | [Read one original you sent](#how-do-i-read-one-original-i-sent). Returns only its ID and text. |
+| `sent-question ROOM ID --as ROLE` | [Read an original you sent](#how-do-i-read-one-original-i-sent). Replace `ID` with `--ids ID [ID ...]` to select up to 20 originals. |
 | `lookup ROOM --as SENDER --key KEY [--details]` | Finds a sent message or reply by its exact retry key. Returns `id`, `reply_to` and `recipients`. Add `--details` for direct `reply_ids`. No text or key is returned. |
 | `lookup-many ROOM --as SENDER --key KEY [--key KEY ...] [--details]` | Returns one indexed row per key in `statuses`. Use 1–100 distinct keys. [Recover several sent messages](#how-can-i-recover-several-sent-messages-by-key) in one read-only snapshot. |
 | `status ROOM ID [--details] [--as SENDER]` | Returns `id` and a `recipients` object keyed by role. With `--details`, `reply_ids` lists each recipient's direct replies in ID order, excluding unrelated sends and subsequent follow-ups. No bodies are returned. Optional `--as` requires that role to have sent the selected message. [MCP always applies that check for details](adapters.md#how-do-i-recover-a-reply-after-acknowledging-it). |
@@ -189,6 +189,14 @@ python3 link.py --db "$db" sent-question review 8 --as lead
 ```
 
 The result contains only `id` and `text`. The message must be an original sent by this role in this room. You can still read it after the last answer arrives. This changes no receipts. The [MCP equivalent](adapters.md#how-do-i-reopen-one-question-i-sent) requires explicit access.
+
+To compare selected originals in one snapshot, give `--ids` once with 1–20 distinct IDs.
+
+```sh
+python3 link.py --db "$db" sent-question review --as lead --ids 8 3
+```
+
+The [ordered batch](adapters.md#how-do-i-read-several-originals-in-one-call) returns a `messages` array of ID and text pairs, here 8 before 3. Even a list of one uses the array. A failed lookup returns no partial output. Omit the positional ID when using `--ids`.
 
 ### How do I find replies I sent without an ID or key?
 

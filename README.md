@@ -19,7 +19,7 @@ Use `outbox --id 12 --counts` with your local send ID to [see how many reviewers
 For several questions, the sender can call [MCP `status`](docs/adapters.md#how-many-reviewers-answered-each-question) with `{"message_ids":[2,1],"counts":true}`. One read returns a count for each question in order, without naming reviewers. Use up to 100 distinct IDs or retry keys.
 
 **Lost the IDs and keys?** Ask MCP `status` for `{"open_questions":true}` to [find your questions still waiting for answers](docs/adapters.md#which-of-my-questions-still-need-answers). Each question appears once, with counts and no recipient names.
-If two counts look alike, [reopen one original by ID](docs/adapters.md#how-do-i-reopen-one-question-i-sent). Reading sent text over MCP requires `--read-sent`.
+If the counts look alike, [reopen one original](docs/adapters.md#how-do-i-reopen-one-question-i-sent) or [compare up to 20 in one call](docs/adapters.md#how-do-i-read-several-originals-in-one-call). Reading sent text over MCP requires `--read-sent`.
 
 [Try a conference on one computer](docs/peer.md#try-a-conference-on-one-computer) with the peer dependencies and Node 22.16+. Run `python3 peer_demo.py` for a host and two guests, or add `--guests 5` for six participants. One guest joins late and catches up. No invitation or model required.
 

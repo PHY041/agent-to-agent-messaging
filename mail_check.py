@@ -14,7 +14,7 @@ from time import monotonic
 
 from connection import ACCESS_FLAGS, PYTHON_ARGS, server
 from file_drop import CollectionError, mailbox
-from link import LOOKUP_UNAVAILABLE, MAX_ID, require
+from link import LOOKUP_UNAVAILABLE, MAX_ID, SENT_QUESTION_LIMIT, require
 
 
 class MissingMcpSdk(ValueError):
@@ -150,7 +150,7 @@ def verify_runtime(python: str, access: str, *, read_sent=False) -> None:
         send="disabled",
     )
     if read_sent:
-        expected["sent_question"] = "verified"
+        expected.update(sent_question="verified", sent_question_batch="verified")
     if access != "read":
         expected.update(
             reply="verified",
@@ -319,6 +319,20 @@ async def _check_reader_tools(session, expected, progress):
     require(own.get("default") is False, "Recipient selection must be opt-in")
     progress.stage = "key_schema"
     _check_key_schema(schemas["status"])
+    if "sent_question" in expected:
+        progress.stage = "sent_question"
+        schema = schemas["sent_question"]
+        _optional_field(schema, "message_id", "integer")
+        ids = _optional_field(schema, "message_ids", "array")
+        require(
+            ids.get("uniqueItems") is True
+            and _same_json(
+                [ids.get("minItems"), ids.get("maxItems")], [1, SENT_QUESTION_LIMIT]
+            )
+            and isinstance(ids.get("items"), dict)
+            and ids["items"].get("type") == "integer",
+            "Unexpected sent question selection",
+        )
     for field in ("unanswered", "pending_replies"):
         progress.stage = field + "_schema"
         flag = _optional_field(schemas["inbox"], field, "boolean")
@@ -599,6 +613,37 @@ async def _check_acknowledgment(reader, local, question, controls):
     await _check_reply_receipts(local, [acknowledged, *controls])
 
 
+async def _check_sent_questions(reader, local, original, foreign):
+    saved = await call(reader, "sent_question", message_id=original)
+    first = dict(id=original, text="Ready for review?")
+    require(_same_json(saved, first), "Unexpected sent question")
+    # Seed a second original through the disposable CLI even for a read-only client.
+    new = await asyncio.to_thread(
+        local,
+        "send",
+        "demo",
+        "--from",
+        "reader",
+        "--to",
+        "dev",
+        "--key",
+        "review-next",
+        body="Next review?",
+    )
+    latest = dict(id=new["id"], text="Next review?")
+    batch = await call(reader, "sent_question", message_ids=[new["id"], original])
+    require(
+        _same_json(batch, dict(messages=[latest, first])),
+        "Unexpected sent question order",
+    )
+    for selector in (dict(message_id=foreign), dict(message_ids=[original, foreign])):
+        denied = await reader.call_tool("sent_question", selector)
+        require(
+            denied.isError and denied.structuredContent == LOOKUP_UNAVAILABLE,
+            "Unexpected sender scope",
+        )
+
+
 async def round_trip(root, access, progress=None, *, read_sent=False):
     if progress is None:
         progress = _CheckProgress()
@@ -709,18 +754,8 @@ async def round_trip(root, access, progress=None, *, read_sent=False):
         )
         if read_sent:
             progress.stage = "sent_question"
-            original = pending["reply_to"]
-            saved = await call(reader, "sent_question", message_id=original)
-            require(
-                _same_json(saved, dict(id=original, text="Ready for review?")),
-                "Unexpected sent question",
-            )
-            foreign = await reader.call_tool("sent_question", dict(message_id=mid))
-            require(
-                foreign.isError and foreign.structuredContent == LOOKUP_UNAVAILABLE,
-                "Unexpected sender scope",
-            )
-            report["sent_question"] = "verified"
+            await _check_sent_questions(reader, local, pending["reply_to"], mid)
+            report.update(sent_question="verified", sent_question_batch="verified")
         if access == "read":
             return report
         progress.stage = "acknowledge"
@@ -891,7 +926,7 @@ class CheckFailed(ValueError):
     label = "Temporary MCP check"
     prefix = "mcp_check"
     read = {
-        "sent_question": "Check the sender's original with python link.py check --read-sent.",
+        "sent_question": "Use matching CLI and MCP versions. Run python link.py check --read-sent to verify single, ordered batch and denied reads.",
         "create_mailbox": "Check temporary directory access and run python link.py demo.",
         "open_session": "Check requirements-mcp.txt in the same Python environment and retry python link.py check.",
         "send_question": "Run python link.py demo to check local delivery, then retry the MCP check.",

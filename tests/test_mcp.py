@@ -1509,6 +1509,98 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bad.isError)
         self.assertEqual(bad.structuredContent["code"], "mailbox_changed")
 
+    def seed_sent_questions(self):
+        # One more than the limit so even the oversized request has valid IDs.
+        originals = []
+        with closing(sqlite3.connect(self.db)) as db, db:
+            for i in range(21):
+                note = SimpleNamespace(
+                    room="desk", role="editor", key=str(i), text=f"Private 第{i}稿"
+                )
+                mid = post(db, note, ["reviewer"])["id"]
+                originals.append(dict(id=mid, text=note.text))
+        return originals
+
+    async def test_sent_questions_preserve_selection_and_fail_together_over_stdio(self):
+        originals = self.seed_sent_questions()
+        mailbox(self.db, "create", "other", "editor", "reviewer")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            note = SimpleNamespace(
+                room="other", role="editor", key="other", text="Private"
+            )
+            outside = post(db, note, ["reviewer"])["id"]
+            note.room, note.role = "desk", "reviewer"
+            foreign = post(db, note, ["editor"])["id"]
+            note.role, note.key = "editor", "reply"
+            reply = post(db, note, ["reviewer"], foreign)["id"]
+        before = self.db.read_bytes()
+        async with self.client("editor", "--read-sent") as reader:
+            for rows in (originals[5:6], originals[:20][::-1]):
+                ids = [row["id"] for row in rows]
+                result = await reader.call_tool("sent_question", dict(message_ids=ids))
+                self.assertFalse(result.isError)
+                self.assertEqual(result.structuredContent, dict(messages=rows))
+                self.assertEqual(
+                    json.loads(result.content[0].text), dict(messages=rows)
+                )
+            for invalid in (foreign, reply, outside, 999):
+                query = dict(
+                    message_ids=[originals[0]["id"], invalid, originals[-1]["id"]]
+                )
+                bad = await reader.call_tool("sent_question", query)
+                self.assertTrue(bad.isError)
+                self.assertEqual(bad.structuredContent["code"], "lookup_unavailable")
+                self.assertNotIn("messages", bad.structuredContent)
+                self.assertNotIn("Private", str(bad))
+        self.assertEqual(before, self.db.read_bytes())
+
+    async def test_sent_questions_require_one_strict_bounded_selector(self):
+        ids = [row["id"] for row in self.seed_sent_questions()]
+        first = ids[0]
+        async with self.client("editor", "--read-sent") as reader:
+            for args in (
+                {},
+                dict(message_id=first, message_ids=ids[1:]),
+                dict(message_id=None, message_ids=[first]),
+                dict(message_id=first, message_ids=None),
+                dict(message_ids=[first], role="reviewer"),
+                *(dict(message_ids=v) for v in (None, [], ids, [first, first], "[1]")),
+                *(dict(message_ids=[v]) for v in (None, 0, 2**63, True, 1.0, "1")),
+            ):
+                with self.subTest(args=args):
+                    bad = await reader.call_tool("sent_question", args)
+                    self.assertTrue(bad.isError)
+                    self.assertNotIn("messages", bad.structuredContent or {})
+                    self.assertNotIn("Private", str(bad))
+
+    async def test_sent_questions_reject_unverified_envelopes_without_text(self):
+        app = build(self.db, "desk", "editor", False, read_sent=True)
+        query = dict(message_ids=[2, 1])
+        a, b = dict(id=2, text="Private A"), dict(id=1, text="Private B")
+        for data in (
+            None,
+            a,
+            dict(messages=None),
+            dict(messages=[a, b], key="Private"),
+            dict(messages=[a]),
+            dict(messages=[b, a]),
+            dict(messages=[a, a]),
+            dict(messages=[a, b, b]),
+            dict(messages=[a, dict(b, id=True)]),
+            dict(messages=[a, dict(b, token="Private")]),
+            dict(messages=[a, dict(b, text="Private\nline")]),
+        ):
+            with (
+                self.subTest(data=data),
+                patch("mailbox_mcp._read_mailbox", return_value=data) as read,
+            ):
+                bad = await app.call_tool("sent_question", query)
+                read.assert_awaited_once()
+                self.assertTrue(bad.isError)
+                self.assertEqual(bad.structuredContent["code"], "lookup_unavailable")
+                self.assertNotIn("messages", bad.structuredContent)
+                self.assertNotIn("Private", str(bad))
+
     async def test_status_open_questions_page_by_original_after_it_closes(self):
         def send(role, key, recipients, parent=None):
             note = SimpleNamespace(room="desk", role=role, key=key, text="Private")
