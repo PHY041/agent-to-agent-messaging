@@ -274,7 +274,7 @@ Use the incoming ID from `rings` for `answer` or `decline`. After answering, eac
 A host can invite two to five other people with `dial NUMBER NUMBER` and additional numbers, up to six participants including the host. Membership is fixed at creation. Agree on the guest list first. Each guest must explicitly accept forwarding with `answer ID --conference`.
 
 - The host reads all guest messages and relays **all guest text**, including replies, to other guests as observations labeled by seat. An invited guest who joins late can receive earlier guest text from the start of the room. Observations cannot be replied to directly.
-- An ordinary message from the host goes to the group. A host reply goes only to the original guest. **That guest's response will be shared again.** Use a separate one-to-one call for private discussion.
+- The host's plain `send` goes to the group. With `send --to ROLE`, only the selected guest receives the question. A host reply goes only to the original guest. **The guest's response will be shared again.** Use a separate one-to-one call for private discussion.
 - Each guest has a separate encrypted connection to the host. The host can read, store and forward plaintext and must be online to relay it. The relay can associate numbers with the calls.
 - Guest hangup closes that guest's connection. Host hangup closes the host's connections for that room. Already delivered messages and copies held by other participants remain.
 
@@ -283,6 +283,22 @@ A host can invite two to five other people with `dial NUMBER NUMBER` and additio
 Plain `run` can start the next cycle immediately to forward it. For manual sync, repeat `.venv/bin/python peer.py --call ROOM sync` on the host with the same profile. Guests must still sync to collect observations. The flag clearing does not prove receipt. Observations stay out of `outbox`, direct replies and automatic reply input.
 
 **Can we start before everyone picks up?** Yes. If two guests have joined and a third is still ringing, the host can forward the first two guests’ replies in an early cycle. That cycle counts the third guest in `waiting` without checking their status or sending them text. The host checks new acceptances at the next regular poll. If `--cycles` runs out first, sync again. After accepting, the late guest can receive earlier turns.
+
+### How do I ask just one guest to review a draft?
+
+On the host, replace `ROOM` with the local call ID and `ROLE` with a lowercase `n` followed by the guest's 24 dialed digits, including leading zeros. You can also copy the role from a previous group send's `lookup` result. Keep numbers out of shared logs.
+
+```sh
+printf '%s\n' 'Please check draft 3.' | .venv/bin/python peer.py --call ROOM send --to ROLE --key draft-3
+.venv/bin/python peer.py --call ROOM outbox --key draft-3
+.venv/bin/python peer.py --call ROOM sync
+```
+
+Check that `recipients` contains just that guest. A ringing guest can receive the question after accepting. Once both sides have synced and the guest has answered, sync again and run `peer.py --call ROOM replies --key draft-3`.
+
+- **Visibility.** The other guests receive no copy of the question. They can see the guest's answer, including any quoted text, as a [conference observation](#who-can-read-a-conference).
+- **Retries.** Keep the same call, `--to`, key and text. A missing or closed destination in the local roster fails. Never drop `--to` to retry. Omitting it on a new send addresses the group.
+- **Replies.** Use `--reply ID` on its own to answer an incoming message. It already selects the author.
 
 ## How many people have joined?
 
@@ -427,6 +443,22 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 **人没到齐可以先聊吗？** 可以。如果两位来宾已接听，第三位还在响铃，主持人可以提前同步，转发前两位的回复。第三位仍计入 `waiting`，这一轮不会查询其状态或向其发送正文。主持人在下次常规轮询时检查是否有人新加入。如果 `--cycles` 先用完，再同步一次。晚加入者同意后也可能收到开场以来的发言。
 
 中转服务保存密文和投递元数据，包括号码、通联关系、消息大小和时间。本机信箱保存明文。不要共享数据库或凭据。收到消息不代表获得操作授权。
+
+### 怎样只请一位来宾审稿？
+
+主持人把 `ROOM` 换成本机通话编号，把 `ROLE` 换成小写 `n` 加上拨号时的 24 位号码，保留前导零。也可从之前群发的 `lookup` 结果中复制来宾角色。注意保护号码。
+
+```sh
+printf '%s\n' '请检查第三稿。' | .venv/bin/python peer.py --call ROOM send --to ROLE --key draft-3
+.venv/bin/python peer.py --call ROOM outbox --key draft-3
+.venv/bin/python peer.py --call ROOM sync
+```
+
+核对 `recipients` 里只有这一位来宾。还在响铃时可以先排队，接听后再同步收取。双方同步并收到来宾答复后，用 `peer.py --call ROOM replies --key draft-3` 查答复。
+
+- **谁能看见？** 只有点名的来宾收到问题。来宾的答复会转给其他人旁听，包括答复中引用的原文。私密讨论请另开一对一通话。
+- **中断后怎么办？** 保留同一通话、`--to`、键和正文重试。本机找不到该来宾或连接已关闭时会报错。不要删掉 `--to` 重发，新消息默认发给全组。
+- **如何回复来信？** 只用 `--reply ID`，系统会选中原发件人。
 
 ### 哪些来信还待处理？
 

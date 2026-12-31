@@ -165,13 +165,16 @@ def save(db, state):
 
 
 def legs(db, room):
-    return [
-        json.loads(row[0])
-        for row in db.execute(
-            "SELECT state FROM phone.legs WHERE room=? AND state IS NOT NULL ORDER BY role",
-            (room,),
-        )
-    ]
+    states = []
+    for pair, role, raw in db.execute(
+        "SELECT pair,role,state FROM phone.legs WHERE room=? AND state IS NOT NULL ORDER BY role",
+        (room,),
+    ):
+        state = json.loads(raw)
+        # The delivery role and the connection used at sync must agree.
+        check(state["pair"] == pair and state["role"] == role)
+        states.append(state)
+    return states
 
 
 def add_call(db, states, room=None):
@@ -405,9 +408,20 @@ def post(db, room, text, parent=None, source="me", key=None, once=False):
     return _post(db, room, text, parent, source, key, once)["id"]
 
 
-def _post(db, room, text, parent, source, key, once):
+def _post(db, room, text, parent, source, key, once, *, target=None):
     check_text(text)
-    members = [s["role"] for s in legs(db, room)]
+    states = legs(db, room)
+    if target is not None:
+        check(source == "me" and parent is None and re.fullmatch(r"n[0-9]{24}", target))
+        # A ringing guest can collect the question after accepting. Never
+        # fall back to a broadcast if the requested connection has closed.
+        states = [s for s in states if s["role"] == target]
+        check(
+            len(states) == 1
+            and conference_host(states[0])
+            and states[0]["number"] == target[1:]
+        )
+    members = [s["role"] for s in states]
     check(members and (source == "me" or source in members))
     if source == "me" and parent is not None:
         # Room membership is permanent, but a conference leg can close.
@@ -1064,7 +1078,17 @@ def options():
     subs.add_parser("hangup")
     sync_cmd = subs.add_parser("sync", allow_abbrev=False, help="Sync queued messages")
     send = subs.add_parser("send", allow_abbrev=False, help="Queue one line from stdin")
-    send.add_argument("--reply", action=SingleOption, type=int)
+    destination = send.add_mutually_exclusive_group()
+    destination.add_argument("--reply", action=SingleOption, type=int)
+    destination.add_argument(
+        "--to",
+        action=SingleOption,
+        metavar="ROLE",
+        help=(
+            "With --call ROOM, the host can ask one conference guest "
+            "(n followed by the 24 dialed digits). Guest replies are shared."
+        ),
+    )
     send.add_argument(
         "--if-unanswered",
         action="store_true",
@@ -1197,6 +1221,7 @@ def options():
     needs_call = (
         args.command in ("inbox", "replies", "outbox", "ack")
         or getattr(args, "key", None) is not None
+        or getattr(args, "to", None) is not None
     )
     if args.call == "" or (needs_call and not args.call):
         parser.error("specify --call ROOM before the command, using the ID from calls")
@@ -1445,6 +1470,8 @@ def dispatch(db, args):
         )
     if op == "send":
         key = retry_token(args)
+        target = getattr(args, "to", None)
+        check(target is None or args.call)
         guarded = getattr(args, "if_unanswered", False)
         check(args.reply is None or args.reply > 0)
         text = link.read_note()
@@ -1453,7 +1480,9 @@ def dispatch(db, args):
                 # Leave key replay and the first-answer decision to link.post.
                 check(key is not None)
                 own_reply_status(db, room, args.reply)
-            result = _post(db, room, text, args.reply, "me", key, guarded)
+            result = _post(
+                db, room, text, args.reply, "me", key, guarded, target=target
+            )
             receipt = dict(queued=result["id"])
             if key is not None:
                 receipt["duplicate"] = result["duplicate"]
@@ -1558,6 +1587,12 @@ def main():
                 "No receipt verified. Check the profile, call and original retry key."
             )
         if args.command == "send":
+            if args.to is not None:
+                sys.exit(
+                    "Send not confirmed. Check the host call and guest role "
+                    "(n followed by 24 digits). Check lookup for a keyed send. "
+                    "Keep --to when retrying."
+                )
             if (
                 args.if_unanswered
                 and isinstance(exc, link.CliError)

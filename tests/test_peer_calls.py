@@ -1169,6 +1169,46 @@ class CallTests(unittest.TestCase):
         [(later, _)] = peer.incoming(self.c, ORIGIN)
         return host, guest, later["id"]
 
+    def test_guest_target_waits_for_acceptance_and_shares_only_the_answer(self):
+        host, guest, pair = self.one_joined_one_ringing()
+        role = next(s["role"] for s in peer.legs(self.a, host) if s["pair"] == pair)
+        argv = ["peer.py", "--call", host, "send", "--to", role, "--key", "review"]
+        with (
+            patch("sys.argv", argv),
+            patch.object(link, "read_note", return_value="Check draft 3?"),
+        ):
+            args = peer.options()
+            mid = peer.dispatch(self.a, args)["queued"]
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 0)
+        self.assertEqual(peer.sync(self.b, guest)["received"], 0)
+        later = peer.answer(self.c, ORIGIN, pair, conference=True)
+        self.drop = ("send", "after")
+        self.assertEqual(peer.sync(self.a, host)["failed"], 1)
+        with patch.object(link, "read_note", return_value="Check draft 3?"):
+            self.assertEqual(
+                peer.dispatch(self.a, args), dict(queued=mid, duplicate=True)
+            )
+        peer.sync(self.a, host)
+        peer.sync(self.c, later)
+        [(local, text, parent)] = messages(self.c, later)
+        self.assertEqual((text, parent), ("Check draft 3?", None))
+        post(self.c, later, "Reviewed", local)
+        peer.sync(self.c, later)
+        peer.sync(self.a, host)
+        peer.sync(self.a, host)
+        peer.sync(self.b, guest)
+        self.assertEqual(messages(self.b, guest), [])
+        [view] = peer.history(self.b, guest)["observations"]
+        self.assertEqual(view["text"], "Reviewed")
+        with patch.object(peer, "respond") as respond:
+            self.assertEqual(peer.automate(self.b, guest, agent="test"), 0)
+            respond.assert_not_called()
+        self.assertEqual(
+            peer.outbox(self.a, host, mid=mid)["recipients"], {role: "answered"}
+        )
+        [_, (_, answer, parent)] = messages(self.a, host)
+        self.assertEqual((answer, parent), ("Reviewed", mid))
+
     def test_worker_uploads_to_joined_guest_while_another_is_ringing(self):
         host, guest, pair = self.one_joined_one_ringing()
         self.queue_notes(self.a, host, 31)
