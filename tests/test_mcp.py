@@ -1431,6 +1431,136 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("statuses", failure.structuredContent)
                 self.assertNotIn("private-detail", str(failure))
 
+    async def test_status_counts_each_recipient_once_in_one_snapshot(self):
+        app = build(self.db, "desk", "editor", False)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            note = SimpleNamespace(room="desk", role="editor", key="q", text="Private")
+            first = post(db, note, ["reviewer", "observer"])["id"]
+            note.key = "next"
+            second = post(db, note, ["reviewer"])["id"]
+        pending = dict(pending=1, acknowledged=0, answered=0)
+        single = await self.read_metadata(app, "status", message_id=first, counts=True)
+        self.assertEqual(
+            single, dict(id=first, total=2, counts=dict(pending, pending=2))
+        )
+        mailbox(self.db, "ack", "desk", str(first), "--as", "observer")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            note.role = "reviewer"
+            for key in ("answer", "followup"):
+                note.key = key
+                post(db, note, ["editor"], first)
+        batch = await self.read_metadata(
+            app, "status", message_ids=[second, first], counts=True
+        )
+        mixed = dict(pending=0, acknowledged=1, answered=1)
+        self.assertEqual(
+            batch,
+            {
+                "statuses": [
+                    dict(id=second, total=1, counts=pending),
+                    dict(id=first, total=2, counts=mixed),
+                ]
+            },
+        )
+
+    async def test_status_counts_batch_limits_and_order_over_stdio(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            ids = []
+            for n in range(101):
+                note = SimpleNamespace(
+                    room="desk", role="editor", key=str(n), text="Private"
+                )
+                ids.append(post(db, note, ["reviewer"])["id"])
+        async with self.client("editor") as reader:
+            order = ids[:100][::-1]
+            result = await reader.call_tool(
+                "status", dict(message_ids=order, counts=True)
+            )
+            self.assertFalse(result.isError)
+            rows = result.structuredContent["statuses"]
+            self.assertEqual([row["id"] for row in rows], order)
+            self.assertNotIn("reviewer", str(result.model_dump()))
+            for invalid in ([], ids, [ids[0], ids[0]], [True], ["1"]):
+                bad = await reader.call_tool(
+                    "status", dict(message_ids=invalid, counts=True)
+                )
+                self.assertTrue(bad.isError)
+                self.assertNotIn("statuses", bad.structuredContent or {})
+
+    async def test_status_counts_require_sender_for_the_entire_selection(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            note = SimpleNamespace(room="desk", role="editor", key="q", text="Private")
+            own = post(db, note, ["reviewer"])["id"]
+            note.role = "reviewer"
+            other = post(db, note, ["observer"])["id"]
+        app = build(self.db, "desk", "editor", False)
+        basic = await self.read_metadata(app, "status", message_id=other, counts=False)
+        self.assertEqual(basic, dict(id=other, recipients={"observer": "pending"}))
+        for request in (
+            dict(message_id=other),
+            dict(message_ids=[own, other]),
+            dict(message_ids=[own, 999]),
+        ):
+            bad = await app.call_tool("status", dict(request, counts=True))
+            self.assertTrue(bad.isError)
+            self.assertEqual(bad.structuredContent["code"], "lookup_unavailable")
+            self.assertNotIn("statuses", bad.structuredContent)
+        for request in (
+            dict(message_id=own, details=True),
+            dict(message_ids=[own], own_replies=True),
+            dict(sent_replies=True),
+        ):
+            with self.assertRaises(ToolError):
+                await app.call_tool("status", dict(request, counts=True))
+
+    async def test_status_counts_keep_key_misses_and_omit_reply_metadata(self):
+        question = SimpleNamespace(room="desk", role="editor", key="ask", text="Review")
+        answer = SimpleNamespace(room="desk", role="reviewer", key="secret", text="Yes")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            mid = post(db, question, ["reviewer"])["id"]
+            rid = post(db, answer, ["editor"], mid)["id"]
+        before = self.db.read_bytes()
+        expected = dict(
+            id=rid, total=1, counts=dict(pending=1, acknowledged=0, answered=0)
+        )
+        async with self.client("reviewer") as reader:
+            single = await reader.call_tool("status", dict(key="secret", counts=True))
+            self.assertEqual(single.structuredContent, expected)
+            self.assertEqual(json.loads(single.content[0].text), expected)
+            missing = await reader.call_tool("status", dict(key="ask", counts=True))
+            self.assertTrue(missing.isError)
+            self.assertEqual(missing.structuredContent, LOOKUP_NOT_FOUND)
+            query = dict(keys=["ask", "secret"], counts=True)
+            batch = await reader.call_tool("status", query)
+            rows = [dict(index=0, code="lookup_not_found"), dict(index=1, **expected)]
+            self.assertEqual(batch.structuredContent, dict(statuses=rows))
+            self.assertEqual(json.loads(batch.content[0].text), batch.structuredContent)
+            for invalid in ("true", 1, None):
+                bad = await reader.call_tool("status", dict(query, counts=invalid))
+                self.assertTrue(bad.isError)
+                self.assertNotIn("statuses", bad.structuredContent or {})
+        self.assertEqual(self.db.read_bytes(), before)
+
+    async def test_status_counts_reject_unverified_rows_without_partial_results(self):
+        app = build(self.db, "desk", "editor", False)
+        first = dict(id=1, recipients={"reviewer": "answered"})
+        second = dict(id=2, recipients={"observer": "pending"})
+        query = dict(message_ids=[1, 2], counts=True)
+        for rows in (
+            [second, first],
+            [first],
+            [first, dict(second, recipients={})],
+            [first, dict(second, recipients={"editor": "pending"})],
+            [first, dict(second, recipients={"observer": "other"})],
+            [first, dict(second, text="private-detail")],
+        ):
+            with patch("mailbox_mcp._read_mailbox", return_value=dict(statuses=rows)):
+                bad = await app.call_tool("status", query)
+                self.assertTrue(bad.isError)
+                self.assertEqual(bad.structuredContent["code"], "lookup_unavailable")
+                self.assertNotIn("statuses", bad.structuredContent)
+                self.assertNotIn("private-detail", str(bad))
+
     async def test_status_by_id_reads_one_fresh_snapshot_without_text_or_keys(self):
         def send(key, parent=None):
             role, peer = ("reviewer", "editor") if parent else ("editor", "reviewer")

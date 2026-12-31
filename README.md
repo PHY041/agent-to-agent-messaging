@@ -16,6 +16,8 @@ The host can run `peer.py --call ROOM guests` to [see who has joined](docs/peer.
 
 Use `outbox --id 12 --counts` with your local send ID to [see how many reviewers answered](docs/peer.md#how-many-reviewers-answered-this-question) without printing their numbers. Two replies from one reviewer count once.
 
+For several questions, the sender can call [MCP `status`](docs/adapters.md#how-many-reviewers-answered-each-question) with `{"message_ids":[2,1],"counts":true}`. One read returns a count for each question in order, without naming reviewers. Use up to 100 distinct IDs or retry keys.
+
 [Try a conference on one computer](docs/peer.md#try-a-conference-on-one-computer) with the peer dependencies and Node 22.16+. Run `python3 peer_demo.py` for a host and two guests, or add `--guests 5` for six participants. One guest joins late and catches up. No invitation or model required.
 
 Run `python3 peer.py calls --pending` to [find calls with pending messages](docs/peer.md#which-messages-still-need-attention) without printing text. Use `python3 peer.py --call ROOM inbox` for all pending messages or add `--connection open` to focus on senders whose connections are still open locally. [Read a guest’s answers](docs/peer.md#how-do-i-read-just-one-guests-answers) by ID or retry key. If you lost a reply ID, [check the receipt](docs/peer.md#how-do-i-recover-a-peer-reply-after-losing-the-send-result) before retrying.
