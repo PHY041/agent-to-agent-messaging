@@ -128,9 +128,11 @@ Use `.venv/bin/python peer.py --call ROOM run --cycles 3` to sync without automa
 
 On the receiving computer, try `run --cycles 2` after all 61 uploads. With the default settings, the worker can collect 60 envelopes and then the last one without waiting five seconds. A full sixth page from any one participant triggers the early poll. If there were exactly 60 envelopes, the next poll may be empty. It still counts toward `--cycles`.
 
-- Uploads can also start a cycle early when a new local upload is confirmed and more sends are queued or unconfirmed. Uploads, incoming mail and [conference forwarding](#who-can-read-a-conference) share the three-cycle limit. While an invitation is ringing, a full sixth page or pending forwarding can start a cycle early. Queued uploads alone cannot. Disconnects and failures still trigger a wait. Retry delays still apply.
+- After a new local upload is confirmed, the worker can start a cycle early if a connected participant still has uploads pending. Copies for a ringing guest stay queued until they join. Uploads, incoming mail and [conference forwarding](#who-can-read-a-conference) share the three-cycle limit. Disconnects and failures still trigger a wait. Retry delays still apply.
 - Setting `--max-batches` explicitly, even to 6, turns off early polling for incoming mail alone. Use `run --fixed-interval --interval 5` to wait between every cycle. The `--demo` and `--agent` modes always keep the delay.
 - In `sync` and `run` output, `sent` counts relay envelope submissions. `uploaded_messages` counts newly confirmed uploads of your own messages per recipient. Receipts, forwarded observations and concurrent duplicate confirmations do not increase that counter. Check [outbox](#did-my-message-leave-this-computer) for recipient confirmation.
+
+**Why is the queue still nonzero?** Send 31 messages to two guests when only one has joined. After uploading 30 copies, the host sees `outbox.queued` at 32 and `ready_uploads` at 1. The next cycle can send that last copy immediately. The other 31 stay queued and `ready_uploads` drops to 0. This field counts queued or unconfirmed uploads for participants who synced successfully on the last pass. Check `waiting` and `failed` before assuming everyone received a copy.
 
 To reproduce offline, run `.venv/bin/python -m unittest discover -s tests -p 'test_peer_calls.py' -k worker` with Node 22.16+ and the peer dependencies. The tests record requested waits to verify the schedule without depending on machine speed.
 
@@ -258,7 +260,9 @@ git clone https://github.com/PHY041/agent-to-agent-messaging.git && cd agent-to-
 
 上传完毕后，接收方运行 `run --cycles 2`。默认情况下，只要有一位成员的第六批也取满，下一轮就能立即开始，第 61 封无需再等 5 秒。如果刚好只有 60 封，下一轮可能查不到新信，仍会计入 `--cycles`。手动指定 `--max-batches`（包括 6）会关闭收件触发的提前轮询，上传仍可触发。
 
-收发和转发共用连续三轮的上限。有人待接听时，已加入来宾的第六批取满或仍有旁听记录待转发，都能触发提前同步。仅有上传积压时会等待。有人断开或同步失败时仍会等待，重试退避照常生效。要每轮都等，可用 `run --fixed-interval --interval 5`。`--demo` 和 `--agent` 保留轮询间隔。`uploaded_messages` 按收件人统计本轮新确认上传的本机消息，不计回执、旁听转发和并发重复确认。对方是否收到仍需查 `outbox`。
+收发和转发共用连续三轮的上限。有人待接听时，给已接听者的上传、满页补收和旁听转发仍可提前同步。有人断开或同步失败时仍会等待，重试退避照常生效。要每轮都等，可用 `run --fixed-interval --interval 5`。`--demo` 和 `--agent` 保留轮询间隔。`uploaded_messages` 按收件人统计本轮新确认上传的本机消息，不计回执、旁听转发和并发重复确认。对方是否收到仍需查 `outbox`。
+
+**为什么队列还没清空？** 给两位来宾发 31 封信，只有一位接听。主持人先上传 30 份，此时 `outbox.queued` 为 32，`ready_uploads` 为 1。下一轮可立即发完这一份。剩余 31 份留给未接听者，`ready_uploads` 降到 0。这个字段只统计最近一次同步成功的收件人仍待上传或上传未确认的份数。另请查看 `waiting` 和 `failed`，不能据此判断所有人都已收件。
 
 3. **可选试跑预设对话。** 在空的一对一房间里，双方运行 `.venv/bin/python peer.py run --demo`，接收方先启动，邀请方发起三问三答。默认每 5 秒同步一次，按 Ctrl+C 停止同步并保留会话。若已手动发过消息，演示不会自动开场。
 4. **按原信回复。** 先运行 `.venv/bin/python peer.py history` 查看本机消息编号。将下方的 `7` 换成要回复的来信编号。发新消息时去掉 `--reply 7`。发出后双方再次同步。

@@ -294,6 +294,7 @@ class CallTests(unittest.TestCase):
             ids = [peer.post(self.a, room, f"item {i}") for i in range(31)]
         first = peer.sync(self.a, room)
         self.assertEqual(first["sent"], 30)
+        self.assertEqual(first["ready_uploads"], 1)
         self.assertEqual(first["outbox"]["queued"], 1)
         self.assertEqual(first["outbox"]["awaiting_receipt"], 30)
         last = peer.outbox(self.a, room, mid=ids[-1])
@@ -915,13 +916,101 @@ class CallTests(unittest.TestCase):
         self.drop = ("pull", "before")
         self.assertEqual(self.run_uploads(host, 31, 2), ([32, 1], [(1, 5)]))
 
-    def test_worker_waits_while_a_guest_is_still_ringing(self):
+    def one_joined_one_ringing(self):
         peer.register(self.a, ORIGIN, self.issuer)
         guests = [peer.register(db, ORIGIN, self.issuer) for db in (self.b, self.c)]
         host = peer.dial(self.a, ORIGIN, guests)
         [(ring, _)] = peer.incoming(self.b, ORIGIN)
-        peer.answer(self.b, ORIGIN, ring["id"], conference=True)
-        self.assertEqual(self.run_uploads(host, 31, 2), ([32, 31], [(1, 5)]))
+        guest = peer.answer(self.b, ORIGIN, ring["id"], conference=True)
+        [(later, _)] = peer.incoming(self.c, ORIGIN)
+        return host, guest, later["id"]
+
+    def test_worker_uploads_to_joined_guest_while_another_is_ringing(self):
+        host, guest, pair = self.one_joined_one_ringing()
+        self.queue_notes(self.a, host, 31)
+        with patch.object(peer, "request", wraps=self.request) as request:
+            polls, pauses = self.run_worker(self.a, host, 2)
+        self.assertEqual(pauses, [])
+        self.assertEqual([p["uploaded_messages"] for p in polls], [30, 1])
+        self.assertEqual([p["outbox"]["queued"] for p in polls], [32, 31])
+        self.assertEqual([p["ready_uploads"] for p in polls], [1, 0])
+        self.assertEqual([p["waiting"] for p in polls], [1, 1])
+        self.assertEqual(
+            [
+                c.args[1]
+                for c in request.call_args_list
+                if c.args[3].get("pair") == pair
+            ],
+            ["status"],
+        )
+        self.assertEqual(peer.sync(self.b, guest)["received"], 31)
+        self.assertEqual(peer.sync(self.b, guest)["received"], 0)
+        later = peer.answer(self.c, ORIGIN, pair, conference=True)
+        resumed, pauses = self.run_worker(self.a, host, 2)
+        self.assertEqual(pauses, [])
+        self.assertEqual([p["ready_uploads"] for p in resumed], [1, 0])
+        self.assertEqual(peer.sync(self.c, later)["received"], 31)
+        self.assertEqual(peer.sync(self.c, later)["received"], 0)
+        self.assertEqual(messages(self.b, guest), messages(self.c, later))
+        self.assertEqual(peer.sync(self.a, host)["outbox"]["acknowledged"], 62)
+
+    def test_worker_waits_when_only_the_ringing_guest_has_queued_mail(self):
+        host, _, _ = self.one_joined_one_ringing()
+        self.assertEqual(self.run_uploads(host, 30, 2), ([30], [(1, 5)]))
+
+    def test_worker_resumes_unconfirmed_uploads_for_the_joined_guest(self):
+        host, guest, _ = self.one_joined_one_ringing()
+        self.queue_notes(self.a, host, 61)
+        # Each timeout leaves another batch prepared, with the first upload
+        # already stored at the relay. Only 40 envelopes fit the next pass.
+        for _ in range(2):
+            self.drop = ("send", "after")
+            self.assertEqual(peer.sync(self.a, host)["failed"], 1)
+        polls, pauses = self.run_worker(self.a, host, 2)
+        self.assertEqual(pauses, [])
+        self.assertEqual([p["outbox"]["queued"] for p in polls], [61, 61])
+        self.assertEqual([p["outbox"]["upload_unconfirmed"] for p in polls], [21, 0])
+        self.assertEqual([p["ready_uploads"] for p in polls], [21, 0])
+        self.assertEqual(peer.sync(self.b, guest)["received"], 60)
+        self.assertEqual(peer.sync(self.b, guest)["received"], 1)
+        self.assertEqual(peer.sync(self.b, guest)["received"], 0)
+        self.assertEqual(
+            [m[1] for m in messages(self.b, guest)], [f"note {i}" for i in range(61)]
+        )
+
+    def test_worker_stops_early_uploads_after_draining_the_joined_guest(self):
+        host, _, _ = self.one_joined_one_ringing()
+        self.assertEqual(self.run_uploads(host, 31, 3), ([32, 31], [(2, 5)]))
+
+    def test_worker_caps_uploads_while_ringing_and_keeps_the_fixed_interval(self):
+        host, _, _ = self.one_joined_one_ringing()
+        self.assertEqual(self.run_uploads(host, 91, 4), ([152, 122, 92, 91], [(3, 5)]))
+        self.assertEqual(
+            self.run_uploads(host, 31, 2, "--fixed-interval"), ([123, 122], [(1, 5)])
+        )
+
+    def test_worker_retries_rate_limited_upload_while_ringing(self):
+        host, guest, _ = self.one_joined_one_ringing()
+        self.queue_notes(self.a, host, 31)
+        sends = 0
+
+        def limit(origin, op, token, data):
+            nonlocal sends
+            if op == "send":
+                sends += 1
+                if sends == 31:
+                    raise peer.Refused(429)
+            return self.request(origin, op, token, data)
+
+        with patch.object(peer, "request", limit):
+            polls, pauses = self.run_worker(self.a, host, 3)
+        self.assertEqual(pauses, [(2, 5)])
+        self.assertEqual([p["failed"] for p in polls], [0, 1, 0])
+        self.assertEqual(polls[1]["outbox"]["upload_unconfirmed"], 1)
+        self.assertEqual(polls[1]["ready_uploads"], 0)
+        self.assertEqual(polls[-1]["outbox"]["queued"], 31)
+        self.assertEqual(peer.sync(self.b, guest)["received"], 31)
+        self.assertEqual(peer.sync(self.b, guest)["received"], 0)
 
     def conference_with_ringing_guest(self, backlog=0):
         late = self.phone("late")
