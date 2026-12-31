@@ -1067,6 +1067,15 @@ def options():
         ),
     )
     subs.add_parser(
+        "guests",
+        help="List guest roles (includes numbers) and saved pairing states as host",
+        description=(
+            "Use --call ROOM before guests on the conference host. Read the "
+            "last local snapshot without syncing. Roles contain phone numbers. "
+            "Joined means paired, even if a guest is offline."
+        ),
+    )
+    subs.add_parser(
         "history",
         help="Read saved messages, replies and delivery states",
         description=(
@@ -1086,7 +1095,7 @@ def options():
         metavar="ROLE",
         help=(
             "With --call ROOM, the host can ask one conference guest "
-            "(n followed by the 24 dialed digits). Guest replies are shared."
+            "(copy a role from guests). Guest replies are shared."
         ),
     )
     send.add_argument(
@@ -1219,7 +1228,7 @@ def options():
     if args.home is None:
         args.home = Path.home() / ".agent-mail" / "peer"
     needs_call = (
-        args.command in ("inbox", "replies", "outbox", "ack")
+        args.command in ("inbox", "replies", "outbox", "ack", "guests")
         or getattr(args, "key", None) is not None
         or getattr(args, "to", None) is not None
     )
@@ -1248,6 +1257,44 @@ def select_room(db, args):
     return rooms[0][0]
 
 
+def pairing_state(state):
+    # A guest can already have keys while acceptance is still unconfirmed.
+    if "create" in state or "dial" in state or "pending" in state:
+        return "unconfirmed"
+    return "joined" if state["ready"] else "waiting"
+
+
+def guest_list(db, room):
+    """Show usable roles only to the host of an open conference."""
+    # Closed legs no longer have state, but still belong to the fixed roster.
+    roles = json.loads(
+        db.execute("SELECT roles FROM rooms WHERE name=?", (room,)).fetchone()[0]
+    )
+    guests = [
+        role
+        for (role,) in db.execute("SELECT role FROM phone.legs WHERE room=?", (room,))
+    ]
+    check(
+        isinstance(roles, list)
+        and 2 <= len(guests) <= 5
+        and all(re.fullmatch(r"n[0-9]{24}", role) for role in guests)
+        and sorted(roles) == sorted(["me", *guests])
+    )
+    rows = []
+    for state in legs(db, room):
+        check(
+            state["side"] == "owner"
+            and state["conference"] is True
+            and state["number"] == state["role"][1:]
+            and type(state["ready"]) is bool
+            and "create" not in state
+            and "pending" not in state
+        )
+        rows.append(dict(role=state["role"], state=pairing_state(state)))
+    check(rows)
+    return dict(call=room, guests=rows)
+
+
 def call_summary(room, rows):
     """Summarize one local snapshot, including seats whose keys were erased."""
     participants = active = connected = unconfirmed = 0
@@ -1264,10 +1311,10 @@ def call_summary(room, rows):
                 conference_guest = True
         if "create" in state:
             unsent_invite = True
-        # A guest can already have keys while acceptance is still unconfirmed.
-        if "create" in state or "dial" in state or "pending" in state:
+        status = pairing_state(state)
+        if status == "unconfirmed":
             unconfirmed += 1
-        elif state["ready"]:
+        elif status == "joined":
             connected += 1
 
     # A conference guest knows only the host. Never infer the size of the
@@ -1390,6 +1437,9 @@ def dispatch(db, args):
         decline(db, origin, args.id)
         return dict(declined=True)
     room = select_room(db, args)
+    if op == "guests":
+        check(args.call)
+        return guest_list(db, room)
     if op == "history":
         # Both files must know the call. Closed connections still qualify.
         check(
@@ -1516,7 +1566,10 @@ def main():
         if args.command == "calls" and empty_profile(args.home):
             print("[]")
             return
-        if args.command in ("lookup", "inbox", "replies", "outbox", "calls", "history"):
+        read_phone = args.command in ("outbox", "calls", "history", "guests") or (
+            args.command == "inbox" and args.connection is not None
+        )
+        if read_phone or args.command in ("lookup", "inbox", "replies"):
             check_home(args.home)
             database = link.read_snapshot(args.home / "mail.db")
         elif args.command == "ack":
@@ -1526,9 +1579,7 @@ def main():
         else:
             database = closing(store(args.home))
         with database as db:
-            if args.command in ("outbox", "calls", "history") or (
-                args.command == "inbox" and args.connection is not None
-            ):
+            if read_phone:
                 phone = (args.home / "phone.db").absolute()
                 check(not phone.is_symlink() and phone.is_file())
                 db.execute("ATTACH DATABASE ? AS phone", (phone.as_uri() + "?mode=ro",))
@@ -1560,6 +1611,11 @@ def main():
             sys.exit(
                 "Cannot read history. Check both database files and use --call ROOM "
                 "before history with a local ID from calls."
+            )
+        if args.command == "guests":
+            sys.exit(
+                "Cannot list guests. Use an open conference on the host "
+                "and check both local databases."
             )
         if args.command == "calls":
             sys.exit(

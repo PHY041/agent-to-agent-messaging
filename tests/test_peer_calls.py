@@ -1169,6 +1169,45 @@ class CallTests(unittest.TestCase):
         [(later, _)] = peer.incoming(self.c, ORIGIN)
         return host, guest, later["id"]
 
+    def test_guest_list_finds_a_recipient_before_the_first_send(self):
+        peer.register(self.a, ORIGIN, self.issuer)
+        numbers = [peer.register(db, ORIGIN, self.issuer) for db in (self.b, self.c)]
+        self.drop = ("dial", "after")
+        host = peer.dial(self.a, ORIGIN, numbers)
+        args = Namespace(command="guests", origin=ORIGIN, call=host)
+
+        def guests():
+            with patch.object(
+                peer, "request", side_effect=AssertionError("relay access")
+            ):
+                result = peer.dispatch(self.a, args)
+            return {row["role"]: row["state"] for row in result["guests"]}
+
+        first, second = ["n" + number for number in numbers]
+        self.assertEqual(guests(), {first: "unconfirmed", second: "waiting"})
+        [(ring, _)] = peer.incoming(self.c, ORIGIN)
+        guest = peer.answer(self.c, ORIGIN, ring["id"], conference=True)
+        self.assertEqual(guests()[second], "waiting")
+        peer.sync(self.a, host)
+        self.a.close()
+        self.a = self.phone("a")
+        roster = guests()
+        self.assertEqual(roster, {first: "waiting", second: "joined"})
+        [role] = [role for role, state in roster.items() if state == "joined"]
+        send = Namespace(command="send", origin=ORIGIN, call=host, reply=None, to=role)
+        with patch.object(link, "read_note", return_value="Review?"):
+            peer.dispatch(self.a, send)
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 1)
+        peer.sync(self.c, guest)
+        self.assertEqual(messages(self.c, guest), [(1, "Review?", None)])
+        peer.hangup(self.c, guest)
+        peer.sync(self.a, host)
+        self.assertEqual(guests(), {first: "waiting"})
+        with patch.object(link, "read_note", return_value="Again?"):
+            with self.assertRaises(ValueError):
+                peer.dispatch(self.a, send)
+        self.assertEqual(len(messages(self.a, host)), 1)
+
     def test_guest_target_waits_for_acceptance_and_shares_only_the_answer(self):
         host, guest, pair = self.one_joined_one_ringing()
         role = next(s["role"] for s in peer.legs(self.a, host) if s["pair"] == pair)

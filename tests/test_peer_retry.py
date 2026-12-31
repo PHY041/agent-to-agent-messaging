@@ -98,6 +98,74 @@ class PeerRetryTests(unittest.TestCase):
             ready=ready,
         )
 
+    def test_guest_list_shows_only_open_roles_in_one_committed_call(self):
+        peer.disable(self.db, peer.legs(self.db, self.room)[0])
+        joined = self.dialed_leg(1)
+        waiting = self.dialed_leg(2, ready=False)
+        dialing = dict(self.dialed_leg(3, ready=False), dial={"box": "private"})
+        room = peer.add_call(self.db, [dialing, waiting, joined])
+        peer.add_call(self.db, [self.dialed_leg(4), self.dialed_leg(5)])
+        read = ("--call", room, "guests")
+        guests = [
+            dict(role=joined["role"], state="joined"),
+            dict(role=waiting["role"], state="waiting"),
+            dict(role=dialing["role"], state="unconfirmed"),
+        ]
+        with peer.transaction(self.db):
+            peer.disable(self.db, joined)
+            self.assertEqual(self.cli(*read), dict(call=room, guests=guests))
+        self.assertEqual(self.cli(*read), dict(call=room, guests=guests[1:]))
+        calls = json.dumps(self.cli("calls"))
+        for leg in (joined, waiting, dialing):
+            self.assertNotIn(leg["number"], calls)
+        self.assertNotIn("private", calls)
+
+    def test_guest_list_requires_an_explicit_open_host_conference(self):
+        peer.disable(self.db, peer.legs(self.db, self.room)[0])
+        legs = [self.dialed_leg(1), self.dialed_leg(2)]
+        room = peer.add_call(self.db, legs)
+        self.cli("guests", reject=True)
+        for leg in legs:
+            peer.disable(self.db, leg)
+        self.cli("--call", room, "guests", reject=True)
+        for leg in (
+            self.dialed_leg(3, side="guest"),
+            self.dialed_leg(4, conference=False),
+        ):
+            other = peer.add_call(self.db, [leg])
+            error = self.cli("--call", other, "guests", reject=True)
+            self.assertNotIn(leg["number"], error)
+
+    def test_guest_list_rejects_mismatched_routes_without_partial_output(self):
+        first, second = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [first, second])
+        read = ("--call", room, "guests")
+        peer.save(self.db, dict(second, number=first["number"], token="test-token"))
+        error = self.cli(*read, reject=True)
+        for value in (first["number"], second["number"], second["pair"], "test-token"):
+            self.assertNotIn(value, error)
+        peer.save(self.db, second)
+        roles = ["me", first["role"], self.dialed_leg(3)["role"]]
+        self.db.execute(
+            "UPDATE rooms SET roles=? WHERE name=?", (json.dumps(roles), room)
+        )
+        self.cli(*read, reject=True)
+
+    def test_guest_list_never_initializes_a_missing_or_partial_profile(self):
+        room = peer.add_call(self.db, [self.dialed_leg(1), self.dialed_leg(2)])
+        read = ("--call", room, "guests")
+        missing = self.home / "missing"
+        self.cli(*read, profile=missing, reject=True)
+        self.assertFalse(missing.exists())
+        for name in ("mail.db", "phone.db"):
+            profile = self.home / ("only-" + name)
+            profile.mkdir(mode=0o700)
+            raw = (self.home / name).read_bytes()
+            (profile / name).write_bytes(raw)
+            self.cli(*read, profile=profile, reject=True)
+            self.assertEqual(list(profile.iterdir()), [profile / name])
+            self.assertEqual((profile / name).read_bytes(), raw)
+
     def test_guest_target_retry_preserves_one_recipient_while_ringing(self):
         first, second = self.dialed_leg(1), self.dialed_leg(2, ready=False)
         room = peer.add_call(self.db, [first, second])
