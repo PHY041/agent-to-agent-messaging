@@ -14,7 +14,7 @@ The [background worker](docs/peer.md#how-quickly-can-the-worker-upload-a-backlog
 
 [Try a conference on one computer](docs/peer.md#try-a-conference-on-one-computer) with the peer dependencies and Node 22.16+. Run `python3 peer_demo.py` for a host and two guests, or add `--guests 5` for six participants. One guest joins late and catches up. No invitation or model required.
 
-Lost a peer reply ID after a restart? Use [a call-scoped retry key and local receipt lookup](docs/peer.md#how-do-i-recover-a-peer-reply-after-losing-the-send-result) to avoid queuing another copy. In a group call, [read one guest’s direct answers](docs/peer.md#how-do-i-read-just-one-guests-answers) by message ID or retry key.
+Picking up a call after a restart? Run `python3 peer.py --call ROOM inbox` to [see pending questions and replies](docs/peer.md#which-messages-still-need-attention). To follow one message, [read a guest’s direct answers](docs/peer.md#how-do-i-read-just-one-guests-answers) by ID or retry key. If you lost a reply ID, [look up the receipt](docs/peer.md#how-do-i-recover-a-peer-reply-after-losing-the-send-result) before retrying.
 
 ## What if three reviewers lose their confirmations?
 

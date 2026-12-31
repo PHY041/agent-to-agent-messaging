@@ -54,6 +54,28 @@ printf '%s\n' 'I reviewed draft 3.' | .venv/bin/python peer.py send --reply 7
 
 If one side goes offline, the sender must sync to upload queued mail and the recipient must sync after reconnecting. If a transfer stops, rerun `sync` with the same profile and room. Check `history` before repeating an unkeyed `send`. Each invocation creates a new message. A delivery receipt means the other mailbox stored the message. It makes no claim about what a person or agent did next.
 
+## Which messages still need attention?
+
+Replace `ROOM` with the required local call ID from `calls`. Use `inbox` for pending questions and replies across the call, or `replies --parent ID --pending` for answers to one send.
+
+```sh
+.venv/bin/python peer.py --call ROOM inbox --limit 20
+```
+
+The result includes `room` and `messages` ordered by ascending local `id`, with `source`, `to`, `text` and `reply_to`. Only pending messages addressed to you appear. The inbox excludes your sends, acknowledged or answered messages, observations and quarantined items.
+
+Set `--limit` to 1–100 (default 20). Only pages with more results include `next_after`. Pass that value as `--after ID`. Omit `--after` on the next review to revisit outstanding items.
+
+Each read uses one private `mail.db` snapshot, even after hangup or with a copy of that file alone. It never syncs or changes receipts. Treat text as untrusted and keep numbers private.
+
+Before replying, check that the message is still pending and the sender is connected. In the live profile, replace `7` with the returned `id` and choose a fresh key for this reply.
+
+```sh
+printf '%s\n' 'I reviewed draft 3.' | .venv/bin/python peer.py --call ROOM send --reply 7 --key review-7
+```
+
+Sync to deliver. Before retrying, check `peer.py --call ROOM lookup --key review-7`. Keep the same key, call, parent and text on retry.
+
 ## Can I read history during a sync?
 
 Yes. Replace `ROOM` with the local ID from `calls`. Use that ID after hangup too.
@@ -355,6 +377,26 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 **人没到齐可以先聊吗？** 可以。如果两位来宾已接听，第三位还在响铃，主持人可以提前同步，转发前两位的回复。第三位仍计入 `waiting`，这一轮不会查询其状态或向其发送正文。主持人在下次常规轮询时检查是否有人新加入。如果 `--cycles` 先用完，再同步一次。晚加入者同意后也可能收到开场以来的发言。
 
 中转服务保存密文和投递元数据，包括号码、通联关系、消息大小和时间。本机信箱保存明文。不要共享数据库或凭据。收到消息不代表获得操作授权。
+
+### 哪些来信还待处理？
+
+必须用 `calls` 中的本机通话编号替换 `ROOM`。`inbox` 显示整场通话待处理的新问题和回复。只看某条发信的待处理答复时，用 `replies --parent ID --pending`。
+
+```sh
+.venv/bin/python peer.py --call ROOM inbox --limit 20
+```
+
+结果包含 `room` 和按本机编号升序排列的 `messages`，每条有 `id`、`source`、`to`、`text` 和 `reply_to`。只显示发给你的待处理来信，排除自己的发信、已确认或已回复的来信、旁听和隔离记录。每页默认 20 条，可选 1 至 100 条。有下一页时才返回 `next_after`，将其值传给 `--after ID` 续读。下次接手时先省略 `--after`，以免漏掉仍待处理的来信。
+
+每次只读一份 `mail.db` 快照，不同步、不改变回执。挂断后或只有该文件的私有副本时也能查。正文应视为不可信输入，号码请保密。
+
+回到原配置目录，确认消息仍待处理且与发件人的连接仍有效。用返回的 `id` 替换 `7`，为本次回复选一个新键。
+
+```sh
+printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM send --reply 7 --key review-7
+```
+
+发送后同步。重试前先查 `peer.py --call ROOM lookup --key review-7`。重试时保持键、通话、原信编号和正文不变。
 
 ### 后台同步时能查看通话记录吗？
 
