@@ -488,6 +488,75 @@ class PeerRetryTests(unittest.TestCase):
         )
         self.assertEqual(peer.legs(self.db, self.room), [])
 
+    def test_outbox_counts_distinct_responders_per_question(self):
+        legs = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, legs)
+        call = ("--call", room)
+        a, b = legs[0]["role"], legs[1]["role"]
+        send = (*call, "send", "--to", a, b)
+        first = self.cli(*send, "--key", "first")["queued"]
+        second = self.cli(*send, "--key", "second")["queued"]
+        with peer.transaction(self.db):
+            for mid, role in ((first, a), (first, a), (second, a), (second, b)):
+                peer.post(self.db, room, "ok", mid, source=role)
+        self.assertEqual(self.cli(*call, "outbox")["answered"], 3)
+        read = (*call, "outbox", "--counts")
+        counts = dict(
+            queued=1,
+            upload_unconfirmed=0,
+            awaiting_receipt=0,
+            acknowledged=0,
+            answered=1,
+            closed_unconfirmed=0,
+        )
+        expected = dict(id=first, total=2, counts=counts)
+        self.assertEqual(self.cli(*read, "--key", "first"), expected)
+        self.assertEqual(self.cli(*read, "--id", str(first)), expected)
+        self.assertEqual(
+            self.cli(*read, "--key", "second"),
+            dict(id=second, total=2, counts=dict(counts, queued=0, answered=2)),
+        )
+
+    def test_outbox_counts_keep_closed_recipients_without_listing_roles(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        call = ("--call", room)
+        key = ("--key", "private")
+        mid = self.cli(*call, "send", *key)["queued"]
+        self.cli(*self.call, "send", *key)
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "done", mid, source=a["role"])
+            peer.disable(self.db, a)
+            peer.disable(self.db, b)
+        read = (*call, "outbox", *key, "--counts")
+        stores = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [path.read_bytes() for path in stores]
+        result = self.invoke(*read, text="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        counts = self.cli(*call, "outbox")
+        self.assertEqual((counts["answered"], counts["closed_unconfirmed"]), (1, 1))
+        self.assertEqual(
+            json.loads(result.stdout), dict(id=mid, total=2, counts=counts)
+        )
+        self.assertEqual([path.read_bytes() for path in stores], before)
+
+    def test_outbox_counts_require_one_send_in_this_call(self):
+        mid = str(self.cli(*self.call, "send", "--key", "mine")["queued"])
+        with peer.transaction(self.db):
+            incoming = peer.post(self.db, self.room, "question", source="friend")
+        read = ("outbox", "--counts")
+        self.cli("--call", self.new_call(), *read, "--id", mid, reject=True)
+        for args in (
+            (),
+            ("--reply-to", str(incoming)),
+            ("--id", str(incoming)),
+            ("--key", "missing"),
+            ("--id", mid, "--key", "mine"),
+        ):
+            with self.subTest(args=args):
+                self.cli(*self.call, *read, *args, reject=True)
+
     def test_reply_stages_after_another_agent_answered_a_nested_message(self):
         with peer.transaction(self.db):
             original = peer.post(self.db, self.room, "review?")
@@ -628,6 +697,7 @@ class PeerRetryTests(unittest.TestCase):
             (leg["pair"], peer.wire.new_id(), mid),
         )
         self.cli(*self.call, "outbox", "--key", "check", reject=True)
+        self.cli(*self.call, "outbox", "--key", "check", "--counts", reject=True)
         self.db.execute("DELETE FROM phone.legs WHERE room=?", (self.room,))
         self.cli(*self.call, "outbox", reject=True)
 
