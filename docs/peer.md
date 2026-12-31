@@ -85,6 +85,19 @@ Set `--limit` to 1–100 (default 20). If there are more results, pass `next_aft
 
 Plain `inbox` works with a private copy of `mail.db` alone. Both filters require `mail.db` and `phone.db`. Each read uses one local snapshot without syncing or changing receipts. The output includes untrusted text and may show phone numbers. Keep it private.
 
+### How do I clear a reminder without replying?
+
+After reviewing a message, use its local `id` from `inbox` or `replies`, even after hangup. For example, if you reviewed 7 and 12 and want to keep 9 pending, run
+
+```sh
+.venv/bin/python peer.py --call ROOM ack 7 12
+.venv/bin/python peer.py --call ROOM inbox
+```
+
+Supply 1–100 distinct incoming IDs from the same call. A single invalid ID leaves the whole batch unchanged. If you lose the result, repeat the command in the same profile. The `receipts` array follows input order. Each status is `acknowledged` or, if you already replied, `answered`.
+
+`ack` updates only this copy of `mail.db`. It preserves history and sends nothing to the caller. The automatic responder skips a message if you acknowledge it before it queues a reply. A reply already queued stays queued. You can still reply manually while the connection is open.
+
 ## What if two agents pick up the same message?
 
 Reading the inbox leaves the message available to both agents. If they share a local profile, have both use `--if-unanswered`. Each needs the same local call and incoming message ID, plus a distinct nonsecret retry key. In the live profile, check that the sender is still connected and replace `7` with the message’s `id`.
@@ -445,6 +458,19 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 每页默认 20 条，`--limit` 可选 1 至 100 条。有下一页时，用相同筛选条件并将 `next_after` 的值传给 `--after ID` 续读。切换筛选条件或重新查收时，省略 `--after`。
 
 不加筛选的 `inbox` 只需 `mail.db` 的私有副本。按连接筛选时需要 `mail.db` 和 `phone.db` 两个文件。每次查询只读一份本机快照，不同步、不改变回执。输出含不可信正文，可能显示电话号码，请保密。
+
+### 看完来信，怎样只签收、不回复？
+
+用 `inbox` 或 `replies` 里来信自己的本机 `id`，挂断后也能签收。假设你看完了第 7、12 条，想把第 9 条留给下一位助手，可以运行
+
+```sh
+.venv/bin/python peer.py --call ROOM ack 7 12
+.venv/bin/python peer.py --call ROOM inbox
+```
+
+一次可选同一通话的 1 至 100 个不同来信编号。只要一个编号无效，整批都不改。丢失结果时，在同一配置目录原样重试。`receipts` 按输入顺序返回，已签收的显示 `acknowledged`，已回复的保留 `answered`。
+
+`ack` 只更新当前这份 `mail.db`，保留历史，不向对方发消息。在自动回复排队前签收，助手会跳过这次回复。已经排队的回复仍会发送。连接尚未关闭时，你仍可手动答复。
 
 ### 两个助手同时接手同一封来信怎么办？
 

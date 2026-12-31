@@ -190,6 +190,42 @@ class CallTests(unittest.TestCase):
         self.assertEqual(link.recipients(self.a, right), {"me": "answered"})
         self.assertEqual(messages(self.a, room)[-1][2], right)
 
+    def test_ack_during_automatic_reply_leaves_a_manual_reply_possible(self):
+        room, guest = self.connect()
+        original = post(self.a, room, "Review?")
+        peer.sync(self.a, room)
+        peer.sync(self.b, guest)
+        [(mid, _, _)] = messages(self.b, guest)
+        # Drain the automatic transport receipt before testing local review.
+        self.assertEqual(peer.sync(self.a, room)["received"], 1)
+        self.assertEqual(link.recipients(self.b, mid), {"me": "pending"})
+
+        def acknowledge(_, turns):
+            self.assertEqual(turns[-1]["text"], "Review?")
+            argv = ["peer.py", "--home", str(self.root / "b"), "--call", guest]
+            with (
+                patch("sys.argv", [*argv, "ack", str(mid)]),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                peer.main()
+            self.assertEqual(
+                json.loads(output.getvalue()),
+                dict(receipts=[dict(id=mid, role="me", status="acknowledged")]),
+            )
+            return "Automatic"
+
+        with patch.object(peer, "respond", side_effect=acknowledge) as responder:
+            self.assertEqual(peer.automate(self.b, guest, agent="test"), 0)
+            self.assertEqual(peer.automate(self.b, guest, agent="test"), 0)
+            responder.assert_called_once()
+        self.assertEqual(peer.sync(self.b, guest)["sent"], 0)
+        self.assertEqual(peer.sync(self.a, room)["received"], 0)
+        post(self.b, guest, "Manual", mid)
+        peer.sync(self.b, guest)
+        peer.sync(self.a, room)
+        [_, (_, text, parent)] = messages(self.a, room)
+        self.assertEqual((text, parent), ("Manual", original))
+
     def test_offline_delivery_and_reply_mapping_across_local_ids(self):
         # Advance only A's local sequence. An ID copied across the relay would
         # now attach the first reply to an unrelated room.
