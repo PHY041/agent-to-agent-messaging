@@ -1033,14 +1033,23 @@ def options():
         "--conference", action="store_true", help="Allow host to relay your turns"
     )
     subs.add_parser("decline").add_argument("id")
-    subs.add_parser(
+    calls = subs.add_parser(
         "calls",
+        allow_abbrev=False,
         help="List local calls and saved seat counts",
         description=(
             "Read local state without polling. The participants field counts remote "
             "links. Both roster.seats and roster.joined include you. Joined means "
             "paired, even if a peer is offline. Conference guests and closed calls "
             "have no roster. Sync an active call first to refresh it."
+        ),
+    )
+    calls.add_argument(
+        "--pending",
+        action="store_true",
+        help=(
+            "List only calls with pending direct messages, oldest first. "
+            "Counts include messages from closed connections. No message text."
         ),
     )
     subs.add_parser(
@@ -1171,6 +1180,8 @@ def options():
     )
     if args.call == "" or (needs_call and not args.call):
         parser.error("specify --call ROOM before the command, using the ID from calls")
+    if args.command == "calls" and args.pending and args.call:
+        parser.error("omit --call for calls --pending or use --call ROOM inbox")
     if args.command == "send" and args.if_unanswered:
         if (
             not RETRY_KEY.fullmatch(args.key or "")
@@ -1236,9 +1247,49 @@ def call_summary(room, rows):
     )
 
 
+def pending_calls(db):
+    """Count pending inbox items per sender without fetching text or leg state."""
+    rows = db.execute(
+        """SELECT m.room, r.roles, l.role, l.state IS NULL,
+                  count(*), count(m.reply_to), count(sent.message),
+                  max(m.id IN (SELECT reply_to FROM messages
+                               WHERE source='me' AND reply_to IS NOT NULL))
+           FROM deliveries d JOIN messages m ON m.id=d.message
+           LEFT JOIN rooms r ON r.name=m.room
+           LEFT JOIN phone.legs l ON l.room=m.room AND l.role=m.source
+           LEFT JOIN messages p ON p.id=m.reply_to AND p.room=m.room
+               AND p.source='me' AND p.id>0 AND p.id<m.id
+           LEFT JOIN deliveries sent ON sent.message=p.id AND sent.role=m.source
+               AND sent.status='answered'
+           WHERE d.role='me' AND d.status='pending' AND m.source!='me' AND m.id>0
+           GROUP BY m.room, m.source ORDER BY min(m.id)"""
+    )
+    # The first sender encountered for each room has its oldest pending item.
+    calls = {}
+    for room, raw, author, closed, total, replies, parents, answered in rows:
+        roles = json.loads(raw)
+        check(isinstance(roles, list) and "me" in roles and author and author in roles)
+        # As in inbox, each reply needs a matching parent receipt. A pending
+        # message cannot already have a reply from this profile.
+        check(parents == replies and not answered)
+        if room not in calls:
+            calls[room] = dict(
+                call=room, pending=0, originals=0, replies=0, from_closed=0
+            )
+        entry = calls[room]
+        entry["pending"] += total
+        entry["originals"] += total - replies
+        entry["replies"] += replies
+        if closed:
+            entry["from_closed"] += total
+    return list(calls.values())
+
+
 def dispatch(db, args):
     op, origin = args.command, args.origin
     if op == "calls":
+        if getattr(args, "pending", False):
+            return pending_calls(db)
         rows = db.execute("SELECT room,state FROM phone.legs ORDER BY room,role")
         return [
             call_summary(room, group)

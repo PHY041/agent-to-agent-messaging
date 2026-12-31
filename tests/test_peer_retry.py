@@ -747,6 +747,123 @@ class PeerRetryTests(unittest.TestCase):
             expected = peer.link.recipients(self.db, row["id"])
             self.assertEqual(list(row["delivery"].items()), list(expected.items()))
 
+    def test_pending_calls_order_changes_when_the_oldest_message_is_handled(self):
+        other = self.new_call()
+        with peer.transaction(self.db):
+            first = peer.post(self.db, self.room, "first", source="friend")
+            sent = peer.post(self.db, other, "question")
+            peer.post(self.db, other, "reply", sent, "friend")
+            later = peer.post(self.db, self.room, "later", source="friend")
+        read = ("calls", "--pending")
+        one = dict(call=self.room, pending=2, originals=2, replies=0, from_closed=0)
+        two = dict(call=other, pending=1, originals=0, replies=1, from_closed=0)
+        self.assertEqual(self.cli(*read), [one, two])
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "done", first)
+        self.assertEqual(self.cli(*read), [two, dict(one, pending=1, originals=1)])
+        with peer.transaction(self.db):
+            peer.link.handle(
+                self.db, Namespace(action="ack", id=later, room=self.room, role="me")
+            )
+        self.assertEqual(self.cli(*read), [two])
+
+    def test_pending_calls_count_closed_senders_in_one_committed_snapshot(self):
+        room = peer.add_call(
+            self.db, [dict(pair=peer.wire.new_id(), role=r) for r in ("left", "right")]
+        )
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "one", source="left")
+            peer.post(self.db, room, "two", source="right")
+        read = ("calls", "--pending")
+        row = dict(call=room, pending=2, originals=2, replies=0, from_closed=0)
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "three", source="left")
+            peer.disable(
+                self.db,
+                next(s for s in peer.legs(self.db, room) if s["role"] == "left"),
+            )
+            self.assertEqual(self.cli(*read), [row])
+        row.update(pending=3, originals=3, from_closed=2)
+        self.assertEqual(self.cli(*read), [row])
+        peer.disable(self.db, peer.legs(self.db, room)[0])
+        stores = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [path.read_bytes() for path in stores]
+        self.assertEqual(self.cli(*read), [dict(row, from_closed=3)])
+        self.assertEqual([path.read_bytes() for path in stores], before)
+
+    def test_pending_calls_count_all_pages_without_reading_content_or_keys(self):
+        rooms = [self.room, self.new_call(), self.new_call()]
+        with peer.transaction(self.db):
+            for room in rooms:
+                for i in range(105):
+                    peer.post(self.db, room, str(i), source="friend")
+                self.db.execute(
+                    "INSERT INTO phone.views(room,seat,body) VALUES(?,2,'passive')",
+                    (room,),
+                )
+        queries = []
+
+        def metadata_only(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and column in ("body", "token", "box"):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.db.set_authorizer(metadata_only)
+        self.db.set_trace_callback(queries.append)
+        try:
+            result = peer.pending_calls(self.db)
+        finally:
+            self.db.set_trace_callback(None)
+            self.db.set_authorizer(None)
+        self.assertEqual(len(queries), 1)
+        self.assertEqual(
+            result,
+            [
+                dict(call=r, pending=105, originals=105, replies=0, from_closed=0)
+                for r in rooms
+            ],
+        )
+
+    def test_pending_calls_reject_inconsistent_receipts_without_partial_results(self):
+        other = self.new_call()
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "valid", source="friend")
+            parent = peer.post(self.db, other, "question")
+            reply = peer.post(self.db, other, "response", parent, "friend")
+        read = ("calls", "--pending")
+        self.assertEqual(len(self.cli(*read)), 2)
+        self.db.execute(
+            "UPDATE deliveries SET status='pending' WHERE message=?", (parent,)
+        )
+        self.cli(*read, reject=True)
+        with peer.transaction(self.db):
+            self.db.execute(
+                "UPDATE deliveries SET status='answered' WHERE message=?", (parent,)
+            )
+            peer.post(self.db, other, "handled", reply)
+            self.db.execute(
+                "UPDATE deliveries SET status='pending' WHERE message=?", (reply,)
+            )
+        self.cli(*read, reject=True)
+        with peer.transaction(self.db):
+            self.db.execute(
+                "UPDATE deliveries SET status='answered' WHERE message=?", (reply,)
+            )
+            peer.post(self.db, other, "new", source="friend")
+            self.db.execute("DELETE FROM phone.legs WHERE room=?", (other,))
+        self.cli(*read, reject=True)
+
+    def test_pending_calls_require_profile_scope_and_leave_new_profiles_untouched(self):
+        profile = self.home / "new"
+        self.assertEqual(self.cli("calls", "--pending", profile=profile), [])
+        self.assertFalse(profile.exists())
+        self.cli(*self.call, "calls", "--pending", reject=True)
+        self.cli("calls", "--pend", reject=True)
+        profile.mkdir(mode=0o700)
+        (profile / "mail.db").write_bytes((self.home / "mail.db").read_bytes())
+        self.cli("calls", "--pending", profile=profile, reject=True)
+        self.assertFalse((profile / "phone.db").exists())
+
     def test_calls_read_last_commit_while_a_writer_is_active(self):
         (leg,) = peer.legs(self.db, self.room)
         leg.update(ready=True, conference=False, side="owner")
