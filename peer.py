@@ -746,6 +746,16 @@ def hangup(db, room):
 
 
 def history(db, room):
+    # Read deliveries together without copying a long message once per guest.
+    # Keep the same recipient order as link.recipients, including after hangup.
+    deliveries = {}
+    for mid, role, status in db.execute(
+        """SELECT d.message,d.role,d.status FROM messages m
+        JOIN deliveries d ON d.message=m.id
+        WHERE m.room=? ORDER BY m.id,d.rowid""",
+        (room,),
+    ):
+        deliveries.setdefault(mid, {})[role] = status
     rows = db.execute(
         """SELECT id,source,body,reply_to FROM messages
         WHERE room=? ORDER BY id""",
@@ -757,7 +767,7 @@ def history(db, room):
             source=source,
             text=text,
             reply_to=parent,
-            delivery=link.recipients(db, mid),
+            delivery=deliveries.get(mid, {}),
         )
         for mid, source, text, parent in rows
     ]
@@ -988,8 +998,16 @@ def options():
             "have no roster. Sync an active call first to refresh it."
         ),
     )
-    for op in ("history", "hangup"):
-        subs.add_parser(op)
+    subs.add_parser(
+        "history",
+        help="Read saved messages, replies and delivery states",
+        description=(
+            "Read the last committed local conversation, including message text. "
+            "This does not sync or change receipts. After hangup, use "
+            "--call ROOM before history with the local ID from calls."
+        ),
+    )
+    subs.add_parser("hangup")
     sync_cmd = subs.add_parser("sync", allow_abbrev=False, help="Sync queued messages")
     send = subs.add_parser("send", allow_abbrev=False, help="Queue one line from stdin")
     send.add_argument("--reply", action=SingleOption, type=int)
@@ -1184,6 +1202,14 @@ def dispatch(db, args):
         return dict(declined=True)
     room = select_room(db, args)
     if op == "history":
+        # Both files must know the call. Closed connections still qualify.
+        check(
+            db.execute(
+                """SELECT 1 FROM rooms r JOIN phone.legs l ON l.room=r.name
+                WHERE r.name=? LIMIT 1""",
+                (room,),
+            ).fetchone()
+        )
         return history(db, room)
     if op == "sync":
         return sync(db, room, max_batches=args.max_batches)
@@ -1260,19 +1286,20 @@ def main():
         if args.command == "calls" and empty_profile(args.home):
             print("[]")
             return
-        if args.command in ("lookup", "replies", "outbox", "calls"):
+        if args.command in ("lookup", "replies", "outbox", "calls", "history"):
             check_home(args.home)
             database = link.read_snapshot(args.home / "mail.db")
         else:
             database = closing(store(args.home))
         with database as db:
-            if args.command in ("outbox", "calls"):
+            if args.command in ("outbox", "calls", "history"):
                 phone = (args.home / "phone.db").absolute()
                 check(not phone.is_symlink() and phone.is_file())
                 db.execute("ATTACH DATABASE ? AS phone", (phone.as_uri() + "?mode=ro",))
             result = dispatch(db, args)
-            if result is not None:
-                print(json.dumps(result, ensure_ascii=False))
+        # A slow stdout consumer must not keep the snapshot open during a commit.
+        if result is not None:
+            print(json.dumps(result, ensure_ascii=False))
     except Refused as exc:
         sys.exit(
             f"Relay refused operation (HTTP {exc.status}). Check calls before retrying."
@@ -1288,6 +1315,11 @@ def main():
         subprocess.SubprocessError,
         RecursionError,
     ):
+        if args.command == "history":
+            sys.exit(
+                "Cannot read history. Check both database files and use --call ROOM "
+                "before history with a local ID from calls."
+            )
         if args.command == "calls":
             sys.exit(
                 "Cannot read calls. Check the private profile and both database files."

@@ -54,6 +54,18 @@ printf '%s\n' 'I reviewed draft 3.' | .venv/bin/python peer.py send --reply 7
 
 If one side goes offline, the sender must sync to upload queued mail and the recipient must sync after reconnecting. If a transfer stops, rerun `sync` with the same profile and room. Check `history` before repeating an unkeyed `send`. Each invocation creates a new message. A delivery receipt means the other mailbox stored the message. It makes no claim about what a person or agent did next.
 
+## Can I read history during a sync?
+
+Yes. Replace `ROOM` with the local ID from `calls`. Use that ID after hangup too.
+
+```sh
+.venv/bin/python peer.py --call ROOM history
+```
+
+`history` reads the last committed snapshot of direct messages, their `reply_to` IDs and `delivery` states, conference `observations` and the `quarantined` count. **The output includes message text.** Reading it leaves receipts unchanged and never contacts the relay. The profile must contain both `mail.db` and `phone.db`. If either is missing, the read fails without creating files.
+
+A pending write may still be invisible. Run `history` again after the worker commits. For new remote messages, run `sync` on the open call. Check again before resending to avoid duplicates.
+
 ## How do I catch up after being offline?
 
 Run `sync` on the sender until the queued messages have been uploaded. On the receiving computer, replace `ROOM` with the local ID from `calls`. The second command checks the answers to a message you sent with the key `review-3`.
@@ -343,6 +355,18 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 **人没到齐可以先聊吗？** 可以。如果两位来宾已接听，第三位还在响铃，主持人可以提前同步，转发前两位的回复。第三位仍计入 `waiting`，这一轮不会查询其状态或向其发送正文。主持人在下次常规轮询时检查是否有人新加入。如果 `--cycles` 先用完，再同步一次。晚加入者同意后也可能收到开场以来的发言。
 
 中转服务保存密文和投递元数据，包括号码、通联关系、消息大小和时间。本机信箱保存明文。不要共享数据库或凭据。收到消息不代表获得操作授权。
+
+### 后台同步时能查看通话记录吗？
+
+可以。用 `calls` 查到的本机通话编号替换 `ROOM`。挂断后也可指定该编号查看记录。
+
+```sh
+.venv/bin/python peer.py --call ROOM history
+```
+
+`history` 读取最近一次已提交的本机快照，包括直接消息、原信编号 `reply_to`、投递状态 `delivery`、旁听记录 `observations` 和隔离数量 `quarantined`。**输出含消息正文。** 查询不会联系中转服务或改变回执。配置目录中若缺少 `mail.db` 或 `phone.db`，查询会报错，不会新建文件。
+
+后台尚未提交的内容可能暂时看不到，提交后再运行一次 `history`。通话仍在进行时，运行 `sync` 可收取对方的新消息。重发前先复查记录，避免重复发送。
 
 ### 有多少人已加入通话？
 
