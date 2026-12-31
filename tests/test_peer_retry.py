@@ -260,6 +260,138 @@ class PeerRetryTests(unittest.TestCase):
         )
         self.assertEqual(peer.legs(self.db, self.room), [])
 
+    def test_reply_stages_after_another_agent_answered_a_nested_message(self):
+        with peer.transaction(self.db):
+            original = peer.post(self.db, self.room, "review?")
+            mid = peer.post(self.db, self.room, "which draft?", original, "friend")
+        read = (*self.call, "outbox", "--reply-to", str(mid))
+        expected = dict(reply_to=mid, status="pending", replies=[])
+        self.assertEqual(self.cli(*read), expected)
+        with peer.transaction(self.db):
+            peer.link.handle(
+                self.db, Namespace(action="ack", id=mid, room=self.room, role="me")
+            )
+        self.assertEqual(self.cli(*read), dict(expected, status="acknowledged"))
+        with peer.transaction(self.db):
+            first = peer.post(self.db, self.room, "third", mid, key="auto-2")
+            child = peer.post(self.db, self.room, "ready?", first, "friend")
+            peer.post(self.db, self.room, "yes", child)
+            second = peer.post(self.db, self.room, "correction", mid)
+        error = self.cli(
+            *self.call,
+            "send",
+            "--reply",
+            str(mid),
+            "--key",
+            "new",
+            "--if-unanswered",
+            reject=True,
+        )
+        self.assertIn("outbox --reply-to", json.loads(error)["hint"])
+        self.assertEqual(
+            self.cli(*read),
+            dict(
+                reply_to=mid,
+                status="answered",
+                replies=[
+                    dict(id=first, stage="answered"),
+                    dict(id=second, stage="queued"),
+                ],
+            ),
+        )
+        self.db.execute(
+            "UPDATE deliveries SET status='pending' WHERE message=?", (original,)
+        )
+        self.cli(*read, reject=True)
+
+    def test_reply_stages_use_one_committed_snapshot_even_after_hangup(self):
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "incoming", source="friend")
+            rid = peer.post(self.db, self.room, "one", mid)
+        read = (*self.call, "outbox", "--reply-to", str(mid))
+        with peer.transaction(self.db):
+            later = peer.post(self.db, self.room, "two", mid)
+            peer.disable(self.db, peer.legs(self.db, self.room)[0])
+            self.assertEqual(self.cli(*read)["replies"], [dict(id=rid, stage="queued")])
+        stores = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [path.read_bytes() for path in stores]
+        self.assertEqual(
+            self.cli(*read)["replies"],
+            [dict(id=i, stage="closed_unconfirmed") for i in (rid, later)],
+        )
+        self.assertEqual([path.read_bytes() for path in stores], before)
+
+    def test_reply_stages_do_not_read_text_keys_or_run_one_query_per_reply(self):
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "private", source="friend")
+            ids = [peer.post(self.db, self.room, "answer", mid) for _ in range(105)]
+        queries = []
+
+        def metadata_only(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and column in ("body", "token", "box"):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.db.set_authorizer(metadata_only)
+        self.db.set_trace_callback(queries.append)
+        try:
+            result = peer.outbox(self.db, self.room, reply_to=mid)
+        finally:
+            self.db.set_trace_callback(None)
+            self.db.set_authorizer(None)
+        self.assertEqual(result["replies"], [dict(id=i, stage="queued") for i in ids])
+        self.assertLess(len(queries), 10)
+
+    def test_reply_stages_reject_wrong_recipient_extra_leg_and_invalid_receipt(self):
+        room = peer.add_call(
+            self.db, [dict(pair=peer.wire.new_id(), role=r) for r in ("left", "right")]
+        )
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, room, "question", source="left")
+            rid = peer.post(self.db, room, "answer", mid)
+        read = ("--call", room, "outbox", "--reply-to", str(mid))
+        self.assertEqual(self.cli(*read)["replies"], [dict(id=rid, stage="queued")])
+        self.db.execute(
+            "INSERT INTO deliveries(message,role) VALUES(?,'right')", (rid,)
+        )
+        self.cli(*read, reject=True)
+        self.db.execute(
+            "DELETE FROM deliveries WHERE message=? AND role='left'", (rid,)
+        )
+        self.cli(*read, reject=True)
+        self.db.execute("UPDATE deliveries SET role='left' WHERE message=?", (rid,))
+        self.db.execute(
+            "UPDATE deliveries SET status='pending' WHERE message=?", (mid,)
+        )
+        self.cli(*read, reject=True)
+        with peer.transaction(self.db):
+            new = peer.post(self.db, room, "new", source="left")
+            self.db.execute(
+                "DELETE FROM phone.legs WHERE room=? AND role='left'", (room,)
+            )
+        self.cli("--call", room, "outbox", "--reply-to", str(new), reject=True)
+
+    def test_reply_stages_require_one_incoming_id_in_the_selected_call(self):
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "incoming", source="friend")
+            sent = peer.post(self.db, self.room, "outgoing")
+        read = ("outbox", "--reply-to", str(mid))
+        self.cli(*read, reject=True)
+        self.cli("--call", self.new_call(), *read, reject=True)
+        for args in (
+            (*read, "--id", str(sent)),
+            (*read, "--key", "draft"),
+            (*read, "--reply-to", str(mid)),
+            ("outbox", "--reply-to", str(sent)),
+            ("outbox", "--reply-to", "0"),
+            ("outbox", "--reply-to", "999"),
+            ("outbox", "--reply-to", str(2**63)),
+        ):
+            with self.subTest(args=args):
+                self.cli(*self.call, *args, reject=True)
+        peer.disable(self.db, peer.legs(self.db, self.room)[0])
+        self.assertEqual(self.cli(*self.call, *read)["replies"], [])
+
     def test_outbox_fails_closed_on_inconsistent_transport_metadata(self):
         mid = self.cli(*self.call, "send", "--key", "check")["queued"]
         (leg,) = peer.legs(self.db, self.room)

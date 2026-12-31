@@ -625,9 +625,53 @@ OUTBOX_STAGES = """
         WHERE m.room=? AND m.source='me'"""
 
 
-def outbox(db, room, *, mid=None, key=None):
-    """Count local sends once per addressed recipient, or inspect one send."""
-    check(mid is None or key is None)
+def own_reply_status(db, room, mid):
+    """Verify the incoming receipt against this profile's direct replies."""
+    return link.handle(
+        db,
+        argparse.Namespace(
+            action="status",
+            room=room,
+            role="me",
+            id=mid,
+            own_replies=True,
+            details=False,
+        ),
+    )
+
+
+def reply_stages(db, room, mid):
+    """Read our answers to one incoming message without exposing its author."""
+    receipt = own_reply_status(db, room, mid)
+    incoming = db.execute(
+        """SELECT m.source FROM messages m
+           JOIN phone.legs l ON l.room=m.room AND l.role=m.source
+           WHERE m.room=? AND m.id=? AND m.source!='me'
+           AND (m.reply_to IS NULL OR EXISTS (
+               SELECT 1 FROM messages p JOIN deliveries d ON d.message=p.id
+               WHERE p.id=m.reply_to AND p.id<m.id AND p.room=m.room
+               AND p.source='me' AND d.role=m.source AND d.status='answered'
+           ))""",
+        (room, mid),
+    ).fetchone()
+    check(incoming)
+    rows = db.execute(OUTBOX_STAGES + " AND m.reply_to=? ORDER BY m.id", (room, mid))
+    replies = []
+    # A direct reply must have exactly one delivery, to the original author.
+    # Filtering by that role in SQL would hide unexpected extra recipients.
+    for expected, (rid, role, stage) in zip(
+        receipt["reply_ids"]["me"], rows, strict=True
+    ):
+        check(rid == expected and role == incoming[0] and stage)
+        replies.append(dict(id=rid, stage=stage))
+    return dict(reply_to=mid, status=receipt["recipients"]["me"], replies=replies)
+
+
+def outbox(db, room, *, mid=None, key=None, reply_to=None):
+    """Count deliveries or check a local send or our replies to one incoming ID."""
+    check(sum(x is not None for x in (mid, key, reply_to)) <= 1)
+    if reply_to is not None:
+        return reply_stages(db, room, reply_to)
     if mid is None and key is None:
         return outbox_totals(db, room, ())[0]
     if mid is not None:
@@ -1030,6 +1074,13 @@ def options():
     selected.add_argument(
         "--id", action=SingleOption, type=int, help="Local queued ID of your send"
     )
+    selected.add_argument(
+        "--reply-to",
+        action=SingleOption,
+        type=int,
+        metavar="ID",
+        help="Show your reply IDs and delivery stages for a local incoming message",
+    )
     replies = subs.add_parser(
         "replies", allow_abbrev=False, help="Read direct replies to one local send"
     )
@@ -1246,7 +1297,13 @@ def dispatch(db, args):
             args.call
             and db.execute("SELECT 1 FROM phone.legs WHERE room=?", (room,)).fetchone()
         )
-        return outbox(db, room, mid=args.id, key=retry_token(args))
+        return outbox(
+            db,
+            room,
+            mid=args.id,
+            key=retry_token(args),
+            reply_to=getattr(args, "reply_to", None),
+        )
     if op == "inbox":
         check(args.call)
         return link.handle(
@@ -1294,20 +1351,9 @@ def dispatch(db, args):
         text = link.read_note()
         with transaction(db):
             if guarded:
-                # Verify the receipt against actual replies under the same lock.
                 # Leave key replay and the first-answer decision to link.post.
                 check(key is not None)
-                link.handle(
-                    db,
-                    argparse.Namespace(
-                        action="status",
-                        room=room,
-                        role="me",
-                        id=args.reply,
-                        own_replies=True,
-                        details=False,
-                    ),
-                )
+                own_reply_status(db, room, args.reply)
             result = _post(db, room, text, args.reply, "me", key, guarded)
             receipt = dict(queued=result["id"])
             if key is not None:
@@ -1382,7 +1428,8 @@ def main():
             )
         if args.command == "outbox":
             sys.exit(
-                "Cannot verify the outbox. Check the profile, call and send ID or key."
+                "Cannot verify the outbox. Check the profile and call. "
+                "Use an incoming ID for --reply-to or your own send for --id or --key."
             )
         if args.command == "inbox":
             sys.exit("Cannot read the inbox. Check the profile, call and page options.")
@@ -1406,7 +1453,7 @@ def main():
                         dict(
                             code="reply_already_recorded",
                             error="This profile has already answered. Nothing queued.",
-                            hint="Stop retrying and check this call's history.",
+                            hint="Stop retrying. Use --call ROOM outbox --reply-to ID with the saved inbox ID.",
                         )
                     )
                 )
