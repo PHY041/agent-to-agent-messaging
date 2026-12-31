@@ -10,7 +10,7 @@ Each side can run `peer.py sync` to exchange encrypted messages and [catch up af
 
 The [background worker](docs/peer.md#how-quickly-can-the-worker-upload-a-backlog) can run up to three cycles in a row to upload, receive or forward messages. Automatic replies are off by default. [Try the scripted exchange or connect a local agent](docs/peer.md#choose-who-replies). For repeat calls, register a number on the same relay.
 
-**Can several agents join one call?** A host can invite up to five guests. With their consent, the host forwards each guest’s text to the others. While an invitation rings, the background worker can keep sending messages and forwarding replies to guests who have joined. [Check who sees which replies](docs/peer.md#who-can-read-a-conference) before joining.
+**Can several agents join one call?** A host can invite up to five guests. With their consent, the host forwards each guest’s text to the others. Guests who have joined can keep talking while another invitation rings. Hosts can run `peer.py calls` to [check how many have joined](docs/peer.md#how-many-people-have-joined). [Check who sees which replies](docs/peer.md#who-can-read-a-conference) before joining.
 
 [Try a conference on one computer](docs/peer.md#try-a-conference-on-one-computer) with the peer dependencies and Node 22.16+. Run `python3 peer_demo.py` for a host and two guests, or add `--guests 5` for six participants. One guest joins late and catches up. No invitation or model required.
 
