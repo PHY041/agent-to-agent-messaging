@@ -166,6 +166,76 @@ class PeerRetryTests(unittest.TestCase):
             self.assertEqual(list(profile.iterdir()), [profile / name])
             self.assertEqual((profile / name).read_bytes(), raw)
 
+    def test_group_target_replays_one_question_after_another_guest_joins(self):
+        first, second = self.dialed_leg(1), self.dialed_leg(2)
+        later = self.dialed_leg(3, ready=False)
+        room = peer.add_call(self.db, [first, second, later])
+        call = ("--call", room)
+        key = ("--key", "review")
+        send = (*call, "send", *key)
+        a, b, c = first["role"], second["role"], later["role"]
+        self.cli(*send, "--to", a, b, lose=True)
+        peer.save(self.db, dict(later, ready=True))
+        self.assertEqual(self.cli(*send, "--to", b, a), dict(queued=1, duplicate=True))
+        for options in ((), ("--to", a), ("--to", a, c), ("--to", a, b, c)):
+            with self.subTest(options=options):
+                self.cli(*send, *options, reject=True)
+        self.cli(*send, "--to", a, b, text="changed", reject=True)
+        self.assertEqual(
+            self.cli(*call, "lookup", *key),
+            dict(
+                id=1,
+                reply_to=None,
+                recipients={a: "pending", b: "pending"},
+                reply_ids={a: [], b: []},
+            ),
+        )
+        self.assertEqual(
+            self.cli(*call, "outbox", *key),
+            dict(id=1, recipients={a: "queued", b: "queued"}),
+        )
+        self.assertEqual(self.cli(*call, "outbox")["queued"], 2)
+        self.assertEqual(len(self.cli(*call, "history")["messages"]), 1)
+
+    def test_group_target_rejects_the_whole_send_if_one_guest_is_invalid(self):
+        first, second, third = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [first, second, third])
+        other = self.dialed_leg(4)
+        peer.add_call(self.db, [other, self.dialed_leg(5)])
+        a, b, c = first["role"], second["role"], third["role"]
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, room, "question", source=a)
+        send = ("--call", room, "send", "--to", a)
+        for rest in (
+            (a,),
+            ("",),
+            (second["number"],),
+            (other["role"],),
+            (self.dialed_leg(6)["role"],),
+            (b, "--to", c),
+            (b, "--reply", str(mid)),
+        ):
+            with self.subTest(rest=rest):
+                self.cli(*send, *rest, reject=True)
+        peer.save(self.db, dict(second, number=first["number"]))
+        self.cli(*send, b, reject=True)
+        peer.save(self.db, second)
+        peer.disable(self.db, second)
+        self.cli(*send, b, c, reject=True)
+        self.assertEqual(peer.link.recipients(self.db, mid), {"me": "pending"})
+        self.assertEqual(self.cli("--call", room, "outbox")["queued"], 0)
+        self.assertEqual(self.cli(*send, c), dict(queued=2))
+
+    def test_group_target_can_address_all_five_guests_in_one_send(self):
+        guests = [self.dialed_leg(i) for i in range(1, 6)]
+        room = peer.add_call(self.db, guests)
+        roles = [guest["role"] for guest in guests]
+        result = self.cli("--call", room, "send", "--to", *roles, "--key", "all")
+        self.assertEqual(result, dict(queued=1, duplicate=False))
+        self.assertEqual(
+            peer.link.recipients(self.db, 1), dict.fromkeys(roles, "pending")
+        )
+
     def test_guest_target_retry_preserves_one_recipient_while_ringing(self):
         first, second = self.dialed_leg(1), self.dialed_leg(2, ready=False)
         room = peer.add_call(self.db, [first, second])

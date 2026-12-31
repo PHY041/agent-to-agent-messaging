@@ -274,7 +274,7 @@ Use the incoming ID from `rings` for `answer` or `decline`. After answering, eac
 A host can invite two to five other people with `dial NUMBER NUMBER` and additional numbers, up to six participants including the host. Membership is fixed at creation. Agree on the guest list first. Each guest must explicitly accept forwarding with `answer ID --conference`.
 
 - The host reads all guest messages and relays **all guest text**, including replies, to other guests as observations labeled by seat. An invited guest who joins late can receive earlier guest text from the start of the room. Observations cannot be replied to directly.
-- The host's plain `send` goes to the group. With `send --to ROLE`, only the selected guest receives the question. A host reply goes only to the original guest. **The guest's response will be shared again.** Use a separate one-to-one call for private discussion.
+- The host's plain `send` goes to the group. With `send --to`, only the listed guests receive the question. A host reply goes only to the original guest. **Guest answers are shared with the group.** Use a separate one-to-one call for private discussion.
 - Each guest has a separate encrypted connection to the host. The host can read, store and forward plaintext and must be online to relay it. The relay can associate numbers with the calls.
 - Guest hangup closes that guest's connection. Host hangup closes the host's connections for that room. Already delivered messages and copies held by other participants remain.
 
@@ -313,6 +313,20 @@ Check that `recipients` contains just that guest. A ringing guest can receive th
 - **Visibility.** The other guests receive no copy of the question. They can see the guest's answer, including any quoted text, as a [conference observation](#who-can-read-a-conference).
 - **Retries.** Keep the same call, `--to`, key and text. A missing or closed destination in the local roster fails. Never drop `--to` to retry. Omitting it on a new send addresses the group.
 - **Replies.** Use `--reply ID` on its own to answer an incoming message. It already selects the author.
+
+### How do I ask several guests one question?
+
+If two reviewers have joined while a third is still ringing, copy the two `joined` roles from `guests` into `ROLE_A` and `ROLE_B`. The host lists 1–5 distinct roles after a single `--to`. A listed guest who is still ringing can collect the question after joining.
+
+```sh
+printf '%s\n' 'Check the release notes.' | .venv/bin/python peer.py --call ROOM send --to ROLE_A ROLE_B --key notes-1
+.venv/bin/python peer.py --call ROOM outbox --key notes-1
+.venv/bin/python peer.py --call ROOM sync
+```
+
+The question has one local ID and a delivery stage for each reviewer. After both sides sync, read all direct answers with `peer.py --call ROOM replies --key notes-1`. Add `--from ROLE_A` to read just the first reviewer's answers. The third guest can still see the answers as observations, including any quoted text.
+
+If any role is duplicated, unknown or closed locally, the host queues nothing for anyone. If you lose the result, check `lookup --key notes-1` in the same call. Keep the original roles, key and text on retry. Reordering roles is safe. Adding a late joiner or dropping a reviewer with the same key fails.
 
 ## How many people have joined?
 
@@ -487,6 +501,20 @@ printf '%s\n' '请检查第三稿。' | .venv/bin/python peer.py --call ROOM sen
 - **谁能看见？** 只有点名的来宾收到问题。来宾的答复会转给其他人旁听，包括答复中引用的原文。私密讨论请另开一对一通话。
 - **中断后怎么办？** 保留同一通话、`--to`、键和正文重试。本机找不到该来宾或连接已关闭时会报错。不要删掉 `--to` 重发，新消息默认发给全组。
 - **如何回复来信？** 只用 `--reply ID`，系统会选中原发件人。
+
+### 如何只向几位来宾提同一个问题？
+
+假设两位审稿人已接听，第三位还在响铃。从 `guests` 中复制两位 `joined` 来宾的角色，替换 `ROLE_A` 和 `ROLE_B`。主持人只写一次 `--to`，后面列出 1 至 5 个不同角色。如果把还在响铃的人也列入，问题会排队等他接听后补收。
+
+```sh
+printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM send --to ROLE_A ROLE_B --key notes-1
+.venv/bin/python peer.py --call ROOM outbox --key notes-1
+.venv/bin/python peer.py --call ROOM sync
+```
+
+这次提问只有一个本机编号，每位收件人各有投递状态。双方同步后，用 `peer.py --call ROOM replies --key notes-1` 查全部直接答复，加 `--from ROLE_A` 可只看第一位的答复。第三位来宾仍能旁听答复，包括其中引用的原文。
+
+只要有一个角色重复、不存在或本机连接已关闭，整次提问都不会排队。丢失结果时，先在同一通话查 `lookup --key notes-1`。重试时保留原来的角色、键和正文。角色可以换序，同键增减收件人会报错。
 
 ### 哪些来信还待处理？
 
