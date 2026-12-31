@@ -5,6 +5,7 @@ from collections import deque
 from contextlib import closing, contextmanager
 from getpass import getpass
 import http.client
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -977,7 +978,17 @@ def options():
         "--conference", action="store_true", help="Allow host to relay your turns"
     )
     subs.add_parser("decline").add_argument("id")
-    for op in ("calls", "history", "hangup"):
+    subs.add_parser(
+        "calls",
+        help="List local calls and saved seat counts",
+        description=(
+            "Read local state without polling. The participants field counts remote "
+            "links. Both roster.seats and roster.joined include you. Joined means "
+            "paired, even if a peer is offline. Conference guests and closed calls "
+            "have no roster. Sync an active call first to refresh it."
+        ),
+    )
+    for op in ("history", "hangup"):
         subs.add_parser(op)
     sync_cmd = subs.add_parser("sync", allow_abbrev=False, help="Sync queued messages")
     send = subs.add_parser("send", allow_abbrev=False, help="Queue one line from stdin")
@@ -1084,21 +1095,57 @@ def select_room(db, args):
     return rooms[0][0]
 
 
+def call_summary(room, rows):
+    """Summarize one local snapshot, including seats whose keys were erased."""
+    participants = active = connected = unconfirmed = 0
+    conference = unsent_invite = conference_guest = False
+    for _, raw in rows:
+        participants += 1
+        if raw is None:
+            continue
+        state = json.loads(raw)
+        active += 1
+        if state["conference"]:
+            conference = True
+            if state["side"] == "guest":
+                conference_guest = True
+        if "create" in state:
+            unsent_invite = True
+        # A guest can already have keys while acceptance is still unconfirmed.
+        if "create" in state or "dial" in state or "pending" in state:
+            unconfirmed += 1
+        elif state["ready"]:
+            connected += 1
+
+    # A conference guest knows only the host. Never infer the size of the
+    # group from the single connection or from observed speakers.
+    roster = None
+    if active and not conference_guest:
+        roster = dict(
+            seats=participants + 1,
+            joined=connected + 1,
+            waiting=active - connected - unconfirmed,
+            unconfirmed=unconfirmed,
+            closed=participants - active,
+        )
+    return dict(
+        call=room,
+        participants=participants,
+        active=active,
+        connected=connected,
+        conference=conference,
+        unsent_invite=unsent_invite,
+        roster=roster,
+    )
+
+
 def dispatch(db, args):
     op, origin = args.command, args.origin
     if op == "calls":
+        rows = db.execute("SELECT room,state FROM phone.legs ORDER BY room,role")
         return [
-            dict(
-                call=r,
-                participants=roles,
-                active=len(legs(db, r)),
-                connected=sum(s["ready"] and "pending" not in s for s in legs(db, r)),
-                conference=any(s["conference"] for s in legs(db, r)),
-                unsent_invite=any("create" in s for s in legs(db, r)),
-            )
-            for r, roles in db.execute(
-                "SELECT room,count(*) FROM phone.legs GROUP BY room"
-            )
+            call_summary(room, group)
+            for room, group in groupby(rows, key=lambda row: row[0])
         ]
     if op in ("invite", "register"):
         token = None
@@ -1190,17 +1237,36 @@ def dispatch(db, args):
     run(db, room, args)
 
 
+def empty_profile(home):
+    """A new profile lists no calls. Never initialize or repair one on a read."""
+    try:
+        home.lstat()
+    except FileNotFoundError:
+        return True
+    check_home(home)
+    for name in ("mail.db", "phone.db"):
+        try:
+            (home / name).lstat()
+        except FileNotFoundError:
+            continue
+        return False
+    return True
+
+
 def main():
     os.umask(0o077)
     args = options()
     try:
-        if args.command in ("lookup", "replies", "outbox"):
+        if args.command == "calls" and empty_profile(args.home):
+            print("[]")
+            return
+        if args.command in ("lookup", "replies", "outbox", "calls"):
             check_home(args.home)
             database = link.read_snapshot(args.home / "mail.db")
         else:
             database = closing(store(args.home))
         with database as db:
-            if args.command == "outbox":
+            if args.command in ("outbox", "calls"):
                 phone = (args.home / "phone.db").absolute()
                 check(not phone.is_symlink() and phone.is_file())
                 db.execute("ATTACH DATABASE ? AS phone", (phone.as_uri() + "?mode=ro",))
@@ -1222,6 +1288,10 @@ def main():
         subprocess.SubprocessError,
         RecursionError,
     ):
+        if args.command == "calls":
+            sys.exit(
+                "Cannot read calls. Check the private profile and both database files."
+            )
         if args.command == "outbox":
             sys.exit(
                 "Cannot verify the outbox. Check the profile, call and send ID or key."

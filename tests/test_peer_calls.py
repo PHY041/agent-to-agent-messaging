@@ -242,6 +242,33 @@ class CallTests(unittest.TestCase):
             peer.register(self.c, ORIGIN, wire.new_token())
         self.assertEqual(peer.sync(self.b, guest)["connected"], 1)
 
+    def calls(self, db):
+        # Reading local counts must not refresh or retry a call.
+        with patch.object(peer, "request", side_effect=AssertionError("relay access")):
+            return peer.dispatch(db, Namespace(command="calls", origin=ORIGIN))
+
+    def test_calls_distinguish_unconfirmed_invite_and_accept_from_waiting(self):
+        retry = dict(seats=2, joined=1, waiting=0, unconfirmed=1, closed=0)
+        self.drop = ("create", "after")
+        with self.assertRaises(TimeoutError):
+            peer.invite(self.a, ORIGIN, self.issuer, self.path)
+        [owner] = self.calls(self.a)
+        self.assertTrue(owner["unsent_invite"])
+        self.assertEqual(owner["roster"], retry)
+        peer.publish(self.a, owner["call"], self.issuer, self.path)
+        [published] = self.calls(self.a)
+        self.assertEqual(published["roster"], dict(retry, waiting=1, unconfirmed=0))
+        self.drop = ("accept", "after")
+        with self.assertRaises(TimeoutError):
+            peer.accept(self.b, ORIGIN, self.path.read_text().strip())
+        [guest] = self.calls(self.b)
+        self.assertEqual(guest["roster"], retry)
+        self.assertEqual(guest["connected"], 0)
+        for db, call in ((self.b, guest), (self.a, owner)):
+            peer.sync(db, call["call"])
+            [connected] = self.calls(db)
+            self.assertEqual(connected["roster"], dict(retry, joined=2, unconfirmed=0))
+
     def test_retry_after_lost_create_and_accept_reuses_the_same_invite(self):
         self.drop = ("create", "after")
         with self.assertRaises(TimeoutError):
@@ -460,6 +487,96 @@ class CallTests(unittest.TestCase):
                 peer.answer(db, ORIGIN, ring["id"])
             rooms.append(peer.answer(db, ORIGIN, ring["id"], conference=True))
         return host, b, c, *rooms
+
+    def test_calls_host_counts_seats_and_guest_cannot_infer_a_roster(self):
+        host, guest, later = self.one_joined_one_ringing()
+        before = dict(seats=3, joined=1, waiting=2, unconfirmed=0, closed=0)
+        # The host has not synced since the first guest accepted.
+        self.assertEqual(self.calls(self.a)[0]["roster"], before)
+        peer.sync(self.a, host)
+        self.assertEqual(
+            self.calls(self.a),
+            [
+                dict(
+                    call=host,
+                    participants=2,
+                    active=2,
+                    connected=1,
+                    conference=True,
+                    unsent_invite=False,
+                    roster=dict(before, joined=2, waiting=1),
+                )
+            ],
+        )
+        self.assertEqual(
+            self.calls(self.b),
+            [
+                dict(
+                    call=guest,
+                    participants=1,
+                    active=1,
+                    connected=1,
+                    conference=True,
+                    unsent_invite=False,
+                    roster=None,
+                )
+            ],
+        )
+        peer.answer(self.c, ORIGIN, later, conference=True)
+        peer.sync(self.a, host)
+        self.assertEqual(
+            self.calls(self.a)[0]["roster"], dict(before, joined=3, waiting=0)
+        )
+        peer.hangup(self.b, guest)
+        peer.sync(self.a, host)
+        self.a.close()
+        self.a = self.phone("a")
+        self.assertEqual(
+            self.calls(self.a)[0]["roster"], dict(before, joined=2, waiting=0, closed=1)
+        )
+        peer.hangup(self.a, host)
+        self.assertIsNone(self.calls(self.a)[0]["roster"])
+        self.assertIsNone(self.calls(self.b)[0]["roster"])
+
+    def test_calls_refresh_a_six_seat_roster_after_a_decline(self):
+        peer.register(self.a, ORIGIN, self.issuer)
+        guests = [self.b, self.c, self.phone("d"), self.phone("e"), self.phone("f")]
+        numbers = [peer.register(db, ORIGIN, self.issuer) for db in guests]
+        host = peer.dial(self.a, ORIGIN, numbers)
+        for db in guests[:3]:
+            [(ring, _)] = peer.incoming(db, ORIGIN)
+            peer.answer(db, ORIGIN, ring["id"], conference=True)
+        peer.sync(self.a, host)
+        [(last, _)] = peer.incoming(guests[-1], ORIGIN)
+        peer.decline(guests[-1], ORIGIN, last["id"])
+        self.assertEqual(self.calls(self.a)[0]["roster"]["waiting"], 2)
+        self.assertEqual(peer.sync(self.a, host)["closed"], 1)
+        [status] = self.calls(self.a)
+        self.assertEqual(status["participants"], 5)
+        self.assertEqual(status["active"], 4)
+        self.assertEqual(status["connected"], 3)
+        self.assertEqual(
+            status["roster"],
+            dict(seats=6, joined=4, waiting=1, unconfirmed=0, closed=1),
+        )
+
+    def test_calls_keep_interrupted_dials_separate_from_other_rooms(self):
+        existing, _ = self.connect()
+        peer.register(self.a, ORIGIN, self.issuer)
+        numbers = [peer.register(db, ORIGIN, self.issuer) for db in (self.b, self.c)]
+        self.drop = ("dial", "after")
+        host = peer.dial(self.a, ORIGIN, numbers)
+        rows = {row["call"]: row for row in self.calls(self.a)}
+        self.assertEqual(set(rows), {host, existing})
+        self.assertEqual(rows[existing]["roster"]["joined"], 2)
+        self.assertEqual(
+            rows[host]["roster"],
+            dict(seats=3, joined=1, waiting=1, unconfirmed=1, closed=0),
+        )
+        peer.sync(self.a, host)
+        rows = {row["call"]: row for row in self.calls(self.a)}
+        self.assertEqual(rows[host]["roster"]["waiting"], 2)
+        self.assertEqual(rows[host]["roster"]["unconfirmed"], 0)
 
     def test_outbox_counts_each_guest_without_counting_forwarded_observations(self):
         host, b, c, left, right = self.conference()

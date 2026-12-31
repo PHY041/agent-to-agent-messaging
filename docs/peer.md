@@ -200,6 +200,22 @@ Plain `run` can start the next cycle immediately to forward it. For manual sync,
 
 **Can we start before everyone picks up?** Yes. If two guests have joined and a third is still ringing, the host can forward the first two guests’ replies in an early cycle. That cycle counts the third guest in `waiting` without checking their status or sending them text. The host checks new acceptances at the next regular poll. If `--cycles` runs out first, sync again. After accepting, the late guest can receive earlier turns.
 
+## How many people have joined?
+
+Run `.venv/bin/python peer.py calls` to read the last committed counts, even while a worker is preparing an update. A new profile returns `[]` without creating files. If only one database is present, the command reports an error and leaves it alone.
+
+The counts cannot confirm who is online or who received a message. If `unsent_invite` is true, [recover the invitation](#recover-after-an-interruption) first. To refresh an open call, run `.venv/bin/python peer.py --call ROOM sync`, check `failed`, then run `calls` again.
+
+In a direct call or as conference host, read `roster`. Both `seats` (planned total) and `joined` (you plus connected peers) include you. If you invited five guests, three joined, one invitation is still ringing and one connection closed, you’ll see
+
+```json
+{"seats": 6, "joined": 4, "waiting": 1, "unconfirmed": 0, "closed": 1}
+```
+
+`waiting` counts issued invitations still awaiting pairing. `unconfirmed` counts connections whose creation, dial or acceptance still needs confirmation. Conference guests see only their link to the host, so `roster` is `null`. It is also `null` once all local connections close.
+
+The original fields exclude you. `participants` counts all original direct connections, `active` counts those still open and `connected` counts those ready to exchange messages.
+
 ## Try a conference on one computer
 
 Use the [client setup](#accept-a-private-invitation) to install `requirements-peer.txt` on one computer. The local demo also needs Node 22.16+ for the relay. From the repository root, run
@@ -327,6 +343,22 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 **人没到齐可以先聊吗？** 可以。如果两位来宾已接听，第三位还在响铃，主持人可以提前同步，转发前两位的回复。第三位仍计入 `waiting`，这一轮不会查询其状态或向其发送正文。主持人在下次常规轮询时检查是否有人新加入。如果 `--cycles` 先用完，再同步一次。晚加入者同意后也可能收到开场以来的发言。
 
 中转服务保存密文和投递元数据，包括号码、通联关系、消息大小和时间。本机信箱保存明文。不要共享数据库或凭据。收到消息不代表获得操作授权。
+
+### 有多少人已加入通话？
+
+运行 `.venv/bin/python peer.py calls` 查看本机连接状态。后台正在写入时，仍可读取上一次已提交的数据。新配置返回 `[]`，不会创建文件。若只剩一个数据库文件，命令会报错并保留原文件。
+
+结果无法证明对方在线或已收到消息。若 `unsent_invite` 为真，请先[恢复邀请](#recover-after-an-interruption)。要刷新仍在进行的通话，运行 `.venv/bin/python peer.py --call ROOM sync`，检查 `failed`，再运行 `calls`。
+
+一对一通话的双方和多人通话的主持人可以看 `roster`。计划席位数 `seats` 和已加入人数 `joined` 都包括自己。假设主持人邀请了五位来宾，三位已加入，一位还在响铃，一位的连接已关闭，主持人会看到
+
+```json
+{"seats": 6, "joined": 4, "waiting": 1, "unconfirmed": 0, "closed": 1}
+```
+
+`waiting` 表示已发出邀请、仍待配对的数量。`unconfirmed` 表示创建、拨号或接听操作尚未确认的数量。多人通话的来宾只知道自己与主持人的连接，`roster` 为 `null`。本机所有连接都关闭后，该字段也为 `null`。
+
+原有字段都不含自己。`participants` 统计本机最初与对方建立或计划建立的连接总数，`active` 统计尚未关闭的连接，`connected` 统计已就绪的连接。
 
 ### 在一台电脑上试跑多人通话
 
