@@ -286,7 +286,21 @@ Plain `run` can start the next cycle immediately to forward it. For manual sync,
 
 ### How do I ask just one guest to review a draft?
 
-On the host, replace `ROOM` with the local call ID and `ROLE` with a lowercase `n` followed by the guest's 24 dialed digits, including leading zeros. You can also copy the role from a previous group send's `lookup` result. Keep numbers out of shared logs.
+Before sending the first question, the conference host can see which guests have joined. Replace `ROOM` with the local ID from `calls`.
+
+```sh
+.venv/bin/python peer.py --call ROOM guests
+```
+
+This reads the last local snapshot without contacting the relay. To refresh it, run `peer.py --call ROOM sync` first and check `failed`. The `guests` array omits closed connections and lists each remaining `role` with its `state`.
+
+| State | Meaning on this host |
+| --- | --- |
+| `joined` | Paired. The guest may currently be offline. |
+| `waiting` | The invitation was issued. Pairing is still pending. |
+| `unconfirmed` | The dial needs confirmation. Retry `sync` on the same call. |
+
+Copy the intended guest's `role` into `ROLE` below. It contains a lowercase `n` followed by all 24 dialed digits, including leading zeros. Keep this output private. Use [`calls`](#how-many-people-have-joined) for counts without numbers.
 
 ```sh
 printf '%s\n' 'Please check draft 3.' | .venv/bin/python peer.py --call ROOM send --to ROLE --key draft-3
@@ -446,7 +460,21 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 
 ### 怎样只请一位来宾审稿？
 
-主持人把 `ROOM` 换成本机通话编号，把 `ROLE` 换成小写 `n` 加上拨号时的 24 位号码，保留前导零。也可从之前群发的 `lookup` 结果中复制来宾角色。注意保护号码。
+发出第一个问题前，主持人就能查看谁已接听。用 `calls` 里的本机通话编号替换 `ROOM`。
+
+```sh
+.venv/bin/python peer.py --call ROOM guests
+```
+
+该命令只读本机已提交的记录，不联系中转服务。如需刷新，先运行 `peer.py --call ROOM sync` 并检查 `failed`。`guests` 数组按角色列出连接尚未关闭的来宾，每条包含 `role` 和 `state`。
+
+| 状态 | 主持人本机的记录 |
+| --- | --- |
+| `joined` | 已完成配对，对方目前可能离线。 |
+| `waiting` | 已发出邀请，仍在等待配对。 |
+| `unconfirmed` | 拨号结果待确认，用同一通话重试 `sync`。 |
+
+把目标来宾的 `role` 复制到下方的 `ROLE`。角色包含小写 `n` 和完整的 24 位号码，请保留前导零并对输出保密。只看人数时，用不显示号码的 [`calls`](#有多少人已加入通话)。
 
 ```sh
 printf '%s\n' '请检查第三稿。' | .venv/bin/python peer.py --call ROOM send --to ROLE --key draft-3
