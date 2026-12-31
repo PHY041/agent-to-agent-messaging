@@ -1,13 +1,15 @@
-"""Reopen one original send without returning the surrounding conversation."""
+"""Reopen selected originals without returning the surrounding conversation."""
 
 from contextlib import closing
 from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 from file_drop import mailbox_command
+from link import post
 from mail_check import isolated_env, isolated_mailbox
 
 
@@ -115,3 +117,97 @@ class SentQuestionTest(unittest.TestCase):
                 "UPDATE messages SET body=? WHERE id=?", ("Private\nline", self.mid)
             )
         self.reject(*self.read[1:])
+
+    def test_sent_questions_keep_request_order_and_completed_originals(self):
+        for role in ("dev", "docs"):
+            self.local(
+                "reply",
+                "demo",
+                str(self.mid),
+                "--as",
+                role,
+                "--key",
+                "review",
+                body="Private answer",
+            )
+        second = self.local(
+            "send",
+            "demo",
+            "--from",
+            "lead",
+            "--to",
+            "dev",
+            "--key",
+            "next",
+            body="Private second draft",
+        )["id"]
+        args = ("sent-question", "demo", "--as", "lead", "--ids")
+        before = self.db.read_bytes()
+        first = dict(id=self.mid, text="Private 第一稿？")
+        last = dict(id=second, text="Private second draft")
+        self.assertEqual(
+            self.local(*args, str(second), str(self.mid)), dict(messages=[last, first])
+        )
+        self.assertEqual(self.local(*args, str(self.mid)), dict(messages=[first]))
+        self.reject(
+            "demo", "--ids", str(self.mid), "--ids", str(second), "--as", "lead"
+        )
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_sent_questions_reject_mixed_scope_without_partial_output(self):
+        self.local("create", "other", "lead", "dev")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            note = SimpleNamespace(
+                room="demo", role="dev", key="question", text="Private"
+            )
+            foreign = post(db, note, ["lead"])["id"]
+            note.role = "lead"
+            reply = post(db, note, ["dev"], foreign)["id"]
+            note.room = "other"
+            outside = post(db, note, ["dev"])["id"]
+            note.room, note.key = "demo", "damaged"
+            damaged = post(db, note, ["dev"])["id"]
+            db.execute(
+                "UPDATE messages SET body=? WHERE id=?", ("Private\nline", damaged)
+            )
+        before = self.db.read_bytes()
+        for invalid in (foreign, reply, outside, damaged, 999):
+            with self.subTest(invalid=invalid):
+                self.reject(
+                    "demo", "--ids", str(self.mid), str(invalid), "--as", "lead"
+                )
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_sent_questions_require_one_unambiguous_selector(self):
+        mid = str(self.mid)
+        for selection in (
+            (),
+            ("--ids",),
+            (mid, "--ids", mid),
+            ("--ids", mid, mid),
+            ("--ids", "0"),
+            ("--ids", "-1"),
+            ("--ids", str(2**63)),
+            ("--ids", "Private"),
+        ):
+            with self.subTest(selection=selection):
+                self.reject("demo", *selection, "--as", "lead")
+
+    def test_sent_questions_read_at_most_twenty_selected_bodies(self):
+        ids = []
+        with closing(sqlite3.connect(self.db)) as db, db:
+            for n in range(21):
+                note = SimpleNamespace(
+                    room="demo", role="lead", key=f"q{n}", text="x" * 2000
+                )
+                ids.append(post(db, note, ["dev"])["id"])
+            db.execute(
+                "UPDATE messages SET body=CAST(x'80' AS TEXT) WHERE id=?", (self.mid,)
+            )
+        order = list(reversed(ids))
+        args = ("demo", "--as", "lead", "--ids")
+        self.assertEqual(
+            self.local("sent-question", *args, *map(str, order[:20])),
+            dict(messages=[dict(id=mid, text="x" * 2000) for mid in order[:20]]),
+        )
+        self.reject(*args, *map(str, order))

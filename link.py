@@ -352,10 +352,20 @@ def cli():
     original = commands.add_parser(
         "sent-question",
         allow_abbrev=False,
-        help="Read the text of one original message sent by your role",
+        help="Read selected original messages sent by your role",
     )
     original.add_argument("room", metavar="ROOM")
-    original.add_argument("id", metavar="ID", type=_selector_id)
+    select = original.add_mutually_exclusive_group(required=True)
+    select.add_argument("id", metavar="ID", type=_selector_id, nargs="?")
+    select.add_argument(
+        "--ids",
+        action=_SingleSelector,
+        hint="Supply all selected IDs after one --ids.",
+        type=_selector_id,
+        nargs="+",
+        metavar="ID",
+        help=f"Read 1-{SENT_QUESTION_LIMIT} distinct originals in request order",
+    )
     _add_role(original, metavar="ROLE")
     questions = commands.add_parser(
         "open-questions",
@@ -706,6 +716,7 @@ def post(db, args, targets, parent=None, *, delivery_status=None):
 
 
 MAX_ID = 2**63 - 1
+SENT_QUESTION_LIMIT = 20
 
 
 def _resume_bounds(db, room, role, cursor):
@@ -890,18 +901,21 @@ def explain_resume(view, language, *, reply_commands=False):
     return "\n".join(lines)
 
 
-def _validate_ids(ids):
-    require(
-        1 <= len(ids) <= 100
+def _valid_ids(ids, limit):
+    return (
+        1 <= len(ids) <= limit
         and all(type(mid) is int and 1 <= mid <= MAX_ID for mid in ids)
-        and len(set(ids)) == len(ids),
-        "Use 1-100 distinct positive message IDs",
+        and len(set(ids)) == len(ids)
     )
 
 
-def id_placeholders(ids):
+def _validate_ids(ids, *, limit=100):
+    require(_valid_ids(ids, limit), f"Use 1-{limit} distinct positive message IDs")
+
+
+def id_placeholders(ids, *, limit=100):
     """Validate a bounded selection before building a parameterized IN clause."""
-    _validate_ids(ids)
+    _validate_ids(ids, limit=limit)
     return ",".join("?" for _ in ids)
 
 
@@ -961,6 +975,39 @@ def valid_sent_question(row, mid):
         and bool(row["text"].strip())
         and row["text"].isprintable()
     )
+
+
+def valid_sent_questions(data, ids):
+    """Check the complete selection before returning any of its text."""
+    return (
+        isinstance(ids, list)
+        and _valid_ids(ids, SENT_QUESTION_LIMIT)
+        and isinstance(data, dict)
+        and set(data) == {"messages"}
+        and isinstance(data["messages"], list)
+        and len(data["messages"]) == len(ids)
+        and all(
+            valid_sent_question(row, mid) for row, mid in zip(data["messages"], ids)
+        )
+    )
+
+
+def _read_sent_questions(db, room, role, mid, ids):
+    require((mid is None) != (ids is None), "Choose one ID or --ids")
+    selected = [mid] if ids is None else ids
+    require(isinstance(selected, list), "Use a list of message IDs")
+    marks = id_placeholders(selected, limit=SENT_QUESTION_LIMIT)
+    bodies = dict(
+        db.execute(
+            f"""SELECT id, body FROM messages
+                WHERE room=? AND source=? AND reply_to IS NULL AND id IN ({marks})""",
+            (room, role, *selected),
+        )
+    )
+    require(len(bodies) == len(selected), "Original unavailable for this sender")
+    data = dict(messages=[dict(id=i, text=bodies[i]) for i in selected])
+    require(valid_sent_questions(data, selected), "Invalid original message")
+    return data["messages"][0] if ids is None else data
 
 
 def recipient_counts(row):
@@ -1600,16 +1647,9 @@ def handle(db, args):
     if action == "open-questions":
         return open_questions(db, room, args.role, roles, args.limit, args.before)
     if action == "sent-question":
-        _validate_ids([args.id])
-        row = db.execute(
-            """SELECT id, body FROM messages
-               WHERE id=? AND room=? AND source=? AND reply_to IS NULL""",
-            (args.id, room, args.role),
-        ).fetchone()
-        require(row, "Original unavailable for this sender")
-        result = dict(id=row[0], text=row[1])
-        require(valid_sent_question(result, args.id), "Invalid original message")
-        return result
+        return _read_sent_questions(
+            db, room, args.role, getattr(args, "id", None), getattr(args, "ids", None)
+        )
     if action == "send":
         targets = set(args.to)
         require(

@@ -460,6 +460,12 @@ class ConnectTest(unittest.TestCase):
                 launch.return_value = subprocess.CompletedProcess(
                     [], 0, json.dumps(verified).encode(), b""
                 )
+                with self.assertRaisesRegex(ValueError, "MCP verification failed"):
+                    self.connect("--verify", "--read-sent", *flags)
+                verified["independent_mcp"]["sent_question_batch"] = "verified"
+                launch.return_value = subprocess.CompletedProcess(
+                    [], 0, json.dumps(verified).encode(), b""
+                )
                 self.assertEqual(
                     self.connect("--verify", "--read-sent", *flags),
                     self.connect("--read-sent", *flags),
@@ -794,6 +800,29 @@ class CheckTest(unittest.TestCase):
             self.assertEqual(report["stage"], "reply_schema")
             self.assertIn("replies_to", report["hint"])
             self.assertNotIn("private data", str(report))
+
+    @unittest.skipUnless(find_spec("mcp"), "Optional MCP SDK required")
+    def test_sent_questions_check_rejects_reordered_originals(self):
+        call = mail_check.call
+        batches = []
+
+        async def sorted_questions(session, operation, **arguments):
+            data = await call(session, operation, **arguments)
+            if operation == "sent_question" and "message_ids" in arguments:
+                batches.append(arguments["message_ids"])
+                data["messages"].sort(key=lambda row: row["id"])
+            return data
+
+        with (
+            patch("mail_check.call", new=sorted_questions),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(link.CliError) as caught,
+        ):
+            link.main(["check", "--read-sent"])
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(caught.exception.report["stage"], "sent_question")
+        self.assertNotIn("Next review?", str(caught.exception.report))
 
     def test_reader_rejects_bad_optional_schemas_before_tool_calls(self):
         items = dict(type="string", minLength=1, maxLength=128)
