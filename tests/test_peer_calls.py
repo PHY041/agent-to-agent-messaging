@@ -631,6 +631,29 @@ class CallTests(unittest.TestCase):
         self.assertEqual(sum(final.values()), 2)
         self.assertEqual((final["answered"], final["closed_unconfirmed"]), (1, 1))
 
+    def test_pending_calls_separate_direct_replies_from_conference_observations(self):
+        host, _, _, left, right = self.conference()
+        post(self.a, host, "Ready?")
+        peer.sync(self.a, host)
+        peer.sync(self.b, left)
+        [(local, _, _)] = messages(self.b, left)
+        post(self.b, left, "Yes", local)
+        peer.sync(self.b, left)
+        peer.sync(self.a, host)
+        peer.sync(self.a, host)
+        peer.sync(self.c, right)
+        self.assertEqual(len(peer.history(self.c, right)["observations"]), 1)
+        self.assertEqual(peer.pending_calls(self.b), [])
+        self.assertEqual(
+            peer.pending_calls(self.c),
+            [dict(call=right, pending=1, originals=1, replies=0, from_closed=0)],
+        )
+        expected = dict(call=host, pending=1, originals=0, replies=1, from_closed=0)
+        self.assertEqual(peer.pending_calls(self.a), [expected])
+        peer.hangup(self.b, left)
+        peer.sync(self.a, host)
+        self.assertEqual(peer.pending_calls(self.a), [dict(expected, from_closed=1)])
+
     def test_host_can_read_one_guests_reply_after_both_guests_answer(self):
         host, b, c, left, right = self.conference()
         question = post(self.a, host, "Any updates?")
