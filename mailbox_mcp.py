@@ -40,6 +40,7 @@ from link import (
     mailbox_file_id,
     name,
     read_snapshot,
+    recipient_counts,
     saved_reply_matches,
 )
 
@@ -264,6 +265,39 @@ def valid_own_reply_batch(data, ids, role):
     return True
 
 
+def valid_open_questions(page, members, limit, before):
+    """Accept only an ordered page of open counts and an optional numeric cursor."""
+    if not isinstance(page, dict) or page.keys() - {"statuses", "next_before"}:
+        return False
+    rows = page.get("statuses")
+    if not isinstance(rows, list) or len(rows) > limit:
+        return False
+    last = before or MAX_ID + 1
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"id", "total", "counts"}:
+            return False
+        mid, total, counts = row["id"], row["total"], row["counts"]
+        if not (
+            type(mid) is int
+            and 0 < mid < last
+            and type(total) is int
+            and 0 < total < len(members)
+            and isinstance(counts, dict)
+            and set(counts) == {"pending", "acknowledged", "answered"}
+            and all(type(n) is int and n >= 0 for n in counts.values())
+            and sum(counts.values()) == total
+            and counts["answered"] < total
+        ):
+            return False
+        last = mid
+    return "next_before" not in page or (
+        len(rows) == limit
+        and type(page["next_before"]) is int
+        and page["next_before"] == last
+        and last > 1
+    )
+
+
 def valid_sent_replies(page, room, role, members, limit, before):
     """Return only a bounded page of outgoing receipts for this binding."""
     if not isinstance(page, dict) or page.keys() - {
@@ -367,10 +401,7 @@ def counted_receipt(row):
     """Project a validated receipt onto counts only, preserving key positions."""
     if "code" in row:
         return dict(index=row["index"], code="lookup_not_found")
-    counts = dict(pending=0, acknowledged=0, answered=0)
-    for state in row["recipients"].values():
-        counts[state] += 1
-    result = dict(id=row["id"], total=len(row["recipients"]), counts=counts)
+    result = recipient_counts(row)
     if "index" in row:
         result["index"] = row["index"]
     return result
@@ -762,21 +793,24 @@ def build(
         own_replies: StrictBool = False,
         keys: Keys = Field(default_factory=list),
         sent_replies: StrictBool = False,
+        open_questions: StrictBool = False,
         # Reserve zero for omission. An explicit null must not restart paging.
         limit: Limit = Field(default_factory=int),
         before: MessageID = Field(default_factory=int),
     ) -> Annotated[CallToolResult, dict[str, Any]]:
-        """Choose one of message_id, message_ids, key, keys or sent_replies=true.
+        """Choose one of message_id, message_ids, key, keys, open_questions or sent_replies.
 
         For messages you sent, counts=true returns the ID, total recipients
         and pending, acknowledged and answered counts without recipient names.
         Multiple replies from one role count once per message. Omit details,
         own_replies and sent_replies. Key batches preserve indexes and misses.
 
-        Lost both IDs and keys? Set sent_replies=true to list your replies
-        newest first with id, reply_to, recipient and delivery status. Only
-        this mode accepts limit (1-100, default 20) and before. Pass next_before
-        as before for older replies. Read a parent with inbox(only=reply_to).
+        Lost both IDs and keys? Set open_questions=true to find your sent
+        originals with at least one pending or acknowledged recipient. Returns
+        counts without names. Use sent_replies=true separately to list replies
+        you sent with id, reply_to, recipient and delivery status. Both lists
+        show newest first. Use limit (1-100, default 20) and pass next_before
+        as before for older items in the same list.
 
         By default a key recovers the ID, reply_to and receipts without text.
         lookup_not_found means no match in this snapshot. On lookup_unavailable,
@@ -797,33 +831,41 @@ def build(
             bool(key),
             bool(keys),
             sent_replies,
+            open_questions,
         )
         if sum(selectors) != 1:
             raise ValueError(
-                "Choose one of message_id, message_ids, key, keys or sent_replies=true."
+                "Choose one of message_id, message_ids, key, keys, "
+                "open_questions or sent_replies."
             )
         if counts and (details or own_replies or sent_replies):
             raise ValueError("Omit details, own_replies and sent_replies with counts.")
-        if sent_replies:
+        if sent_replies or open_questions:
             if own_replies or details:
-                raise ValueError("Omit own_replies and details with sent_replies.")
+                raise ValueError("Omit own_replies and details when listing messages.")
             page_size = limit or 20
             try:
                 page = await _read_mailbox(
                     db,
                     room,
                     role,
-                    "sent-replies",
+                    "open-questions" if open_questions else "sent-replies",
                     limit=page_size,
                     before=before or None,
                 )
             except _READ_ERRORS:
                 return lookup_error()
-            if not valid_sent_replies(page, room, role, members, page_size, before):
+            if open_questions:
+                valid = valid_open_questions(page, members, page_size, before)
+            else:
+                valid = valid_sent_replies(page, room, role, members, page_size, before)
+            if not valid:
                 return lookup_error()
             return tool_result(page)
         if limit or before:
-            raise ValueError("Use limit and before only with sent_replies=true.")
+            raise ValueError(
+                "Use limit and before only with open_questions or sent_replies."
+            )
         if own_replies:
             if key or keys or details:
                 raise ValueError("Omit key, keys and details with own_replies.")

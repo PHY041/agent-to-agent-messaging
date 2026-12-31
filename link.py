@@ -339,23 +339,31 @@ def cli():
         description="List your replies newest first, with their parent IDs and "
         "the recipient's delivery state. No text or retry keys are read.",
     )
-    sent.add_argument("room", metavar="ROOM")
-    _add_role(sent, metavar="ROLE")
-    sent.add_argument(
-        "--limit",
-        type=_page_size,
-        action=_SingleSelector,
-        hint="Choose one page size from 1 to 100.",
-        help="Replies per page (1-100, default 20)",
+    questions = commands.add_parser(
+        "open-questions",
+        allow_abbrev=False,
+        help="Find questions you sent that still need answers",
+        description="List your original messages still waiting on a recipient, "
+        "newest first. Show counts without names, text or retry keys.",
     )
-    sent.add_argument(
-        "--before",
-        type=_selector_id,
-        action=_SingleSelector,
-        hint="Use the previous page's next_before once.",
-        metavar="ID",
-        help="Show older replies using next_before from the same room and role",
-    )
+    for command, kind in ((sent, "replies"), (questions, "questions")):
+        command.add_argument("room", metavar="ROOM")
+        _add_role(command, metavar="ROLE")
+        command.add_argument(
+            "--limit",
+            type=_page_size,
+            action=_SingleSelector,
+            hint="Choose one page size from 1 to 100.",
+            help=f"{kind.title()} per page (1-100, default 20)",
+        )
+        command.add_argument(
+            "--before",
+            type=_selector_id,
+            action=_SingleSelector,
+            hint="Use the previous page's next_before once.",
+            metavar="ID",
+            help=f"Show older {kind} using next_before from the same room and role",
+        )
     for action, help_text in (
         ("lookup", "Recover a sent message or reply by its retry key"),
         (
@@ -921,6 +929,70 @@ def _check_page(after, limit):
     require(0 <= after <= MAX_ID, "Invalid cursor")
     if limit is not None:
         require(type(limit) is int and 1 <= limit <= 100, "Use a limit from 1 to 100")
+
+
+def recipient_counts(row):
+    """Count each original delivery once, regardless of follow-up replies."""
+    counts = dict(pending=0, acknowledged=0, answered=0)
+    for state in row["recipients"].values():
+        require(state in counts, "Invalid delivery state")
+        counts[state] += 1
+    return dict(id=row["id"], total=len(row["recipients"]), counts=counts)
+
+
+def open_questions(db, room, role, roles, limit, before):
+    """Page sent originals with outstanding recipients, in one read snapshot."""
+    _check_page(0, limit)
+    limit = 20 if limit is None else limit
+    ceiling = MAX_ID
+    if before is not None:
+        _validate_ids([before])
+        # The cursor remains valid if the last recipient has since replied.
+        anchor = db.execute(
+            """SELECT 1 FROM messages WHERE room=? AND source=? AND id=?
+               AND reply_to IS NULL""",
+            (room, role, before),
+        ).fetchone()
+        require(
+            anchor, "Use an original ID sent by this role in this room for --before"
+        )
+        ceiling = before - 1
+
+    # Page by original ID. Keep missing or malformed deliveries in the
+    # selection so validation can reject them instead of declaring completion.
+    rows = db.execute(
+        """SELECT m.id FROM messages m LEFT JOIN deliveries d ON d.message=m.id
+           WHERE m.room=? AND m.source=? AND m.reply_to IS NULL AND m.id<=?
+           GROUP BY m.id HAVING max(d.status IS NOT 'answered')
+           ORDER BY m.id DESC LIMIT ?""",
+        (room, role, ceiling, limit + 1),
+    ).fetchall()
+    if not rows:
+        return dict(statuses=[])
+    ids = [mid for (mid,) in rows[:limit]]
+    marks = id_placeholders(ids)
+    receipts = _status_rows(db, room, ids, marks, False)
+    answered = set()
+    for parent, author, first in db.execute(
+        f"""SELECT reply_to, source, min(id) FROM messages
+            WHERE room=? AND reply_to IN ({marks}) GROUP BY reply_to, source""",
+        (room, *ids),
+    ):
+        require(first > parent, "Invalid reply order")
+        answered.add((parent, author))
+    peers = roles - {role}
+    expected = set()
+    for row in receipts:
+        targets = row["recipients"]
+        require(targets and targets.keys() <= peers, "Invalid question recipients")
+        expected.update(
+            (row["id"], peer) for peer, state in targets.items() if state == "answered"
+        )
+    require(expected == answered, "Inconsistent reply receipt")
+    result = dict(statuses=[recipient_counts(row) for row in receipts])
+    if len(rows) > limit:
+        result["next_before"] = ids[-1]
+    return result
 
 
 def sent_replies(db, room, role, roles, limit, before):
@@ -1493,6 +1565,8 @@ def handle(db, args):
         return resume(db, room, args.role, args.limit, args.cursor)
     if action == "sent-replies":
         return sent_replies(db, room, args.role, roles, args.limit, args.before)
+    if action == "open-questions":
+        return open_questions(db, room, args.role, roles, args.limit, args.before)
     if action == "send":
         targets = set(args.to)
         require(
@@ -1758,7 +1832,7 @@ def run_mailbox_command(args):
         if args.replies_to is not None:
             require(1 <= args.replies_to <= MAX_ID, "Invalid parent ID")
     if (
-        args.action == "sent-replies"
+        args.action in ("sent-replies", "open-questions")
         or getattr(args, "own_replies", False)
         or getattr(args, "unanswered", False)
         or (pending and not pending_page)

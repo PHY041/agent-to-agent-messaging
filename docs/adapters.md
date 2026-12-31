@@ -416,7 +416,7 @@ The benchmark verifies that the retry returned ID 2, the update is pending and t
 
 Reconnect with the same room and sending role, even in read-only mode. Using the [lost ID example](protocol.md#how-can-i-recover-a-lost-message-id), call MCP `status` as the reviewer with `{"key":"check-1"}`. The result includes the reply ID, the original question ID in `reply_to` and each recipient's current status. It omits the text and key. Use `details=true` to include direct replies to that message.
 
-Choose one selector per call from `key`, [`keys`](#how-can-i-recover-several-replies-with-only-retry-keys), `message_id`, `message_ids` and [`sent_replies`](#how-do-i-find-sent-replies-without-ids-or-keys). The server supplies the role. Keep the original key in your own workflow state and avoid putting secrets in it.
+Choose one selector per call from `key`, [`keys`](#how-can-i-recover-several-replies-with-only-retry-keys), `message_id`, `message_ids`, [`open_questions`](#which-of-my-questions-still-need-answers) and [`sent_replies`](#how-do-i-find-sent-replies-without-ids-or-keys). The server supplies the role. Keep the original key in your own workflow state and avoid putting secrets in it.
 
 When a key lookup reports `isError=true`, inspect `structuredContent.code` if present. [Distinguish a completed read with no match from an unavailable mailbox](protocol.md#did-the-lookup-fail-or-is-the-key-missing). Invalid arguments and transport failures may have no structured code. In that case delivery is still unknown. A mailbox that becomes inaccessible during a session produces this result in `structuredContent`.
 
@@ -505,6 +505,22 @@ When `isError` is true, check `structuredContent.code`.
 - `lookup_unavailable` means the server could not verify the result.
 
 If the host times out first, the outcome is unknown. Keep the parent and cursor for the next read. Never automatically resend the question.
+
+### Which of my questions still need answers?
+
+Reconnect as the sender and call `status` with `{"open_questions":true,"limit":1}`. Read-only access is enough. In this example, one of two reviewers answered question 8. The other acknowledged it. There is another open question on the next page.
+
+```json
+{"statuses":[{"id":8,"total":2,"counts":{"pending":0,"acknowledged":1,"answered":1}}],"next_before":8}
+```
+
+Continue with `{"open_questions":true,"before":8}`. Stop when `next_before` is absent. To read the direct answers to question 8, call `inbox` with `{"replies_to":8}`.
+
+- The [CLI and MCP](protocol.md#which-sent-questions-are-still-open) list each outstanding original once, newest first. Results and numeric cursors omit names, text and keys. Any original message can appear, even a note that needs no response.
+- Use `limit` from 1 to 100 (default 20). Omit `before` to refresh. A completed question can still serve as a cursor. A reply ID or another sender's ID fails the read.
+- Counts are automatic. Omit other selectors, `details` and `own_replies`. An empty list means this snapshot has no more matches. A failed read gives no permission to resend.
+
+Run `python -B -m unittest tests.test_open_questions tests.test_mcp -k open_questions` with the [MCP dependencies](#test-without-a-model) to check both interfaces.
 
 ### How many reviewers answered each question?
 
