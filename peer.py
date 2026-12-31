@@ -626,8 +626,8 @@ def disable(db, s):
 
 # A receipt can arrive even when the relay's upload response was lost.
 # Join on the addressed leg, excluding forwarded observations and receipts.
-OUTBOX_STAGES = """
-        SELECT m.id, d.role, CASE
+OUTBOX_STAGE = """
+        CASE
             WHEN l.pair IS NULL THEN NULL
             WHEN d.status IN ('answered', 'acknowledged') THEN d.status
             WHEN d.status IS NOT 'pending' THEN NULL
@@ -636,11 +636,15 @@ OUTBOX_STAGES = """
             WHEN w.direction IS NOT 'out' THEN NULL
             WHEN w.sent=0 THEN 'upload_unconfirmed'
             WHEN w.sent=1 THEN 'awaiting_receipt'
-        END AS stage
+        END"""
+OUTBOX_JOINS = """
         FROM messages m
         LEFT JOIN deliveries d ON d.message=m.id
         LEFT JOIN phone.legs l ON l.room=m.room AND l.role=d.role
-        LEFT JOIN phone.wire w ON w.pair=l.pair AND w.mid=m.id
+        LEFT JOIN phone.wire w ON w.pair=l.pair AND w.mid=m.id"""
+OUTBOX_STAGES = f"""
+        SELECT m.id, d.role, {OUTBOX_STAGE} AS stage
+        {OUTBOX_JOINS}
         WHERE m.room=? AND m.source='me'"""
 
 
@@ -1092,12 +1096,21 @@ def options():
             "have no roster. Sync an active call first to refresh it."
         ),
     )
-    calls.add_argument(
+    view = calls.add_mutually_exclusive_group()
+    view.add_argument(
         "--pending",
         action="store_true",
         help=(
             "List only calls with pending direct messages, oldest first. "
             "Counts include messages from closed connections. No message text."
+        ),
+    )
+    view.add_argument(
+        "--uploads",
+        action="store_true",
+        help=(
+            "List calls with queued or unconfirmed uploads, oldest first. "
+            "Show how many deliveries still need pairing. No sync or message text."
         ),
     )
     subs.add_parser(
@@ -1284,6 +1297,8 @@ def options():
         parser.error("specify --call ROOM before the command, using the ID from calls")
     if args.command == "calls" and args.pending and args.call:
         parser.error("omit --call for calls --pending or use --call ROOM inbox")
+    if args.command == "calls" and args.uploads and args.call:
+        parser.error("omit --call for calls --uploads or use --call ROOM outbox")
     if (
         args.command == "outbox"
         and args.counts
@@ -1395,6 +1410,51 @@ def call_summary(room, rows):
     )
 
 
+def upload_calls(db):
+    """Find local sends still awaiting upload confirmation across open legs."""
+    # Aggregate by destination before reading pairing state. Keep invalid stages
+    # in the result so an inconsistent profile cannot look like an empty queue.
+    rows = db.execute(
+        f"""WITH deliveries_by_stage AS (
+            SELECT m.room, d.role, min(m.id) AS oldest, count(*) AS total,
+                   {OUTBOX_STAGE} AS stage
+            {OUTBOX_JOINS}
+            WHERE m.source='me' AND d.status IS NOT 'acknowledged'
+                  AND d.status IS NOT 'answered'
+            GROUP BY m.room, d.role, stage
+            HAVING stage IS NULL OR stage IN ('queued', 'upload_unconfirmed')
+        )
+        SELECT q.room, q.role, q.oldest, q.total, q.stage, r.roles, l.pair, l.state
+        FROM deliveries_by_stage q
+        LEFT JOIN rooms r ON r.name=q.room
+        LEFT JOIN phone.legs l ON l.room=q.room AND l.role=q.role
+        ORDER BY q.oldest"""
+    )
+    calls = {}
+    for room, role, oldest, total, stage, raw, pair, state in rows:
+        check(stage in ("queued", "upload_unconfirmed") and oldest > 0)
+        roles = json.loads(raw)
+        check(
+            isinstance(roles, list) and "me" in roles and role in roles and role != "me"
+        )
+        leg = json.loads(state)
+        check(
+            isinstance(leg, dict)
+            and leg.get("pair") == pair
+            and leg.get("role") == role
+            and type(leg.get("ready")) is bool
+        )
+        if room not in calls:
+            calls[room] = dict(
+                call=room, queued=0, upload_unconfirmed=0, waiting_for_pairing=0
+            )
+        entry = calls[room]
+        entry[stage] += total
+        if pairing_state(leg) != "joined":
+            entry["waiting_for_pairing"] += total
+    return list(calls.values())
+
+
 def pending_calls(db):
     """Count pending inbox items per sender without fetching text or leg state."""
     rows = db.execute(
@@ -1450,6 +1510,8 @@ def dispatch(db, args):
         check(db.in_transaction)
         return link.handle(db, ack_command(args))
     if op == "calls":
+        if getattr(args, "uploads", False):
+            return upload_calls(db)
         if getattr(args, "pending", False):
             return pending_calls(db)
         rows = db.execute("SELECT room,state FROM phone.legs ORDER BY room,role")

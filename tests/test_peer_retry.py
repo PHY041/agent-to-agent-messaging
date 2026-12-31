@@ -1302,6 +1302,90 @@ class PeerRetryTests(unittest.TestCase):
             expected = peer.link.recipients(self.db, row["id"])
             self.assertEqual(list(row["delivery"].items()), list(expected.items()))
 
+    def test_calls_uploads_orders_by_oldest_remaining_send_across_calls(self):
+        a, b, c = (
+            self.dialed_leg(1),
+            self.dialed_leg(2),
+            self.dialed_leg(3, ready=False),
+        )
+        first = peer.add_call(self.db, [a])
+        other = peer.add_call(self.db, [b, c])
+        with peer.transaction(self.db):
+            old = peer.post(self.db, first, "First")
+            mid = peer.post(self.db, other, "Private", key="peer:draft")
+            incoming = peer.post(self.db, first, "Question", source=a["role"])
+            peer.post(self.db, first, "Answer", incoming)
+            self.db.execute(
+                "INSERT INTO phone.wire VALUES(?,?,?,'private','out',0)",
+                (b["pair"], peer.wire.new_id(), mid),
+            )
+        read = ("calls", "--uploads")
+        one = dict(call=first, queued=2, upload_unconfirmed=0, waiting_for_pairing=0)
+        two = dict(call=other, queued=1, upload_unconfirmed=1, waiting_for_pairing=1)
+        self.assertEqual(self.cli(*read), [one, two])
+        with peer.transaction(self.db):
+            self.db.execute(
+                "INSERT INTO phone.wire VALUES(?,?,?,NULL,'out',1)",
+                (a["pair"], peer.wire.new_id(), old),
+            )
+            self.assertEqual(self.cli(*read), [one, two])
+        self.assertEqual(self.cli(*read), [two, dict(one, queued=1)])
+
+    def test_calls_uploads_only_counts_addressed_open_legs_without_writes(self):
+        a, b, c = (self.dialed_leg(i) for i in range(1, 4))
+        room = peer.add_call(self.db, [a, b, c])
+        self.cli("--call", room, "send", "--to", a["role"], "--key", "private")
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "All")
+            peer.disable(self.db, b)
+            peer.post(self.db, room, "Incoming", source=c["role"])
+        stores = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [path.read_bytes() for path in stores]
+        result = self.invoke("calls", "--uploads", text="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(
+            json.loads(result.stdout),
+            [dict(call=room, queued=3, upload_unconfirmed=0, waiting_for_pairing=0)],
+        )
+        self.assertEqual([path.read_bytes() for path in stores], before)
+
+    def test_calls_uploads_rejects_inconsistent_routes_without_partial_results(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        first = peer.add_call(self.db, [a])
+        other = peer.add_call(self.db, [b])
+        with peer.transaction(self.db):
+            peer.post(self.db, first, "Valid")
+            peer.post(self.db, other, "Private")
+        for bad in (dict(b, ready=1), dict(b, role=a["role"]), {}, None):
+            if bad is None:
+                self.db.execute("DELETE FROM phone.legs WHERE room=?", (other,))
+            else:
+                peer.save(self.db, dict(bad, pair=b["pair"], token="private-token"))
+            error = self.cli("calls", "--uploads", reject=True)
+            for value in (
+                first,
+                other,
+                b["pair"],
+                b["number"],
+                "private-token",
+                "Private",
+            ):
+                self.assertNotIn(value, error)
+
+    def test_calls_uploads_requires_profile_scope_and_leaves_new_profiles_alone(self):
+        read = ("calls", "--uploads")
+        self.cli(*self.call, *read, reject=True)
+        self.cli(*read, "--pending", reject=True)
+        self.cli("calls", "--upl", reject=True)
+        profile = self.home / "new"
+        self.assertEqual(self.cli(*read, profile=profile), [])
+        self.assertFalse(profile.exists())
+        profile.mkdir(mode=0o700)
+        (profile / "mail.db").write_bytes((self.home / "mail.db").read_bytes())
+        self.cli(*read, profile=profile, reject=True)
+        self.assertFalse((profile / "phone.db").exists())
+
     def test_pending_calls_order_changes_when_the_oldest_message_is_handled(self):
         other = self.new_call()
         with peer.transaction(self.db):
@@ -1346,16 +1430,7 @@ class PeerRetryTests(unittest.TestCase):
         self.assertEqual(self.cli(*read), [dict(row, from_closed=3)])
         self.assertEqual([path.read_bytes() for path in stores], before)
 
-    def test_pending_calls_count_all_pages_without_reading_content_or_keys(self):
-        rooms = [self.room, self.new_call(), self.new_call()]
-        with peer.transaction(self.db):
-            for room in rooms:
-                for i in range(105):
-                    peer.post(self.db, room, str(i), source="friend")
-                self.db.execute(
-                    "INSERT INTO phone.views(room,seat,body) VALUES(?,2,'passive')",
-                    (room,),
-                )
+    def read_counts_without_message_text(self, read):
         queries = []
 
         def metadata_only(action, table, column, *_):
@@ -1366,13 +1441,44 @@ class PeerRetryTests(unittest.TestCase):
         self.db.set_authorizer(metadata_only)
         self.db.set_trace_callback(queries.append)
         try:
-            result = peer.pending_calls(self.db)
+            result = read(self.db)
         finally:
             self.db.set_trace_callback(None)
             self.db.set_authorizer(None)
         self.assertEqual(len(queries), 1)
+        return result
+
+    def test_calls_uploads_count_all_copies_without_reading_content_or_keys(self):
+        rooms = [
+            peer.add_call(
+                self.db, [self.dialed_leg(i), self.dialed_leg(i + 1, ready=False)]
+            )
+            for i in (1, 3)
+        ]
+        with peer.transaction(self.db):
+            for room in rooms:
+                for i in range(105):
+                    peer.post(self.db, room, str(i))
         self.assertEqual(
-            result,
+            self.read_counts_without_message_text(peer.upload_calls),
+            [
+                dict(call=r, queued=210, upload_unconfirmed=0, waiting_for_pairing=105)
+                for r in rooms
+            ],
+        )
+
+    def test_pending_calls_count_all_pages_without_reading_content_or_keys(self):
+        rooms = [self.room, self.new_call(), self.new_call()]
+        with peer.transaction(self.db):
+            for room in rooms:
+                for i in range(105):
+                    peer.post(self.db, room, str(i), source="friend")
+                self.db.execute(
+                    "INSERT INTO phone.views(room,seat,body) VALUES(?,2,'passive')",
+                    (room,),
+                )
+        self.assertEqual(
+            self.read_counts_without_message_text(peer.pending_calls),
             [
                 dict(call=r, pending=105, originals=105, replies=0, from_closed=0)
                 for r in rooms
