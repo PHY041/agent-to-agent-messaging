@@ -1237,17 +1237,36 @@ def dispatch(db, args):
     run(db, room, args)
 
 
+def empty_profile(home):
+    """A new profile lists no calls. Never initialize or repair one on a read."""
+    try:
+        home.lstat()
+    except FileNotFoundError:
+        return True
+    check_home(home)
+    for name in ("mail.db", "phone.db"):
+        try:
+            (home / name).lstat()
+        except FileNotFoundError:
+            continue
+        return False
+    return True
+
+
 def main():
     os.umask(0o077)
     args = options()
     try:
-        if args.command in ("lookup", "replies", "outbox"):
+        if args.command == "calls" and empty_profile(args.home):
+            print("[]")
+            return
+        if args.command in ("lookup", "replies", "outbox", "calls"):
             check_home(args.home)
             database = link.read_snapshot(args.home / "mail.db")
         else:
             database = closing(store(args.home))
         with database as db:
-            if args.command == "outbox":
+            if args.command in ("outbox", "calls"):
                 phone = (args.home / "phone.db").absolute()
                 check(not phone.is_symlink() and phone.is_file())
                 db.execute("ATTACH DATABASE ? AS phone", (phone.as_uri() + "?mode=ro",))
@@ -1269,6 +1288,10 @@ def main():
         subprocess.SubprocessError,
         RecursionError,
     ):
+        if args.command == "calls":
+            sys.exit(
+                "Cannot read calls. Check the private profile and both database files."
+            )
         if args.command == "outbox":
             sys.exit(
                 "Cannot verify the outbox. Check the profile, call and send ID or key."

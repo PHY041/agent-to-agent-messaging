@@ -287,6 +287,37 @@ class PeerRetryTests(unittest.TestCase):
             self.cli(*self.call, op, "--key", "missing", profile=missing, reject=True)
             self.assertFalse(missing.exists())
 
+    def test_calls_read_last_commit_while_a_writer_is_active(self):
+        (leg,) = peer.legs(self.db, self.room)
+        leg.update(ready=True, conference=False, side="owner")
+        peer.save(self.db, leg)
+        with peer.transaction(self.db):
+            self.db.execute("UPDATE phone.legs SET state=NULL")
+            [before] = self.cli("calls")
+            self.assertEqual(before["roster"]["joined"], 2)
+        [after] = self.cli("calls")
+        self.assertEqual(after["active"], 0)
+        self.assertIsNone(after["roster"])
+
+    def test_calls_leave_missing_and_empty_profiles_untouched(self):
+        profile = self.home / "new"
+        self.assertEqual(self.cli("calls", profile=profile), [])
+        self.assertFalse(profile.exists())
+        profile.mkdir(mode=0o700)
+        self.assertEqual(self.cli("calls", profile=profile), [])
+        self.assertEqual(list(profile.iterdir()), [])
+
+    def test_calls_cannot_initialize_a_partial_profile(self):
+        for name in ("mail.db", "phone.db"):
+            with self.subTest(name=name):
+                profile = self.home / ("only-" + name)
+                profile.mkdir(mode=0o700)
+                raw = (self.home / name).read_bytes()
+                (profile / name).write_bytes(raw)
+                self.cli("calls", profile=profile, reject=True)
+                self.assertEqual(list(profile.iterdir()), [profile / name])
+                self.assertEqual((profile / name).read_bytes(), raw)
+
     def test_invalid_batch_bounds_fail_before_opening_a_profile(self):
         missing = self.home / "missing"
         for command in ("sync", "run"):

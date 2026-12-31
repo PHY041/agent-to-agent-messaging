@@ -202,7 +202,9 @@ Plain `run` can start the next cycle immediately to forward it. For manual sync,
 
 ## How many people have joined?
 
-Run `.venv/bin/python peer.py calls` to see the locally saved counts. They cannot confirm who is online or who received a message. If `unsent_invite` is true, [recover the invitation](#recover-after-an-interruption) first. To refresh an open call, run `.venv/bin/python peer.py --call ROOM sync`, check `failed`, then run `calls` again.
+Run `.venv/bin/python peer.py calls` to read the last committed counts, even while a worker is preparing an update. A new profile returns `[]` without creating files. If only one database is present, the command reports an error and leaves it alone.
+
+The counts cannot confirm who is online or who received a message. If `unsent_invite` is true, [recover the invitation](#recover-after-an-interruption) first. To refresh an open call, run `.venv/bin/python peer.py --call ROOM sync`, check `failed`, then run `calls` again.
 
 In a direct call or as conference host, read `roster`. Both `seats` (planned total) and `joined` (you plus connected peers) include you. If you invited five guests, three joined, one invitation is still ringing and one connection closed, you’ll see
 
@@ -344,7 +346,9 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 
 ### 有多少人已加入通话？
 
-运行 `.venv/bin/python peer.py calls` 查看本机保存的连接状态。结果无法证明对方在线或已收到消息。若 `unsent_invite` 为真，请先[恢复邀请](#recover-after-an-interruption)。要刷新仍在进行的通话，运行 `.venv/bin/python peer.py --call ROOM sync`，检查 `failed`，再运行 `calls`。
+运行 `.venv/bin/python peer.py calls` 查看本机连接状态。后台正在写入时，仍可读取上一次已提交的数据。新配置返回 `[]`，不会创建文件。若只剩一个数据库文件，命令会报错并保留原文件。
+
+结果无法证明对方在线或已收到消息。若 `unsent_invite` 为真，请先[恢复邀请](#recover-after-an-interruption)。要刷新仍在进行的通话，运行 `.venv/bin/python peer.py --call ROOM sync`，检查 `failed`，再运行 `calls`。
 
 一对一通话的双方和多人通话的主持人可以看 `roster`。计划席位数 `seats` 和已加入人数 `joined` 都包括自己。假设主持人邀请了五位来宾，三位已加入，一位还在响铃，一位的连接已关闭，主持人会看到
 
