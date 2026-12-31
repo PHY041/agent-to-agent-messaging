@@ -1,8 +1,10 @@
 """Retry offline peer sends from a new CLI process after losing stdout."""
 
+from argparse import Namespace
 from importlib.util import find_spec
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -287,6 +289,139 @@ class PeerRetryTests(unittest.TestCase):
         for op in ("lookup", "replies", "outbox"):
             self.cli(*self.call, op, "--key", "missing", profile=missing, reject=True)
             self.assertFalse(missing.exists())
+
+    def test_inbox_mixes_new_questions_and_replies_without_changing_receipts(self):
+        elsewhere = self.new_call()
+        with peer.transaction(self.db):
+            peer.post(self.db, elsewhere, "elsewhere", source="friend")
+            question = peer.post(self.db, self.room, "review?")
+            answer = peer.post(self.db, self.room, "ok", question, "friend")
+            new = peer.post(self.db, self.room, "next?", source="friend")
+            handled = peer.post(self.db, self.room, "earlier", source="friend")
+            peer.post(self.db, self.room, "done", handled)
+            for parent in (None, question):
+                mid = peer.post(self.db, self.room, "seen", parent, "friend")
+                peer.link.handle(
+                    self.db, Namespace(action="ack", id=mid, room=self.room, role="me")
+                )
+            self.db.execute(
+                "INSERT INTO phone.views(room,seat,body) VALUES(?,2,'passive')",
+                (self.room,),
+            )
+        read = (*self.call, "inbox")
+        first = dict(
+            id=answer, source="friend", to=["me"], text="ok", reply_to=question
+        )
+        last = dict(id=new, source="friend", to=["me"], text="next?", reply_to=None)
+        self.assertEqual(self.cli(*read), dict(room=self.room, messages=[first, last]))
+        self.assertEqual(
+            self.cli(*read, "--limit", "1"),
+            dict(room=self.room, messages=[first], next_after=answer),
+        )
+        self.assertEqual(
+            self.cli(*read, "--after", str(answer), "--limit", "1"),
+            dict(room=self.room, messages=[last]),
+        )
+        self.assertEqual(peer.link.recipients(self.db, answer), {"me": "pending"})
+        reply = (*self.call, "send", "--reply", str(new), "--key", "review")
+        self.cli(*reply, lose=True)
+        self.assertTrue(self.cli(*reply)["duplicate"])
+        self.assertEqual(self.cli(*read), dict(room=self.room, messages=[first]))
+
+    def test_inbox_pages_before_reading_text_and_ignores_a_handled_tail(self):
+        with peer.transaction(self.db):
+            ids = [
+                peer.post(self.db, self.room, str(i), source="friend")
+                for i in range(21)
+            ]
+            tail = peer.post(self.db, self.room, "already handled", source="friend")
+            peer.post(self.db, self.room, "done", tail)
+            for mid in (ids[-1], tail):
+                self.db.execute(
+                    "UPDATE messages SET body=CAST(X'ff' AS TEXT) WHERE id=?", (mid,)
+                )
+        read = (*self.call, "inbox")
+        page = self.cli(*read)
+        self.assertEqual([m["id"] for m in page["messages"]], ids[:-1])
+        self.assertEqual(page["next_after"], ids[-2])
+        self.db.execute("UPDATE messages SET body='last' WHERE id=?", (ids[-1],))
+        last = self.cli(*read, "--after", str(page["next_after"]), "--limit", "1")
+        self.assertEqual([m["text"] for m in last["messages"]], ["last"])
+        self.assertNotIn("next_after", last)
+        self.assertEqual(
+            self.cli(*read, "--after", str(ids[-1])), dict(room=self.room, messages=[])
+        )
+
+    def test_inbox_reads_one_committed_mailbox_after_hangup(self):
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "saved", source="friend")
+        read = (*self.call, "inbox")
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "follow-up", source="friend")
+            before = self.cli(*read)
+            self.assertEqual([m["id"] for m in before["messages"]], [mid])
+        (leg,) = peer.legs(self.db, self.room)
+        peer.disable(self.db, leg)
+        saved = self.cli(*read)
+        self.assertEqual(len(saved["messages"]), 2)
+        copy = self.home / "copy"
+        copy.mkdir(mode=0o700)
+        raw = (self.home / "mail.db").read_bytes()
+        (copy / "mail.db").write_bytes(raw)
+        self.assertEqual(self.cli(*read, profile=copy), saved)
+        self.assertEqual((copy / "mail.db").read_bytes(), raw)
+        self.assertFalse((copy / "phone.db").exists())
+
+    def test_inbox_checks_both_kinds_of_receipts_before_fetching_text(self):
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "first", source="friend")
+            sent = peer.post(self.db, self.room, "question")
+            peer.post(self.db, self.room, "reply", sent, "friend")
+            self.db.execute(
+                "UPDATE deliveries SET status='pending' WHERE message=?", (sent,)
+            )
+
+        def no_text(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and column in ("body", "token"):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.db.set_authorizer(no_text)
+        try:
+            args = Namespace(
+                command="inbox",
+                call=self.room,
+                origin=peer.DEFAULT,
+                after=None,
+                limit=None,
+            )
+            with self.assertRaises(ValueError):
+                peer.dispatch(self.db, args)
+        finally:
+            self.db.set_authorizer(None)
+        self.cli(*self.call, "inbox", reject=True)
+
+    def test_inbox_requires_a_known_call_and_bounded_page(self):
+        read = (*self.call, "inbox")
+        self.assertEqual(
+            self.cli(*read, "--limit", "100", "--after", "0"),
+            dict(room=self.room, messages=[]),
+        )
+        self.cli("inbox", reject=True)
+        self.cli("--call", "missing", "inbox", reject=True)
+        missing = self.home / "missing"
+        self.cli(*read, profile=missing, reject=True)
+        self.assertFalse(missing.exists())
+        for flags in (
+            ("--after", "-1"),
+            ("--after", str(2**63)),
+            ("--limit", "0"),
+            ("--limit", "101"),
+            ("--limit", "1", "--limit", "2"),
+            ("--after", "0", "--after", "1"),
+        ):
+            with self.subTest(flags=flags):
+                self.cli(*read, *flags, reject=True)
 
     def test_history_keeps_replies_receipts_and_observations_in_one_snapshot(self):
         with peer.transaction(self.db):

@@ -1047,15 +1047,26 @@ def options():
         action="store_true",
         help="Skip replies you acknowledged or answered",
     )
-    replies.add_argument(
-        "--after", type=int, action=SingleOption, help="Previous next_after"
+    inbox = subs.add_parser(
+        "inbox",
+        allow_abbrev=False,
+        help="Read pending questions and replies across one call",
+        description=(
+            "Use --call ROOM before inbox. Read pending messages addressed to you "
+            "without syncing or changing receipts. Output includes text. "
+            "Omit --after to revisit earlier pending items."
+        ),
     )
-    replies.add_argument(
-        "--limit",
-        type=int,
-        action=SingleOption,
-        help="Page size from 1 to 100 (default 20)",
-    )
+    for page in (inbox, replies):
+        page.add_argument(
+            "--after", type=int, action=SingleOption, help="Previous next_after"
+        )
+        page.add_argument(
+            "--limit",
+            type=int,
+            action=SingleOption,
+            help="Page size from 1 to 100 (default 20)",
+        )
     worker = subs.add_parser(
         "run",
         help="Sync this call. No automated replies by default.",
@@ -1095,7 +1106,8 @@ def options():
     if args.home is None:
         args.home = Path.home() / ".agent-mail" / "peer"
     needs_call = (
-        args.command in ("replies", "outbox") or getattr(args, "key", None) is not None
+        args.command in ("inbox", "replies", "outbox")
+        or getattr(args, "key", None) is not None
     )
     if args.call == "" or (needs_call and not args.call):
         parser.error("specify --call ROOM before the command, using the ID from calls")
@@ -1219,6 +1231,18 @@ def dispatch(db, args):
             and db.execute("SELECT 1 FROM phone.legs WHERE room=?", (room,)).fetchone()
         )
         return outbox(db, room, mid=args.id, key=retry_token(args))
+    if op == "inbox":
+        check(args.call)
+        return link.handle(
+            db,
+            argparse.Namespace(
+                action="pending-inbox",
+                room=room,
+                role="me",
+                after=args.after,
+                limit=args.limit,
+            ),
+        )
     if op == "replies":
         check(args.call and (args.parent is None) != (args.key is None))
         return link.handle(
@@ -1286,7 +1310,7 @@ def main():
         if args.command == "calls" and empty_profile(args.home):
             print("[]")
             return
-        if args.command in ("lookup", "replies", "outbox", "calls", "history"):
+        if args.command in ("lookup", "inbox", "replies", "outbox", "calls", "history"):
             check_home(args.home)
             database = link.read_snapshot(args.home / "mail.db")
         else:
@@ -1328,6 +1352,8 @@ def main():
             sys.exit(
                 "Cannot verify the outbox. Check the profile, call and send ID or key."
             )
+        if args.command == "inbox":
+            sys.exit("Cannot read the inbox. Check the profile, call and page options.")
         if args.command == "replies":
             sys.exit(
                 "Cannot read replies. Check the profile, call, original key or ID, "

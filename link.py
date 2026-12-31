@@ -1022,6 +1022,49 @@ def _outstanding_ids(db, room, role, ids, *, replies):
     return pending, skipped
 
 
+def _pending_inbox(db, args, roles):
+    """Page pending originals and replies together in one read transaction."""
+    after = 0 if args.after is None else args.after
+    limit = 20 if args.limit is None else args.limit
+    _check_page(after, limit)
+    candidates = db.execute(
+        """SELECT m.id, m.source, m.reply_to FROM messages m
+           JOIN deliveries d ON d.message=m.id
+           WHERE m.room=? AND m.id>? AND m.source<>?
+           AND d.role=? AND d.status='pending'
+           ORDER BY m.id LIMIT ?""",
+        (args.room, after, args.role, args.role, limit + 1),
+    ).fetchall()
+    if not candidates:
+        return dict(room=args.room, messages=[])
+
+    # Check the whole selected page before reading any bodies. Replies also
+    # need a matching parent receipt. The lookahead contributes only a cursor.
+    page = candidates[:limit]
+    require(all(source in roles for _, source, _ in page), "Unknown sender")
+    for replies in (False, True):
+        ids = [mid for mid, _, parent in page if (parent is not None) == replies]
+        if ids:
+            _, skipped = _outstanding_ids(
+                db, args.room, args.role, ids, replies=replies
+            )
+            require(not skipped, "Inconsistent pending delivery")
+    result = read_messages(
+        db,
+        argparse.Namespace(
+            action="inbox",
+            room=args.room,
+            role=args.role,
+            only=None,
+            after=None,
+            ids=[mid for mid, _, _ in page],
+        ),
+    )
+    if len(candidates) > limit:
+        result["next_after"] = page[-1][0]
+    return result
+
+
 def read_messages(db, args):
     """Select addressed mail in SQLite and preserve each group's delivery order."""
     inbox = args.action == "inbox"
@@ -1449,6 +1492,8 @@ def handle(db, args):
         return post(db, args, args.to)
     if action in ("inbox", "thread"):
         return read_messages(db, args)
+    if action == "pending-inbox":
+        return _pending_inbox(db, args, roles)
     if action == "lookup-many":
         return _lookup_many(db, args)
     if action in ("status", "statuses", "lookup"):
