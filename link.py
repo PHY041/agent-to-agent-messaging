@@ -161,7 +161,7 @@ class _SingleSelector(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
-def _selector_id(value):
+def selector_id(value):
     # argparse's default integer conversion includes the supplied value.
     try:
         return int(value)
@@ -356,12 +356,12 @@ def cli():
     )
     original.add_argument("room", metavar="ROOM")
     select = original.add_mutually_exclusive_group(required=True)
-    select.add_argument("id", metavar="ID", type=_selector_id, nargs="?")
+    select.add_argument("id", metavar="ID", type=selector_id, nargs="?")
     select.add_argument(
         "--ids",
         action=_SingleSelector,
         hint="Supply all selected IDs after one --ids.",
-        type=_selector_id,
+        type=selector_id,
         nargs="+",
         metavar="ID",
         help=f"Read 1-{SENT_QUESTION_LIMIT} distinct originals in request order",
@@ -386,7 +386,7 @@ def cli():
         )
         command.add_argument(
             "--before",
-            type=_selector_id,
+            type=selector_id,
             action=_SingleSelector,
             hint="Use the previous page's next_before once.",
             metavar="ID",
@@ -511,7 +511,7 @@ def cli():
                 "--replies-to",
                 action=_SingleSelector,
                 hint="Choose one parent ID. Acknowledge each parent's replies separately.",
-                type=_selector_id,
+                type=selector_id,
                 metavar="PARENT",
                 help="Require every selected ID to be a direct reply to this message "
                 "you sent. A mismatch leaves all deliveries unchanged.",
@@ -551,7 +551,7 @@ def cli():
                 "--only",
                 action=_SingleSelector,
                 hint="Use inbox with --ids to read several addressed messages.",
-                type=_selector_id,
+                type=selector_id,
                 metavar="ID",
                 help="Read one addressed message by its own ID. For a reply, "
                 "use the id in resume. Its reply_to identifies the parent.",
@@ -582,7 +582,7 @@ def cli():
                 action=_SingleSelector,
                 hint="Use statuses with --details for several parent IDs, "
                 "then inbox with --ids for the returned reply IDs.",
-                type=_selector_id,
+                type=selector_id,
                 metavar="PARENT",
                 help="Read direct replies to a message you sent, including acknowledged "
                 "ones. Defaults to 20 per page. Keep this filter with --after. "

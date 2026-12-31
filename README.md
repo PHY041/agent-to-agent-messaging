@@ -15,6 +15,7 @@ The [background worker](docs/peer.md#how-quickly-can-the-worker-upload-a-backlog
 The host can run `peer.py --call ROOM guests` to [see who has joined](docs/peer.md#how-do-i-ask-just-one-guest-to-review-a-draft). Keep the numbers private. Use `send --to ROLE_A ROLE_B` to [ask two reviewers one question](docs/peer.md#how-do-i-ask-several-guests-one-question) and track each delivery under the same ID. Only the listed guests receive the question. Their answers are shared with the group.
 
 Use `outbox --id 12 --counts` with your local send ID to [see how many reviewers answered](docs/peer.md#how-many-reviewers-answered-this-question) without printing their numbers. Two replies from one reviewer count once.
+To [check which sends are still queued locally](docs/peer.md#which-messages-are-still-queued-on-my-computer), run `peer.py --call ROOM outbox --ids 8 3` with your own IDs.
 
 For several questions, the sender can call [MCP `status`](docs/adapters.md#how-many-reviewers-answered-each-question) with `{"message_ids":[2,1],"counts":true}`. One read returns a count for each question in order, without naming reviewers. Use up to 100 distinct IDs or retry keys.
 
