@@ -698,9 +698,74 @@ def _outbox_counts(mid, recipients):
     return dict(id=mid, total=len(recipients), counts=stages)
 
 
-def outbox(db, room, *, mid=None, ids=None, key=None, reply_to=None, counts=False):
+def _outbox_uploads(db, room, after, limit):
+    """Page by local send, retaining every addressed delivery of each match."""
+    after = 0 if after is None else after
+    limit = 20 if limit is None else limit
+    check(type(after) is int and 0 <= after <= link.MAX_ID)
+    check(type(limit) is int and 1 <= limit <= 100)
+    if after:
+        # A concurrent sync can finish the previous page's last send.
+        check(
+            db.execute(
+                "SELECT 1 FROM messages WHERE room=? AND source='me' AND id=?",
+                (room, after),
+            ).fetchone()
+        )
+
+    # Filter before limiting IDs. Keep unknown stages so an inconsistent
+    # delivery fails the read instead of silently disappearing from the queue.
+    rows = db.execute(
+        f"""WITH selected AS (
+            SELECT DISTINCT m.id
+            {OUTBOX_JOINS}
+            WHERE m.room=? AND m.source='me' AND m.id>?
+              AND coalesce(({OUTBOX_STAGE}) IN ('queued','upload_unconfirmed'), 1)
+            ORDER BY m.id LIMIT ?
+        )
+        SELECT m.id, m.reply_to, d.role, {OUTBOX_STAGE}, p.source, received.status
+        {OUTBOX_JOINS}
+        LEFT JOIN messages p ON p.id=m.reply_to AND p.room=m.room
+        LEFT JOIN deliveries received ON received.message=p.id AND received.role='me'
+        WHERE m.id IN (SELECT id FROM selected)
+        ORDER BY m.id""",
+        (room, after, limit + 1),
+    )
+    statuses = []
+    for (mid, parent), group in groupby(rows, key=lambda row: row[:2]):
+        recipients = {}
+        for _, _, role, stage, author, receipt in group:
+            check(stage and role != "me" and role not in recipients)
+            if parent is not None:
+                check(type(parent) is int and 0 < parent < mid)
+                check(role == author and receipt == "answered")
+            recipients[role] = stage
+        statuses.append(dict(_outbox_counts(mid, recipients), reply_to=parent))
+    result = dict(statuses=statuses[:limit])
+    if len(statuses) > limit:
+        result["next_after"] = statuses[limit - 1]["id"]
+    return result
+
+
+def outbox(
+    db,
+    room,
+    *,
+    mid=None,
+    ids=None,
+    key=None,
+    reply_to=None,
+    counts=False,
+    uploads=False,
+    after=None,
+    limit=None,
+):
     """Check a call, selected local sends or our replies to one incoming ID."""
-    check(sum(x is not None for x in (mid, ids, key, reply_to)) <= 1)
+    selectors = sum(x is not None for x in (mid, ids, key, reply_to))
+    if uploads:
+        check(not selectors)
+        return _outbox_uploads(db, room, after, limit)
+    check(selectors <= 1 and after is None and limit is None)
     check(not counts or mid is not None or ids is not None or key is not None)
     if reply_to is not None:
         return reply_stages(db, room, reply_to)
@@ -1167,6 +1232,14 @@ def options():
     )
     selected = inspect.add_mutually_exclusive_group()
     selected.add_argument(
+        "--uploads",
+        action="store_true",
+        help=(
+            "Find sends with queued or unconfirmed uploads, oldest first. "
+            "Use --limit and --after to page through local IDs, parents and counts."
+        ),
+    )
+    selected.add_argument(
         "--id", action=SingleOption, type=int, help="Local queued ID of your send"
     )
     selected.add_argument(
@@ -1240,13 +1313,14 @@ def options():
         ),
     )
     ack.add_argument("ids", metavar="ID", type=int, nargs="+")
-    for page in (inbox, replies):
+    for page in (inbox, replies, inspect):
+        number = link.selector_id if page is inspect else int
         page.add_argument(
-            "--after", type=int, action=SingleOption, help="Previous next_after"
+            "--after", type=number, action=SingleOption, help="Previous next_after"
         )
         page.add_argument(
             "--limit",
-            type=int,
+            type=number,
             action=SingleOption,
             help="Page size from 1 to 100 (default 20)",
         )
@@ -1299,14 +1373,11 @@ def options():
         parser.error("omit --call for calls --pending or use --call ROOM inbox")
     if args.command == "calls" and args.uploads and args.call:
         parser.error("omit --call for calls --uploads or use --call ROOM outbox")
-    if (
-        args.command == "outbox"
-        and args.counts
-        and args.id is None
-        and args.ids is None
-        and args.key is None
-    ):
-        parser.error("outbox --counts requires --id ID, --ids ID ... or --key KEY")
+    if args.command == "outbox" and not args.uploads:
+        if args.after is not None or args.limit is not None:
+            parser.error("outbox --after and --limit require --uploads")
+        if args.counts and args.id is None and args.ids is None and args.key is None:
+            parser.error("outbox --counts requires --id, --ids, --key or --uploads")
     if args.command == "send" and args.if_unanswered:
         if (
             not RETRY_KEY.fullmatch(args.key or "")
@@ -1583,6 +1654,9 @@ def dispatch(db, args):
             key=retry_token(args),
             reply_to=getattr(args, "reply_to", None),
             counts=getattr(args, "counts", False),
+            uploads=getattr(args, "uploads", False),
+            after=getattr(args, "after", None),
+            limit=getattr(args, "limit", None),
         )
     if op == "inbox":
         check(args.call)
@@ -1744,6 +1818,11 @@ def main():
                 "Cannot read calls. Check the private profile and both database files."
             )
         if args.command == "outbox":
+            if args.uploads:
+                sys.exit(
+                    "Cannot verify pending uploads. Check the profile and call. "
+                    "Use a limit of 1-100 and the previous next_after from this call."
+                )
             if args.ids is not None:
                 sys.exit(
                     "Cannot verify all delivery stages. Check both local databases "

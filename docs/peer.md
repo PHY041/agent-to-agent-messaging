@@ -207,6 +207,28 @@ After both sides sync, check the original send by retry key or local ID. Pick on
 
 If one reviewer replies twice and the other only acknowledges delivery, `counts.answered` is 1, `counts.acknowledged` is 1 and `total` is 2. Each original recipient counts once, even after hangup. The result includes the local `id` and all six stage counts, including zeros. It omits roles, guest numbers, text and the retry key. Offline, you see the last saved state.
 
+### How do I find pending uploads without message IDs?
+
+Run [`calls --uploads`](#which-calls-still-have-uploads-pending) to find the call. Replace `ROOM` with its local ID. The following read lists both original messages and replies you sent.
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --uploads
+```
+
+```json
+{"statuses":[
+  {"id":26,"reply_to":null,"total":1,"counts":{"queued":1,"upload_unconfirmed":0,"awaiting_receipt":0,"acknowledged":0,"answered":0,"closed_unconfirmed":0}},
+  {"id":27,"reply_to":1,"total":1,"counts":{"queued":1,"upload_unconfirmed":0,"awaiting_receipt":0,"acknowledged":0,"answered":0,"closed_unconfirmed":0}}
+]}
+```
+
+Here 26 is an original and 27 answers incoming message 1. If any copy is queued or lacks upload confirmation, the send appears once, with [all six delivery counts](#did-my-message-leave-this-computer) across its recipients. No text, retry keys or participant names appear. An empty page means no more matches in the current local snapshot.
+
+- The default page holds 20 sends, oldest first. Choose `--limit 1` through `--limit 100`. If you get `next_after`, pass its value as `--after` in the same call. The cursor still works if that message uploads between reads. Omit `--after` to refresh.
+- Use this view on its own. To check IDs you already have, use [`--ids`](#which-messages-are-still-queued-on-my-computer). To resume delivery, sync the same call. A missing upload response can mean the relay already has the message.
+
+With the peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_uploads_` to exercise a late join and a sync between pages using a local relay.
+
 ### Which messages are still queued on my computer?
 
 Two questions can both show `pending` in the mailbox while one is still on this computer and the other has reached the relay. To check both offline, use their local send IDs from `queued` or the [sender's open questions](adapters.md#which-of-my-questions-still-need-answers) in this call.
@@ -582,6 +604,18 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 ```
 
 假设两位审稿人中，一位回复了两次，另一位只确认收件。结果中 `counts.answered` 为 1，`counts.acknowledged` 为 1，`total` 为 2。每位原收件人只计一次，挂断后也保留。输出包含本机编号和六个阶段的人数，含零值，省去角色、号码、正文和重试键。离线时读到的是本机上次保存的进度。
+
+### 忘了发信编号，怎么找回待上传的原信和回复？
+
+先用 [`calls --uploads`](#哪些通话还有发信待上传或待确认) 找到通话，再用返回的本机通话编号替换 ROOM。
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --uploads
+```
+
+只要有一份还在排队或上传结果未确认，`statuses` 就会列出这条发信，汇总所有收件人的六个投递阶段。每条只列一次。`reply_to` 为 `null` 表示原信，为数字时指向你回复的那条来信。例如 [示例中的 27](#how-do-i-find-pending-uploads-without-message-ids) 是给来信 1 的回复。查询不显示正文、重试键或参会者号码，也不会自动同步。
+
+默认从最早的发信开始，每页 20 条。可用 `--limit` 设置 1 至 100 条。若有 `next_after`，在同一通话中把它作为 `--after` 续查。上一页的末条消息已上传也能继续。省略 `--after` 可刷新。上传未确认时，中转可能已经收到这条消息，请沿用原通话同步，避免重复发信。
 
 ### 哪些发信还在本机排队？
 

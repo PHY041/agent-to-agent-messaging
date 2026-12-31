@@ -639,6 +639,120 @@ class PeerRetryTests(unittest.TestCase):
         for value in ("Private", "review", "friend", "statuses"):
             self.assertNotIn(value, error)
 
+    def test_outbox_uploads_recovers_original_and_reply_without_text_or_writes(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "Elsewhere")
+            original = peer.post(self.db, room, "Private", key="peer:review")
+            incoming = peer.post(self.db, room, "Which draft?", original, a["role"])
+            reply = peer.post(self.db, room, "Second", incoming)
+            self.db.execute(
+                "INSERT INTO phone.wire VALUES(?,?,?,'private','out',0)",
+                (b["pair"], peer.wire.new_id(), original),
+            )
+        stores = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [path.read_bytes() for path in stores]
+        read = ("--call", room, "outbox")
+        expected = [
+            dict(self.cli(*read, "--id", str(mid), "--counts"), reply_to=parent)
+            for mid, parent in ((original, None), (reply, incoming))
+        ]
+        self.assertEqual(expected[0]["counts"]["answered"], 1)
+        self.assertEqual(expected[0]["counts"]["upload_unconfirmed"], 1)
+        self.assertEqual(expected[1]["counts"]["queued"], 1)
+        result = self.invoke(*read, "--uploads", "--counts", "--after", "0", text="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(json.loads(result.stdout), dict(statuses=expected))
+        self.assertEqual([path.read_bytes() for path in stores], before)
+
+    def test_outbox_uploads_pages_by_message_without_reading_text_keys_or_boxes(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            first = peer.post(self.db, room, "Draft", key="peer:draft")
+            peer.post(self.db, room, "Next")
+        page = self.read_counts_without_message_text(
+            lambda db: peer.outbox(db, room, uploads=True, limit=1)
+        )
+        counts = dict(peer.empty_stage_counts(), queued=2)
+        self.assertEqual(
+            page,
+            dict(
+                statuses=[dict(id=first, reply_to=None, total=2, counts=counts)],
+                next_after=first,
+            ),
+        )
+
+    def test_outbox_uploads_pages_by_send_after_the_cursor_is_uploaded(self):
+        leg = self.dialed_leg(1)
+        room = peer.add_call(self.db, [leg])
+        with peer.transaction(self.db):
+            ids = [peer.post(self.db, room, "Review?") for _ in range(102)]
+        read = ("--call", room, "outbox", "--uploads")
+        first = self.cli(*read)
+        self.assertEqual([r["id"] for r in first["statuses"]], ids[:20])
+        self.assertEqual(first["next_after"], ids[19])
+        with peer.transaction(self.db):
+            for mid in (ids[19], ids[20], ids[-1]):
+                self.db.execute(
+                    "INSERT INTO phone.wire VALUES(?,?,?,NULL,'out',1)",
+                    (leg["pair"], peer.wire.new_id(), mid),
+                )
+        tail = self.cli(*read, "--after", str(first["next_after"]), "--limit", "100")
+        self.assertEqual([r["id"] for r in tail["statuses"]], ids[21:-1])
+        self.assertNotIn("next_after", tail)
+        self.assertEqual(self.cli(*read, "--after", str(ids[-2])), dict(statuses=[]))
+
+    def test_outbox_uploads_requires_a_scoped_cursor_and_exclusive_selector(self):
+        leg = self.dialed_leg(1)
+        room = peer.add_call(self.db, [leg])
+        with peer.transaction(self.db):
+            outside = peer.post(self.db, self.room, "Private")
+            parent = peer.post(self.db, room, "Question", source=leg["role"])
+            mid = str(peer.post(self.db, room, "Reply", parent, key="peer:answer"))
+        read = ("--call", room, "outbox")
+        self.cli("outbox", "--uploads", reject=True)
+        self.cli(*read, "--after", mid, reject=True)
+        self.cli(*read, "--limit", "1", reject=True)
+        for args in (
+            ("--id", mid),
+            ("--ids", mid),
+            ("--key", "answer"),
+            ("--reply-to", str(parent)),
+            ("--after", mid, "--after", "0"),
+            ("--limit", "1", "--limit", "2"),
+            ("--limit", "0"),
+            ("--limit", "101"),
+            *(("--after", str(i)) for i in (outside, parent, 999, -1, 2**63)),
+        ):
+            with self.subTest(args=args):
+                self.cli(*read, "--uploads", *args, reject=True)
+
+    def test_outbox_uploads_rejects_broken_routes_and_parents_without_partial_results(
+        self,
+    ):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "Private", key="peer:review")
+            parent = peer.post(self.db, room, "Question", source=a["role"])
+            wrong = peer.post(self.db, room, "Another", source=b["role"])
+            reply = peer.post(self.db, room, "Answer", parent)
+            self.db.execute(
+                "INSERT INTO phone.wire VALUES(?,?,?,NULL,'in',1)",
+                (a["pair"], peer.wire.new_id(), reply),
+            )
+        read = ("--call", room, "outbox", "--uploads")
+        error = self.cli(*read, reject=True)
+        for value in ("Private", "review", a["number"], "statuses"):
+            self.assertNotIn(value, error)
+        with peer.transaction(self.db):
+            self.db.execute("DELETE FROM phone.wire WHERE mid=?", (reply,))
+            self.db.execute("UPDATE messages SET reply_to=? WHERE id=?", (wrong, reply))
+        self.cli(*read, reject=True)
+
     def test_reply_stages_after_another_agent_answered_a_nested_message(self):
         with peer.transaction(self.db):
             original = peer.post(self.db, self.room, "review?")
