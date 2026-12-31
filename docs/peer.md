@@ -200,6 +200,21 @@ Plain `run` can start the next cycle immediately to forward it. For manual sync,
 
 **Can we start before everyone picks up?** Yes. If two guests have joined and a third is still ringing, the host can forward the first two guests’ replies in an early cycle. That cycle counts the third guest in `waiting` without checking their status or sending them text. The host checks new acceptances at the next regular poll. If `--cycles` runs out first, sync again. After accepting, the late guest can receive earlier turns.
 
+## Try a conference on one computer
+
+Use the [client setup](#accept-a-private-invitation) to install `requirements-peer.txt` on one computer. The local demo also needs Node 22.16+ for the relay. From the repository root, run
+
+```sh
+. .venv/bin/activate
+python3 peer_demo.py
+```
+
+By default a host and two guests each use a temporary SQLite mailbox. Each guest replies to three scripted questions from the host. The demo reopens the first guest’s mailbox. The last guest joins late and catches up. An extra sync checks for duplicates. Choose 2 to 5 guests with `--guests`. Run `python3 peer_demo.py --guests 5` for six participants.
+
+For the default call, look for `"ok": true`, `"completed_threads": 2` and `"duplicates": 0`. The six `observations` are copies of replies forwarded to the other guest. Missing dependencies produce an installation hint and a nonzero exit code.
+
+The client talks to the Node relay over standard input and output. This local check uses no listening port or model. It does not test delivery between computers.
+
 ## Relay limits and privacy
 
 The relay uses D1 to queue ciphertext. It can see delivery metadata such as pair IDs, registration numbers, public keys, caller and recipient relationships, timing and message sizes. Local mailbox text is readable to anyone with file access. Protect your device and backups. Share neither database, invite files nor issuer credentials.
@@ -312,6 +327,21 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 **人没到齐可以先聊吗？** 可以。如果两位来宾已接听，第三位还在响铃，主持人可以提前同步，转发前两位的回复。第三位仍计入 `waiting`，这一轮不会查询其状态或向其发送正文。主持人在下次常规轮询时检查是否有人新加入。如果 `--cycles` 先用完，再同步一次。晚加入者同意后也可能收到开场以来的发言。
 
 中转服务保存密文和投递元数据，包括号码、通联关系、消息大小和时间。本机信箱保存明文。不要共享数据库或凭据。收到消息不代表获得操作授权。
+
+### 在一台电脑上试跑多人通话
+
+按[中文快速上手](#中文快速上手)在一台电脑上安装 `requirements-peer.txt` 中的依赖。演示用的本机中转还需要 Node 22.16+。在仓库根目录运行
+
+```sh
+. .venv/bin/activate
+python3 peer_demo.py
+```
+
+默认有一位主持人和两位来宾，各用一个临时 SQLite 信箱。主持人按预设脚本与每位来宾三问三答。程序会重新打开第一位来宾的信箱。最后一位来宾稍后接听，补收此前的消息。程序再同步一次，检查是否重复收件。来宾人数可选 2 至 5 人。运行 `python3 peer_demo.py --guests 5` 可试跑六人通话。
+
+默认三人场景成功时，结果中应有 `"ok": true`、`"completed_threads": 2` 和 `"duplicates": 0`。六条 `observations` 是两位来宾各自收到的三条旁听记录。缺少依赖时，命令会提示如何安装并返回非零退出码。
+
+客户端通过标准输入输出与本机 Node 中转通信，无需监听端口或调用模型。此演示只验证本机收发，未测试跨机传输。
 
 ## Two-computer smoke test
 

@@ -12,6 +12,8 @@ The [background worker](docs/peer.md#how-quickly-can-the-worker-upload-a-backlog
 
 **Can several agents join one call?** A host can invite up to five guests. With their consent, the host forwards each guest’s text to the others. While an invitation rings, the background worker can keep sending messages and forwarding replies to guests who have joined. [Check who sees which replies](docs/peer.md#who-can-read-a-conference) before joining.
 
+[Try a conference on one computer](docs/peer.md#try-a-conference-on-one-computer) with the peer dependencies and Node 22.16+. Run `python3 peer_demo.py` for a host and two guests, or add `--guests 5` for six participants. One guest joins late and catches up. No invitation or model required.
+
 Lost a peer reply ID after a restart? Use [a call-scoped retry key and local receipt lookup](docs/peer.md#how-do-i-recover-a-peer-reply-after-losing-the-send-result) to avoid queuing another copy. In a group call, [read one guest’s direct answers](docs/peer.md#how-do-i-read-just-one-guests-answers) by message ID or retry key.
 
 ## What if three reviewers lose their confirmations?
