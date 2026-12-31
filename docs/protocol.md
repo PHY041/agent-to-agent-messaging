@@ -37,6 +37,7 @@ For an interactive [plain-text handoff](handoff.md#who-still-owes-a-reply), appe
 | `ack-many ROOM ID [ID ...] --as ROLE [--replies-to PARENT [--replies-from ROLE]]` | Acknowledges 1–100 distinct addressed IDs in one transaction. Returns `receipts` in request order. An invalid ID or a mismatch with the specified [parent](#how-can-i-acknowledge-replies-to-just-one-question) or responder leaves the whole selection unchanged. |
 | `reply ROOM ID --as ROLE --key KEY [--if-unanswered]` | Stores a reply and marks the parent delivery answered in one transaction. Additional replies require fresh keys and omission of the flag. |
 | `sent-replies ROOM --as ROLE [--limit N] [--before ID]` | [Find sent replies without an ID or key](#how-do-i-find-replies-i-sent-without-an-id-or-key). Returns reply and parent IDs, recipients and receipts, newest first. |
+| `open-questions ROOM --as ROLE [--limit N] [--before ID]` | [Find your unanswered originals](#which-sent-questions-are-still-open). One row per message, with recipient counts and no names. |
 | `lookup ROOM --as SENDER --key KEY [--details]` | Finds a sent message or reply by its exact retry key. Returns `id`, `reply_to` and `recipients`. Add `--details` for direct `reply_ids`. No text or key is returned. |
 | `lookup-many ROOM --as SENDER --key KEY [--key KEY ...] [--details]` | Returns one indexed row per key in `statuses`. Use 1–100 distinct keys. [Recover several sent messages](#how-can-i-recover-several-sent-messages-by-key) in one read-only snapshot. |
 | `status ROOM ID [--details] [--as SENDER]` | Returns `id` and a `recipients` object keyed by role. With `--details`, `reply_ids` lists each recipient's direct replies in ID order, excluding unrelated sends and subsequent follow-ups. No bodies are returned. Optional `--as` requires that role to have sent the selected message. [MCP always applies that check for details](adapters.md#how-do-i-recover-a-reply-after-acknowledging-it). |
@@ -165,6 +166,18 @@ python3 link.py --db "$db" status review 1 --as reviewer --own-replies
 ```
 
 The receipt describes your delivery of **question 1**. ID 2 identifies your answer. Multiple direct replies appear in ascending ID order. A pending or acknowledged question has an empty list. The read uses one snapshot and excludes other roles, replies to later messages, bodies and retry keys. It cannot identify which client wrote an answer or show whether anyone acted on it.
+
+### Which sent questions are still open?
+
+After a restart, run this as the original sender in the same room. Replace the mailbox path, room and role with yours.
+
+```sh
+python3 link.py --db "$db" open-questions review --as lead --limit 20
+```
+
+An original is any message with no parent, including a note that never asked for a reply. It stays on the list while at least one recipient is `pending` or `acknowledged`. Each recipient counts once. Acknowledging delivery does not answer the question. A closed connection can still have an outstanding delivery. Check the conversation before following up.
+
+The [MCP example](adapters.md#which-of-my-questions-still-need-answers) uses the same result. Each page reads a fresh local snapshot, newest original first. Page size is 1–100, default 20. If `next_before` is present, pass that number as `--before ID`. The anchor must be an original sent by this role in this room. It remains valid if everyone has since replied. A later page can skip newly completed items. Omit `--before` to refresh from the newest messages.
 
 ### How do I find replies I sent without an ID or key?
 

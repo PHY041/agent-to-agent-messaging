@@ -1431,6 +1431,100 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("statuses", failure.structuredContent)
                 self.assertNotIn("private-detail", str(failure))
 
+    async def test_status_open_questions_page_by_original_after_it_closes(self):
+        def send(role, key, recipients, parent=None):
+            note = SimpleNamespace(room="desk", role=role, key=key, text="Private")
+            return post(db, note, recipients, parent)["id"]
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            first = send("editor", "first", ["reviewer"])
+            second = send("editor", "second", ["reviewer", "observer"])
+            for key in ("answer", "followup"):
+                send("reviewer", key, ["editor"], second)
+        mailbox(self.db, "ack", "desk", str(second), "--as", "observer")
+        app = build(self.db, "desk", "editor", False)
+
+        async def page(**options):
+            return await self.read_metadata(
+                app, "status", open_questions=True, **options
+            )
+
+        mixed = dict(
+            id=second, total=2, counts=dict(pending=0, acknowledged=1, answered=1)
+        )
+        head = await page(limit=1)
+        self.assertEqual(head, dict(statuses=[mixed], next_before=second))
+        with closing(sqlite3.connect(self.db)) as db, db:
+            send("observer", "done", ["editor"], second)
+            latest = send("editor", "latest", ["observer"])
+        pending = dict(
+            id=first, total=1, counts=dict(pending=1, acknowledged=0, answered=0)
+        )
+        tail = await page(limit=1, before=head["next_before"])
+        self.assertEqual(tail, dict(statuses=[pending]))
+        self.assertEqual(
+            await page(counts=True), dict(statuses=[dict(pending, id=latest), pending])
+        )
+
+    async def test_status_open_questions_check_sender_and_selector_over_stdio(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            note = SimpleNamespace(
+                room="desk", role="reviewer", key="ask", text="Draft"
+            )
+            other = post(db, note, ["editor"])["id"]
+            note.role = "editor"
+            reply = post(db, note, ["reviewer"], other)["id"]
+        async with self.client("editor") as reader:
+            request = dict(open_questions=True)
+            empty = await reader.call_tool("status", request)
+            self.assertEqual(empty.structuredContent, dict(statuses=[]))
+            self.assertEqual(json.loads(empty.content[0].text), empty.structuredContent)
+            for mid in (other, reply, 999):
+                bad = await reader.call_tool("status", dict(request, before=mid))
+                self.assertTrue(bad.isError)
+                self.assertEqual(bad.structuredContent["code"], "lookup_unavailable")
+            for conflict in (
+                dict(message_id=reply),
+                dict(message_ids=[reply]),
+                dict(key="ask"),
+                dict(keys=["ask"]),
+                dict(sent_replies=True),
+                dict(own_replies=True),
+                dict(details=True),
+                dict(limit=0),
+                dict(limit=101),
+                dict(before=True),
+                dict(open_questions="true"),
+            ):
+                bad = await reader.call_tool("status", dict(request, **conflict))
+                self.assertTrue(bad.isError)
+                self.assertNotIn("statuses", bad.structuredContent or {})
+
+    async def test_status_open_questions_reject_unverified_pages(self):
+        app = build(self.db, "desk", "editor", False)
+        args = dict(open_questions=True, limit=2, before=10)
+        counts = dict(pending=1, acknowledged=0, answered=0)
+        first = dict(id=9, total=1, counts=counts)
+        last = dict(first, id=4)
+        page = dict(statuses=[first, last], next_before=4)
+        for invalid in (
+            dict(page, role="private-detail"),
+            dict(page, next_before=9),
+            dict(page, statuses=[last]),
+            dict(statuses=[last, first]),
+            dict(statuses=[first, dict(last, total=2)]),
+            dict(
+                statuses=[first, dict(last, counts=dict(counts, pending=0, answered=1))]
+            ),
+            dict(statuses=[first, dict(last, recipient="private-detail")]),
+        ):
+            with patch("mailbox_mcp._read_mailbox", return_value=invalid):
+                bad = await app.call_tool("status", args)
+                self.assertTrue(bad.isError)
+                self.assertEqual(bad.structuredContent["code"], "lookup_unavailable")
+                self.assertNotIn("statuses", bad.structuredContent)
+                self.assertNotIn("private-detail", str(bad))
+
     async def test_status_counts_each_recipient_once_in_one_snapshot(self):
         app = build(self.db, "desk", "editor", False)
         with closing(sqlite3.connect(self.db)) as db, db:
