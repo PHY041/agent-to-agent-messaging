@@ -1027,13 +1027,25 @@ def _pending_inbox(db, args, roles):
     after = 0 if args.after is None else args.after
     limit = 20 if args.limit is None else args.limit
     _check_page(after, limit)
+    selection = getattr(args, "sender_selection", None)
+    source_filter = ""
+    sources = ()
+    if selection is not None:
+        # Missing metadata must not look like an empty inbox. Apply the
+        # selection to the lookahead too, before any message text is read.
+        require(selection.keys() == roles - {args.role}, "Incomplete sender selection")
+        sources = tuple(role for role, include in selection.items() if include)
+        if not sources:
+            return dict(room=args.room, messages=[])
+        marks = ",".join("?" for _ in sources)
+        source_filter = f"AND m.source IN ({marks})"
     candidates = db.execute(
-        """SELECT m.id, m.source, m.reply_to FROM messages m
+        f"""SELECT m.id, m.source, m.reply_to FROM messages m
            JOIN deliveries d ON d.message=m.id
            WHERE m.room=? AND m.id>? AND m.source<>?
-           AND d.role=? AND d.status='pending'
+           AND d.role=? AND d.status='pending' {source_filter}
            ORDER BY m.id LIMIT ?""",
-        (args.room, after, args.role, args.role, limit + 1),
+        (args.room, after, args.role, args.role, *sources, limit + 1),
     ).fetchall()
     if not candidates:
         return dict(room=args.room, messages=[])
