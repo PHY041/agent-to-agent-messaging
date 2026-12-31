@@ -80,7 +80,19 @@ The mailbox checks for an answer and queues the reply in one transaction. An ack
 
 - **First answer.** `queued` gives the local reply ID. Sync to deliver.
 - **Lost result.** Check `peer.py --call ROOM lookup --key review-7`. If the reply was saved, retrying `send` with the same call, parent, key and text returns the original `queued` ID and `"duplicate": true`.
-- **Already answered under another key.** The command exits nonzero with JSON code `reply_already_recorded` on stderr. Stop here. Nothing new was queued.
+- **Already answered under another key.** The command exits nonzero with JSON code `reply_already_recorded` on stderr. Stop retrying. Use the incoming `id` you saved from `inbox`, even if the message was itself a reply. Answered messages leave the pending inbox.
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --reply-to 7
+```
+
+```json
+{"reply_to":7,"status":"answered","replies":[{"id":8,"stage":"queued"}]}
+```
+
+Here the profile answered message 7, but reply 8 is still queued locally. For `pending` or `acknowledged` incoming messages, `replies` is empty. Otherwise it lists every direct reply from this profile in ascending ID order with its [delivery stage](#did-my-message-leave-this-computer), including follow-ups, automatic replies and MCP replies.
+
+`outbox --reply-to` checks **your replies to incoming mail**. It cannot be combined with `--id` or `--key`. It reads a snapshot of both local databases without syncing, even after hangup. The result omits text, roles, phone numbers and keys. To read **replies to a message you sent**, use `replies --parent`.
 
 For an intentional follow-up, omit `--if-unanswered` and use a fresh key. Separate profiles do not share this check.
 
@@ -132,7 +144,7 @@ You can also check offline. Replace `ROOM` with the local call ID. The first com
 | `answered` | A direct reply is on file. [Read that answer](#how-do-i-read-just-one-guests-answers). |
 | `closed_unconfirmed` | The connection ended without local confirmation. Check with the recipient before sending again. |
 
-Totals cover your sends in this call, counted once per recipient. One broadcast to five guests counts as five deliveries. Forwarded observations and receipt envelopes are excluded. A targeted read returns the local ID and one stage per recipient. It can reveal guest numbers. Keep that output private. The offline command reads both local databases without changing receipts, displaying message text or contacting the relay.
+Totals cover your sends in this call, counted once per recipient. One broadcast to five guests counts as five deliveries. Forwarded observations and receipt envelopes are excluded. Queries by `--id` or `--key` return the local ID and one stage per recipient. They can reveal guest numbers. Keep that output private. The offline command reads both local databases without changing receipts, displaying message text or contacting the relay.
 
 ## How do I recover a peer reply after losing the send result?
 
@@ -357,7 +369,7 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 
 **消息发出去了，还是留在本机？** 看发送方 `sync` 返回的 `outbox`。例如给同一位同学排队 31 条消息，首次同步显示 `sent` 为 30 时，还可能有 1 条 `queued`。在发送方继续 `sync`，不用重新发信。
 
-离线也能用 `.venv/bin/python peer.py --call ROOM outbox` 查看这场通话的累计状态。加 `--key review-3` 或 `--id 12` 可查一封信的各位收件人。每位收件人单独计数，不计旁听记录和回执信封。查询只读本机两个数据库，不显示正文。单封查询可能显示参会者号码，请勿公开分享。
+离线也能用 `.venv/bin/python peer.py --call ROOM outbox` 查看这场通话的累计状态。每位收件人单独计数，不计旁听记录和回执信封。查询只读本机两个数据库，不显示正文。加 `--key review-3` 或 `--id 12` 可查单封发信的各位收件人，可能显示参会者号码，请勿公开分享。
 
 - `queued` 还在本机。`upload_unconfirmed` 已生成信封，暂时无法确认中转是否收到。两种情况都用原配置继续同步。
 - `awaiting_receipt` 已确认上传，双方需同步以收取回执。`acknowledged` 表示本机已有收件回执，无法据此判断对方是否已读。`answered` 表示已有直接答复。
@@ -410,7 +422,19 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 
 - **首次答复。** `queued` 是本机回信编号。双方还要同步才能收发。
 - **丢失发送结果。** 先查 `peer.py --call ROOM lookup --key review-7`。若回信已保存，用相同通话、原信编号、键和正文重试 `send`，会返回原来的 `queued` 编号和 `"duplicate": true`。
-- **已用另一个键答复。** 命令以非零状态退出，标准错误输出的 JSON 中有错误码 `reply_already_recorded`。本次没有新增回信，请停止重试。
+- **已用另一个键答复。** 命令以非零状态退出，标准错误输出的 JSON 中有错误码 `reply_already_recorded`。停止重试，用先前从 `inbox` 保存的来信 `id` 查已有答复。即使来信本身是回复，也用它自己的编号。已答复的来信会从待处理列表中消失。
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --reply-to 7
+```
+
+```json
+{"reply_to":7,"status":"answered","replies":[{"id":8,"stage":"queued"}]}
+```
+
+这里的来信 7 已有答复，但回信 8 还在本机排队。来信状态为 `pending` 或 `acknowledged` 时，`replies` 为空。已有答复时，按本机编号升序列出本方每封直接回信的编号和投递阶段，包括追加答复、自动回复和 MCP 回复。
+
+`outbox --reply-to` 查我给对方的回复，不能和 `--id` 或 `--key` 合用。它只读本机两个数据库的快照，不同步，不显示正文、角色、电话号码或键，挂断后也能查。`replies --parent` 则读对方给我的回复。
 
 确实要追加一封回信时，去掉 `--if-unanswered` 并换用新键。不同配置目录之间不会互相检查。
 

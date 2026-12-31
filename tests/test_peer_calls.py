@@ -337,6 +337,40 @@ class CallTests(unittest.TestCase):
         peer.sync(self.b, guest)
         self.assertEqual(peer.sync(self.a, room)["outbox"]["acknowledged"], 31)
 
+    def test_reply_stages_follow_delivery_after_a_lost_upload_response(self):
+        room, guest = self.connect()
+        post(self.a, room, "Review?")
+        peer.sync(self.a, room)
+        peer.sync(self.b, guest)
+        [(local, _, _)] = messages(self.b, guest)
+        first = post(self.b, guest, "Reviewed", local)
+
+        def stages():
+            result = peer.outbox(self.b, guest, reply_to=local)
+            return [(r["id"], r["stage"]) for r in result["replies"]]
+
+        self.assertEqual(stages(), [(first, "queued")])
+        self.drop = ("send", "after")
+        with self.assertRaises(TimeoutError):
+            peer.sync(self.b, guest)
+        self.assertEqual(stages(), [(first, "upload_unconfirmed")])
+        peer.sync(self.a, room)
+        self.drop = ("send", "before")
+        with self.assertRaises(TimeoutError):
+            peer.sync(self.b, guest)
+        self.assertEqual(stages(), [(first, "acknowledged")])
+        second = post(self.b, guest, "One more point", local)
+        peer.sync(self.b, guest)
+        self.assertEqual(
+            stages(), [(first, "acknowledged"), (second, "awaiting_receipt")]
+        )
+        peer.sync(self.a, room)
+        _, (received, _, _), _ = messages(self.a, room)
+        post(self.a, room, "Thanks", received)
+        peer.sync(self.a, room)
+        peer.sync(self.b, guest)
+        self.assertEqual(stages(), [(first, "answered"), (second, "acknowledged")])
+
     def test_lost_upload_response_can_be_confirmed_by_a_receipt(self):
         room, guest = self.connect()
         mid = post(self.a, room, "Check")
