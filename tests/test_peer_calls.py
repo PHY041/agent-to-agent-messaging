@@ -680,6 +680,54 @@ class CallTests(unittest.TestCase):
         self.assertEqual(peer.sync(self.a, host)["outbox"]["closed_unconfirmed"], 1)
         self.assertEqual(peer.upload_calls(self.a), [])
 
+    def test_outbox_uploads_keeps_one_row_until_the_last_guest_joins(self):
+        host, guest, later = self.one_joined_one_ringing()
+        mid = post(self.a, host, "Ready?")
+
+        def check_stage(stage):
+            counts = peer.empty_stage_counts()
+            counts["queued"] = counts[stage] = 1
+            row = dict(id=mid, reply_to=None, total=2, counts=counts)
+            self.assertEqual(
+                peer.outbox(self.a, host, uploads=True), dict(statuses=[row])
+            )
+
+        self.drop = ("send", "after")
+        self.assertEqual(peer.sync(self.a, host)["failed"], 1)
+        check_stage("upload_unconfirmed")
+        peer.sync(self.a, host)
+        check_stage("awaiting_receipt")
+        peer.sync(self.b, guest)
+        peer.sync(self.a, host)
+        check_stage("acknowledged")
+        late = peer.answer(self.c, ORIGIN, later, conference=True)
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 1)
+        self.assertEqual(peer.outbox(self.a, host, uploads=True), dict(statuses=[]))
+        for db, room in ((self.b, guest), (self.c, late)):
+            peer.sync(db, room)
+            self.assertEqual(messages(db, room), [(1, "Ready?", None)])
+
+    def test_outbox_uploads_continues_after_cursor_uploads_during_sync(self):
+        room, guest = self.connect()
+        post(self.b, guest, "Review?")
+        peer.sync(self.b, guest)
+        peer.sync(self.a, room)
+        [(parent, _, _)] = messages(self.a, room)
+        with peer.transaction(self.a):
+            ids = [peer.post(self.a, room, f"Note {i}") for i in range(30)]
+            reply = peer.post(self.a, room, "Done", parent)
+        first = peer.outbox(self.a, room, uploads=True, limit=1)
+        self.assertEqual(first["next_after"], ids[0])
+        self.assertEqual(peer.sync(self.a, room)["uploaded_messages"], 30)
+        # The cursor and the next 29 sends left the queue between reads.
+        page = peer.outbox(
+            self.a, room, uploads=True, after=first["next_after"], limit=1
+        )
+        counts = dict(peer.empty_stage_counts(), queued=1)
+        row = dict(id=reply, reply_to=parent, total=1, counts=counts)
+        self.assertEqual(page, dict(statuses=[row]))
+        self.assertEqual(page, peer.outbox(self.a, room, uploads=True))
+
     def test_outbox_counts_follow_a_lost_upload_while_another_guest_rings(self):
         host, guest, _ = self.one_joined_one_ringing()
         mid = post(self.a, host, "Ready?")
