@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 if find_spec("cryptography") is None:
     raise unittest.SkipTest("Optional cryptography dependency missing")
@@ -286,6 +287,101 @@ class PeerRetryTests(unittest.TestCase):
         for op in ("lookup", "replies", "outbox"):
             self.cli(*self.call, op, "--key", "missing", profile=missing, reject=True)
             self.assertFalse(missing.exists())
+
+    def test_history_keeps_replies_receipts_and_observations_in_one_snapshot(self):
+        with peer.transaction(self.db):
+            question = peer.post(self.db, self.room, "Review?")
+        old = self.cli("history")
+        self.assertEqual(old["messages"][0]["delivery"], {"friend": "pending"})
+        (leg,) = peer.legs(self.db, self.room)
+        with peer.transaction(self.db):
+            answer = peer.post(self.db, self.room, "Yes", question, source="friend")
+            self.db.execute(
+                "INSERT INTO phone.views(room,seat,body,after_mid) VALUES(?,2,'Update',?)",
+                (self.room, answer),
+            )
+            self.db.execute(
+                "INSERT INTO phone.quarantine VALUES(?,?,?)",
+                (leg["pair"], peer.wire.new_id(), "rejected"),
+            )
+            self.assertEqual(self.cli(*self.call, "history"), old)
+        saved = self.cli(*self.call, "history")
+        first, reply = saved["messages"]
+        self.assertEqual(first["delivery"], {"friend": "answered"})
+        self.assertEqual(reply["reply_to"], question)
+        self.assertEqual(reply["delivery"], {"me": "pending"})
+        self.assertEqual(
+            saved["observations"], [dict(seat=2, text="Update", after=answer)]
+        )
+        self.assertEqual(saved["quarantined"], 1)
+        peer.disable(self.db, leg)
+        self.cli("history", reject=True)
+        self.assertEqual(self.cli(*self.call, "history"), saved)
+
+    def test_history_releases_both_databases_before_printing(self):
+        self.db.execute("PRAGMA busy_timeout=0")
+
+        def output(text):
+            # A downstream reader can stop consuming stdout at any time.
+            self.db.execute("BEGIN EXCLUSIVE")
+            self.db.rollback()
+            self.assertEqual(json.loads(text)["messages"], [])
+
+        argv = ["peer.py", "--home", str(self.home), *self.call, "history"]
+        with (
+            patch("sys.argv", argv),
+            patch.object(peer.os, "umask"),
+            patch("builtins.print", side_effect=output) as emit,
+        ):
+            peer.main()
+        emit.assert_called_once()
+
+    def test_history_never_creates_missing_or_partial_profiles(self):
+        profile = self.home / "missing"
+        self.cli(*self.call, "history", profile=profile, reject=True)
+        self.assertFalse(profile.exists())
+        for name in ("mail.db", "phone.db"):
+            with self.subTest(name=name):
+                folder = self.home / ("only-" + name)
+                folder.mkdir(mode=0o700)
+                raw = (self.home / name).read_bytes()
+                (folder / name).write_bytes(raw)
+                self.cli(*self.call, "history", profile=folder, reject=True)
+                self.assertEqual(list(folder.iterdir()), [folder / name])
+                self.assertEqual((folder / name).read_bytes(), raw)
+
+    def test_history_rejects_a_room_missing_from_either_database(self):
+        self.cli("send", text="local only")
+        self.db.execute("UPDATE phone.legs SET room='different'")
+        self.cli(*self.call, "history", reject=True)
+        self.cli("history", reject=True)
+
+    def test_history_reads_delivery_states_in_bulk_and_keeps_recipient_order(self):
+        room = peer.add_call(
+            self.db,
+            [dict(pair=peer.wire.new_id(), role=role) for role in ("one", "two")],
+        )
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "other call")
+            ids = [peer.post(self.db, room, str(i)) for i in range(20)]
+            self.db.execute("DELETE FROM deliveries WHERE message=?", (ids[-1],))
+            self.db.execute(
+                "DELETE FROM deliveries WHERE message=? AND role='one'", (ids[0],)
+            )
+            self.db.execute(
+                "INSERT INTO deliveries VALUES(?, 'one', 'acknowledged')", (ids[0],)
+            )
+        queries = []
+        self.db.set_trace_callback(queries.append)
+        try:
+            result = peer.history(self.db, room)
+        finally:
+            self.db.set_trace_callback(None)
+        self.assertLessEqual(len(queries), 4)
+        self.assertEqual([r["id"] for r in result["messages"]], ids)
+        for row in result["messages"]:
+            expected = peer.link.recipients(self.db, row["id"])
+            self.assertEqual(list(row["delivery"].items()), list(expected.items()))
 
     def test_calls_read_last_commit_while_a_writer_is_active(self):
         (leg,) = peer.legs(self.db, self.room)

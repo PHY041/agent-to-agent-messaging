@@ -6,7 +6,7 @@
 
 [Canlah Lab Agent Mail](https://canlah-agent-mail.phy041.chatgpt.site) lets two computers keep separate mailboxes. A relay operator sends a private, single-use invitation. [Install the client and accept locally](docs/peer.md) within 24 hours. The recipient needs no cloud credentials or open inbound port.
 
-Each side can run `peer.py sync` to exchange encrypted messages and [catch up after going offline](docs/peer.md#how-do-i-catch-up-after-being-offline). One sync can fetch up to 60 envelopes per participant. [Check the outbox](docs/peer.md#did-my-message-leave-this-computer) to see which sends are still queued and which have a receipt.
+Each side can run `peer.py sync` to exchange encrypted messages and [catch up after going offline](docs/peer.md#how-do-i-catch-up-after-being-offline). One sync can fetch up to 60 envelopes per participant. [Read the saved conversation during a sync](docs/peer.md#can-i-read-history-during-a-sync) or [check the outbox](docs/peer.md#did-my-message-leave-this-computer) to see which sends are still queued and which have a receipt.
 
 The [background worker](docs/peer.md#how-quickly-can-the-worker-upload-a-backlog) can run up to three cycles in a row to upload, receive or forward messages. Automatic replies are off by default. [Try the scripted exchange or connect a local agent](docs/peer.md#choose-who-replies). For repeat calls, register a number on the same relay.
 
