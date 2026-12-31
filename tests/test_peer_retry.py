@@ -86,6 +86,96 @@ class PeerRetryTests(unittest.TestCase):
         result = self.cli("--call", other, "send", "--key", "review:2")
         self.assertEqual(result, {"queued": 3, "duplicate": False})
 
+    @staticmethod
+    def dialed_leg(index, *, side="owner", conference=True, ready=True):
+        number = f"{index:024d}"
+        return dict(
+            pair=peer.wire.new_id(),
+            role="n" + number,
+            number=number,
+            side=side,
+            conference=conference,
+            ready=ready,
+        )
+
+    def test_guest_target_retry_preserves_one_recipient_while_ringing(self):
+        first, second = self.dialed_leg(1), self.dialed_leg(2, ready=False)
+        room = peer.add_call(self.db, [first, second])
+        call = ("--call", room)
+        key = ("--key", "review")
+        send = (*call, "send", *key)
+        target = ("--to", second["role"])
+        self.cli(*send, *target, lose=True)
+        self.cli(*send, "--to", first["role"], reject=True)
+        self.cli(*send, reject=True)
+        self.cli(*send, *target, text="changed", reject=True)
+        self.assertEqual(self.cli(*send, *target), dict(queued=1, duplicate=True))
+        self.assertEqual(
+            self.cli(*call, "lookup", *key),
+            dict(
+                id=1,
+                reply_to=None,
+                recipients={second["role"]: "pending"},
+                reply_ids={second["role"]: []},
+            ),
+        )
+        self.assertEqual(
+            self.cli(*call, "outbox", *key),
+            dict(id=1, recipients={second["role"]: "queued"}),
+        )
+        self.assertEqual(self.cli(*call, "outbox")["queued"], 1)
+
+    def test_guest_target_rejects_ambiguous_or_unavailable_destinations(self):
+        first, second = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [first, second])
+        other = self.dialed_leg(3)
+        peer.add_call(self.db, [other, self.dialed_leg(4)])
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, room, "question", source=first["role"])
+        send = ("--call", room, "send")
+        target = ("--to", first["role"])
+        self.cli("send", *target, reject=True)
+        for options in (
+            (*target, "--to", second["role"]),
+            (*target, "--reply", str(mid)),
+            (*target, "--key", "ask", "--if-unanswered"),
+            ("--to", ""),
+            ("--to", first["number"]),
+            ("--to", other["role"]),
+            ("--to", self.dialed_leg(5)["role"]),
+        ):
+            with self.subTest(options=options):
+                self.cli(*send, *options, reject=True)
+        peer.disable(self.db, first)
+        self.cli(*send, *target, reject=True)
+        self.assertEqual(peer.link.recipients(self.db, mid), {"me": "pending"})
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM messages").fetchone(), (1,)
+        )
+        self.assertEqual(self.cli(*send, "--to", second["role"]), dict(queued=2))
+
+    def test_guest_target_rejects_inconsistent_saved_routes(self):
+        first, second = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [first, second])
+        for field in ("number", "pair", "role"):
+            with self.subTest(field=field):
+                changed = dict(first, **{field: second[field]})
+                self.db.execute(
+                    "UPDATE phone.legs SET state=? WHERE pair=?",
+                    (json.dumps(changed), first["pair"]),
+                )
+                self.cli("--call", room, "send", "--to", first["role"], reject=True)
+        self.assertEqual(self.cli("--call", room, "outbox")["queued"], 0)
+
+    def test_guest_target_requires_a_conference_host(self):
+        for leg in (
+            self.dialed_leg(1, side="guest"),
+            self.dialed_leg(2, conference=False),
+        ):
+            room = peer.add_call(self.db, [leg])
+            self.cli("--call", room, "send", "--to", leg["role"], reject=True)
+            self.assertEqual(self.cli("--call", room, "outbox")["queued"], 0)
+
     def test_reply_retry_cannot_change_text_parent_or_turn_into_an_original(self):
         with peer.transaction(self.db):
             for text in ("first", "second"):

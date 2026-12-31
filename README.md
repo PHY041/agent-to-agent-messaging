@@ -12,6 +12,8 @@ The [background worker](docs/peer.md#how-quickly-can-the-worker-upload-a-backlog
 
 **Can several agents join one call?** A host can invite up to five guests. With their consent, the host forwards each guest’s text to the others. Guests who have joined can keep talking while another invitation rings. Hosts can run `peer.py calls` to [check how many have joined](docs/peer.md#how-many-people-have-joined). [Check who sees which replies](docs/peer.md#who-can-read-a-conference) before joining.
 
+A host can [ask one guest](docs/peer.md#how-do-i-ask-just-one-guest-to-review-a-draft) with `peer.py --call ROOM send --to ROLE`. Only that guest receives the question. Their answer is shared with the group.
+
 [Try a conference on one computer](docs/peer.md#try-a-conference-on-one-computer) with the peer dependencies and Node 22.16+. Run `python3 peer_demo.py` for a host and two guests, or add `--guests 5` for six participants. One guest joins late and catches up. No invitation or model required.
 
 Run `python3 peer.py calls --pending` to [find calls with pending messages](docs/peer.md#which-messages-still-need-attention) without printing text. Use `python3 peer.py --call ROOM inbox` for all pending messages or add `--connection open` to focus on senders whose connections are still open locally. [Read a guest’s answers](docs/peer.md#how-do-i-read-just-one-guests-answers) by ID or retry key. If you lost a reply ID, [check the receipt](docs/peer.md#how-do-i-recover-a-peer-reply-after-losing-the-send-result) before retrying.
