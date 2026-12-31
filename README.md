@@ -16,6 +16,8 @@ The [background worker](docs/peer.md#how-quickly-can-the-worker-upload-a-backlog
 
 Picking up a call after a restart? Run `python3 peer.py --call ROOM inbox` to [see pending questions and replies](docs/peer.md#which-messages-still-need-attention). To follow one message, [read a guest’s direct answers](docs/peer.md#how-do-i-read-just-one-guests-answers) by ID or retry key. If you lost a reply ID, [look up the receipt](docs/peer.md#how-do-i-recover-a-peer-reply-after-losing-the-send-result) before retrying.
 
+If two agents share a local profile and pick up the same message, have both [reply with `--if-unanswered`](docs/peer.md#what-if-two-agents-pick-up-the-same-message). Only the first reply enters the local queue, even with different retry keys.
+
 ## What if three reviewers lose their confirmations?
 
 | Eight local reviewers · three retries | Extra replies | Original reply IDs recovered |

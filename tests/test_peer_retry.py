@@ -1,6 +1,7 @@
 """Retry offline peer sends from a new CLI process after losing stdout."""
 
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 from importlib.util import find_spec
 import json
 from pathlib import Path
@@ -30,8 +31,8 @@ class PeerRetryTests(unittest.TestCase):
     def new_call(self):
         return peer.add_call(self.db, [dict(pair=peer.wire.new_id(), role="friend")])
 
-    def cli(self, *args, text="draft two", reject=False, lose=False, profile=None):
-        result = subprocess.run(
+    def invoke(self, *args, text, lose=False, profile=None):
+        return subprocess.run(
             [
                 sys.executable,
                 "-B",
@@ -49,12 +50,15 @@ class PeerRetryTests(unittest.TestCase):
             stderr=subprocess.PIPE,
             timeout=15,
         )
+
+    def cli(self, *args, text="draft two", reject=False, lose=False, profile=None):
+        result = self.invoke(*args, text=text, lose=lose, profile=profile)
         if reject:
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(result.stdout, "")
             self.assertNotIn("Traceback", result.stderr)
             self.assertNotIn(text, result.stderr)
-            return
+            return result.stderr
         self.assertEqual(result.returncode, 0, result.stderr)
         if not lose:
             return json.loads(result.stdout)
@@ -108,6 +112,99 @@ class PeerRetryTests(unittest.TestCase):
             self.db.execute("SELECT count(*) FROM messages").fetchone(), (3,)
         )
         self.assertEqual(peer.link.recipients(self.db, 2), {"me": "pending"})
+
+    def test_guarded_reply_race_queues_one_answer_and_returns_a_stop_code(self):
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "review?", source="friend")
+        send = (*self.call, "send", "--reply", str(mid), "--if-unanswered", "--key")
+
+        def submit(key):
+            return self.invoke(*send, key, text="response " + key)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(submit, ("first-key", "second-key")))
+        winner, stopped = sorted(results, key=lambda p: p.returncode)
+        self.assertEqual(winner.returncode, 0, winner.stderr)
+        self.assertEqual(json.loads(winner.stdout), dict(queued=2, duplicate=False))
+        self.assertNotEqual(stopped.returncode, 0)
+        self.assertEqual(stopped.stdout, "")
+        self.assertEqual(json.loads(stopped.stderr)["code"], "reply_already_recorded")
+        for private in ("response", "first-key", "second-key", self.room, "review?"):
+            self.assertNotIn(private, stopped.stderr)
+        self.assertEqual(self.cli(*self.call, "outbox")["queued"], 1)
+        self.assertEqual(self.cli(*self.call, "inbox")["messages"], [])
+
+    def test_guarded_reply_replays_lost_result_and_allows_intentional_follow_up(self):
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "first", source="friend")
+            peer.post(self.db, self.room, "second", source="friend")
+        send = (*self.call, "send", "--reply", "1", "--key")
+        first = (*send, "original", "--if-unanswered")
+        self.cli(*first, lose=True)
+        self.assertEqual(self.cli(*send, "follow-up"), dict(queued=4, duplicate=False))
+        self.assertEqual(self.cli(*first), dict(queued=3, duplicate=True))
+        mismatch = self.cli(*first, text="changed", reject=True)
+        self.assertNotIn("reply_already_recorded", mismatch)
+        other = (*self.call, "send", "--reply", "2", "--if-unanswered", "--key")
+        self.cli(*other, "original", reject=True)
+        self.assertEqual(self.cli(*other, "another")["queued"], 5)
+
+    def test_guarded_reply_accepts_ack_and_recognizes_an_automatic_answer(self):
+        with peer.transaction(self.db):
+            parent = peer.post(self.db, self.room, "question")
+            mid = peer.post(self.db, self.room, "more?", parent, "friend")
+            peer.link.handle(
+                self.db, Namespace(action="ack", id=mid, room=self.room, role="me")
+            )
+            next_mid = peer.post(self.db, self.room, "new", source="friend")
+            peer.post(self.db, self.room, "done", next_mid, key="auto-3", once=True)
+        send = (*self.call, "send", "--if-unanswered", "--key", "handoff", "--reply")
+        error = self.cli(*send, str(next_mid), reject=True)
+        self.assertEqual(json.loads(error)["code"], "reply_already_recorded")
+        self.assertFalse(self.cli(*send, str(mid))["duplicate"])
+        receipt = self.cli(*self.call, "lookup", "--key", "handoff")
+        self.assertEqual(receipt["reply_to"], mid)
+
+    def test_guarded_reply_rejects_inconsistent_receipts_and_inactive_sender(self):
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "question", source="friend")
+            peer.post(self.db, self.room, "already sent", mid)
+            other = peer.post(self.db, self.room, "new", source="friend")
+            self.db.execute(
+                "UPDATE deliveries SET status='pending' WHERE message=?", (mid,)
+            )
+            self.db.execute(
+                "UPDATE deliveries SET status='answered' WHERE message=?", (other,)
+            )
+        send = (*self.call, "send", "--key", "guard", "--if-unanswered", "--reply")
+        for target in (mid, other):
+            error = self.cli(*send, str(target), reject=True)
+            self.assertNotIn("reply_already_recorded", error)
+        self.db.execute(
+            "UPDATE deliveries SET status='pending' WHERE message=?", (other,)
+        )
+        peer.disable(self.db, peer.legs(self.db, self.room)[0])
+        self.cli(*send, str(other), reject=True)
+        self.assertEqual(peer.link.recipients(self.db, other), {"me": "pending"})
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM messages").fetchone(), (3,)
+        )
+
+    def test_guarded_reply_requires_call_key_and_parent_before_opening_profile(self):
+        missing = self.home / "missing"
+        send = ("send", "--if-unanswered")
+        for args in (
+            (*send, "--reply", "1", "--key", "review"),
+            (*self.call, *send, "--reply", "1"),
+            (*self.call, *send, "--key", "review"),
+            (*self.call, *send, "--key", "review", "--reply", "0"),
+            (*self.call, *send, "--key", "review", "--reply", str(2**63)),
+            (*self.call, *send, "--key", "", "--reply", "1"),
+            (*self.call, *send, "--key", "bad key", "--reply", "1"),
+        ):
+            with self.subTest(args=args):
+                self.cli(*args, profile=missing, reject=True)
+                self.assertFalse(missing.exists())
 
     def test_identical_text_with_distinct_keys_and_unkeyed_sends_stays_distinct(self):
         for mid, key in enumerate(("auto-start", "a" * 123), 1):

@@ -26,6 +26,7 @@ LIMIT = 12
 PULL_SIZE = 10  # relay/worker.mjs returns at most this many envelopes per pull.
 MAX_BATCHES = 6
 MAX_CONSECUTIVE_CYCLES = 3
+RETRY_KEY = re.compile(r"[\w.:-]{1,123}")
 
 
 class Refused(ValueError):
@@ -961,7 +962,7 @@ def retry_token(args):
     if key is None:
         check(args.command != "lookup")
         return None
-    check(args.call and re.fullmatch(r"[\w.:-]{1,123}", key))
+    check(args.call and RETRY_KEY.fullmatch(key))
     # Leave room for the namespace in link.py's 128-character key limit.
     # In particular, never consume the automatic responder's auto-* budget.
     return "peer:" + key
@@ -1011,6 +1012,14 @@ def options():
     sync_cmd = subs.add_parser("sync", allow_abbrev=False, help="Sync queued messages")
     send = subs.add_parser("send", allow_abbrev=False, help="Queue one line from stdin")
     send.add_argument("--reply", action=SingleOption, type=int)
+    send.add_argument(
+        "--if-unanswered",
+        action="store_true",
+        help=(
+            "With --call ROOM, --reply ID and --key KEY, queue only the first "
+            "answer in this profile. An identical retry returns its saved ID."
+        ),
+    )
     lookup = subs.add_parser(
         "lookup", allow_abbrev=False, help="Read a local send receipt"
     )
@@ -1111,6 +1120,13 @@ def options():
     )
     if args.call == "" or (needs_call and not args.call):
         parser.error("specify --call ROOM before the command, using the ID from calls")
+    if args.command == "send" and args.if_unanswered:
+        if (
+            not RETRY_KEY.fullmatch(args.key or "")
+            or args.reply is None
+            or not 1 <= args.reply <= link.MAX_ID
+        ):
+            parser.error("--if-unanswered requires --reply ID and a valid --key KEY")
     return args
 
 
@@ -1273,10 +1289,26 @@ def dispatch(db, args):
         )
     if op == "send":
         key = retry_token(args)
+        guarded = getattr(args, "if_unanswered", False)
         check(args.reply is None or args.reply > 0)
         text = link.read_note()
         with transaction(db):
-            result = _post(db, room, text, args.reply, "me", key, False)
+            if guarded:
+                # Verify the receipt against actual replies under the same lock.
+                # Leave key replay and the first-answer decision to link.post.
+                check(key is not None)
+                link.handle(
+                    db,
+                    argparse.Namespace(
+                        action="status",
+                        room=room,
+                        role="me",
+                        id=args.reply,
+                        own_replies=True,
+                        details=False,
+                    ),
+                )
+            result = _post(db, room, text, args.reply, "me", key, guarded)
             receipt = dict(queued=result["id"])
             if key is not None:
                 receipt["duplicate"] = result["duplicate"]
@@ -1338,7 +1370,7 @@ def main():
         http.client.HTTPException,
         subprocess.SubprocessError,
         RecursionError,
-    ):
+    ) as exc:
         if args.command == "history":
             sys.exit(
                 "Cannot read history. Check both database files and use --call ROOM "
@@ -1364,6 +1396,20 @@ def main():
                 "No receipt verified. Check the profile, call and original retry key."
             )
         if args.command == "send":
+            if (
+                args.if_unanswered
+                and isinstance(exc, link.CliError)
+                and exc.report.get("code") == "reply_already_recorded"
+            ):
+                sys.exit(
+                    json.dumps(
+                        dict(
+                            code="reply_already_recorded",
+                            error="This profile has already answered. Nothing queued.",
+                            hint="Stop retrying and check this call's history.",
+                        )
+                    )
+                )
             sys.exit(
                 "Send not confirmed. Check the call, reply target and text. "
                 "For a keyed send, check lookup before retrying with the original key."
