@@ -648,6 +648,38 @@ class CallTests(unittest.TestCase):
         self.assertEqual(rows[host]["roster"]["waiting"], 2)
         self.assertEqual(rows[host]["roster"]["unconfirmed"], 0)
 
+    def test_calls_uploads_tracks_lost_response_and_late_pairing(self):
+        host, guest, later = self.one_joined_one_ringing()
+        peer.sync(self.a, host)
+        post(self.a, host, "Ready?")
+        waiting = dict(call=host, queued=1, upload_unconfirmed=0, waiting_for_pairing=1)
+        self.assertEqual(peer.upload_calls(self.a), [dict(waiting, queued=2)])
+
+        self.drop = ("send", "after")
+        self.assertEqual(peer.sync(self.a, host)["failed"], 1)
+        self.assertEqual(
+            peer.upload_calls(self.a), [dict(waiting, upload_unconfirmed=1)]
+        )
+        self.assertEqual(peer.sync(self.a, host)["outbox"]["awaiting_receipt"], 1)
+        self.assertEqual(peer.upload_calls(self.a), [waiting])
+        self.assertEqual(peer.sync(self.b, guest)["received"], 1)
+        self.assertEqual(peer.sync(self.a, host)["outbox"]["acknowledged"], 1)
+        self.assertEqual(peer.upload_calls(self.a), [waiting])
+
+        late = peer.answer(self.c, ORIGIN, later, conference=True)
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 1)
+        self.assertEqual(peer.upload_calls(self.a), [])
+        self.assertEqual(peer.sync(self.c, late)["received"], 1)
+        self.assertEqual(peer.sync(self.b, guest)["received"], 0)
+
+    def test_calls_uploads_drops_queued_copy_when_guest_declines(self):
+        host, _, later = self.one_joined_one_ringing()
+        post(self.a, host, "Ready?")
+        self.assertEqual(peer.sync(self.a, host)["outbox"]["queued"], 1)
+        peer.decline(self.c, ORIGIN, later)
+        self.assertEqual(peer.sync(self.a, host)["outbox"]["closed_unconfirmed"], 1)
+        self.assertEqual(peer.upload_calls(self.a), [])
+
     def test_outbox_counts_follow_a_lost_upload_while_another_guest_rings(self):
         host, guest, _ = self.one_joined_one_ringing()
         mid = post(self.a, host, "Ready?")

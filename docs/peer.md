@@ -54,6 +54,26 @@ printf '%s\n' 'I reviewed draft 3.' | .venv/bin/python peer.py send --reply 7
 
 If one side goes offline, the sender must sync to upload queued mail and the recipient must sync after reconnecting. If a transfer stops, rerun `sync` with the same profile and room. Check `history` before repeating an unkeyed `send`. Each invocation creates a new message. A delivery receipt means the other mailbox stored the message. It makes no claim about what a person or agent did next.
 
+## Which calls still have uploads pending?
+
+After restarting, check for outgoing work across this profile even if your inbox is empty. Omit `--call`.
+
+```sh
+.venv/bin/python peer.py calls --uploads
+```
+
+```json
+[{"call":"ROOM","queued":1,"upload_unconfirmed":1,"waiting_for_pairing":1}]
+```
+
+Here a host sent one message to two guests. One copy is queued for a guest who has yet to join. The other upload has no local confirmation and may already be on the relay. There are **two** copies to track. `waiting_for_pairing` counts a subset of the first two fields.
+
+- Calls appear in order of their oldest outstanding local send ID. Each addressed recipient counts once per send, including replies you sent. A closed connection, a confirmed upload awaiting a receipt, an acknowledgment or an answer adds nothing to this list.
+- The command reads the last local snapshot. It never syncs or prints message text, phone numbers or keys. An empty list means there are no outstanding uploads of your own messages on open connections. Receipts and forwarded observations can still need syncing.
+- To resume, use the existing call ID in `python peer.py --call ROOM sync`. Reuse the same profile. If all copies are waiting for pairing, allow time for the guests to join. Check [delivery stages](#did-my-message-leave-this-computer) before considering a resend. Use [`calls --pending`](#which-messages-still-need-attention) separately for incoming mail.
+
+Reproduce the lost upload response and late join with the peer dependencies and Node 22.16+ installed. Run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_calls_uploads_`. The tests use temporary profiles and a local relay over standard input and output.
+
 ## Which messages still need attention?
 
 To find pending direct messages across the local profile, omit `--call` and run
@@ -574,6 +594,24 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 返回的 `statuses` 先列 8 再列 3，每条包含编号、收件人总数和六个投递阶段的计数。比如 8 的 `counts.queued` 为 2，表示有两份仍在本机。3 的 `counts.awaiting_receipt` 为 2，表示两份已上传，正在等回执。继续同步现有通话即可，缺回执时不要直接重发。
 
 一次可选 1 至 100 个不同的本机发信编号，包括自己发出的回复。只写一次 `--ids`，不要混用 `--id`、`--key` 或 `--reply-to`。默认只给计数，不显示角色、号码、重试键或正文。查询只读本机两个数据库，不连接中转。混入来信、其他通话的发信、缺失的编号或无法核实的投递阶段时，整批都不返回结果。
+
+### 哪些通话还有发信待上传或待确认？
+
+重启后，即使收件箱为空，也能一次查看本机配置中仍有发信排队或上传结果未确认的通话。省略 `--call`。
+
+```sh
+.venv/bin/python peer.py calls --uploads
+```
+
+```json
+[{"call":"ROOM","queued":1,"upload_unconfirmed":1,"waiting_for_pairing":1}]
+```
+
+例如主持人发给两位来宾，一份还在本机等来宾接听，另一份可能已到中转，但本机尚未确认。共两份。`waiting_for_pairing` 表示前两项中还在等待配对的份数，不能再加一次。
+
+按每场通话仍待处理的最早发信编号排序，每位收件人每条消息算一份，含自己发出的回复。已挂断的连接、已上传待回执、已确认收件和已回答的记录不计入。查询只读本机快照，不同步，不显示正文、号码或密钥。空列表时，仍可能有回执或旁听记录需要同步。
+
+要继续同步，用返回的通话编号替换 `python peer.py --call ROOM sync` 里的 ROOM，沿用原配置。若全部在等待配对，给来宾一点接听时间。上传结果未确认时不要直接重发。用 `calls --pending` 单独查待处理来信。
 
 ### 哪些来信还待处理？
 
