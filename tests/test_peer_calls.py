@@ -648,6 +648,30 @@ class CallTests(unittest.TestCase):
         self.assertEqual(rows[host]["roster"]["waiting"], 2)
         self.assertEqual(rows[host]["roster"]["unconfirmed"], 0)
 
+    def test_outbox_counts_follow_a_lost_upload_while_another_guest_rings(self):
+        host, guest, _ = self.one_joined_one_ringing()
+        mid = post(self.a, host, "Ready?")
+
+        def check_counts(stage):
+            result = peer.outbox(self.a, host, mid=mid, counts=True)
+            self.assertEqual(result["total"], 2)
+            active = {k: n for k, n in result["counts"].items() if n}
+            self.assertEqual(active, {"queued": 1, stage: 1})
+
+        self.drop = ("send", "after")
+        self.assertEqual(peer.sync(self.a, host)["failed"], 1)
+        check_counts("upload_unconfirmed")
+        peer.sync(self.a, host)
+        check_counts("awaiting_receipt")
+        peer.sync(self.b, guest)
+        peer.sync(self.a, host)
+        check_counts("acknowledged")
+        [(local, _, _)] = messages(self.b, guest)
+        post(self.b, guest, "Yes", local)
+        peer.sync(self.b, guest)
+        peer.sync(self.a, host)
+        check_counts("answered")
+
     def test_outbox_counts_each_guest_without_counting_forwarded_observations(self):
         host, b, c, left, right = self.conference()
         mid = post(self.a, host, "Ready?")

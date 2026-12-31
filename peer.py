@@ -686,9 +686,10 @@ def reply_stages(db, room, mid):
     return dict(reply_to=mid, status=receipt["recipients"]["me"], replies=replies)
 
 
-def outbox(db, room, *, mid=None, key=None, reply_to=None):
-    """Count deliveries or check a local send or our replies to one incoming ID."""
+def outbox(db, room, *, mid=None, key=None, reply_to=None, counts=False):
+    """Check a call, one local send or our replies to one incoming ID."""
     check(sum(x is not None for x in (mid, key, reply_to)) <= 1)
+    check(not counts or mid is not None or key is not None)
     if reply_to is not None:
         return reply_stages(db, room, reply_to)
     if mid is None and key is None:
@@ -699,13 +700,22 @@ def outbox(db, room, *, mid=None, key=None, reply_to=None):
     else:
         query = OUTBOX_STAGES + " AND m.token=?"
     rows = db.execute(query, (room, mid if mid is not None else key)).fetchall()
-    check(rows and all(stage for _, _, stage in rows))
-    return dict(id=rows[0][0], recipients={role: stage for _, role, stage in rows})
+    check(rows)
+    send_id = rows[0][0]
+    check(all(stage and rid == send_id for rid, _, stage in rows))
+    recipients = {role: stage for _, role, stage in rows}
+    check(len(recipients) == len(rows))
+    if counts:
+        # Each original delivery has one stage, even after multiple replies.
+        stages = empty_stage_counts()
+        for stage in recipients.values():
+            stages[stage] += 1
+        return dict(id=send_id, total=len(recipients), counts=stages)
+    return dict(id=send_id, recipients=recipients)
 
 
-def outbox_totals(db, room, connected_roles):
-    """Count all deliveries and the subset still uploadable to connected peers."""
-    counts = dict(
+def empty_stage_counts():
+    return dict(
         queued=0,
         upload_unconfirmed=0,
         awaiting_receipt=0,
@@ -713,6 +723,11 @@ def outbox_totals(db, room, connected_roles):
         answered=0,
         closed_unconfirmed=0,
     )
+
+
+def outbox_totals(db, room, connected_roles):
+    """Count all deliveries and the subset still uploadable to connected peers."""
+    counts = empty_stage_counts()
     ready_uploads = 0
     for role, stage, total in db.execute(
         f"SELECT role, stage, count(*) FROM ({OUTBOX_STAGES}) GROUP BY role, stage",
@@ -1118,6 +1133,11 @@ def options():
     inspect = subs.add_parser(
         "outbox", allow_abbrev=False, help="Check local delivery stages for one call"
     )
+    inspect.add_argument(
+        "--counts",
+        action="store_true",
+        help="With --id or --key, count recipients by stage without listing roles",
+    )
     selected = inspect.add_mutually_exclusive_group()
     selected.add_argument(
         "--id", action=SingleOption, type=int, help="Local queued ID of your send"
@@ -1242,6 +1262,13 @@ def options():
         parser.error("specify --call ROOM before the command, using the ID from calls")
     if args.command == "calls" and args.pending and args.call:
         parser.error("omit --call for calls --pending or use --call ROOM inbox")
+    if (
+        args.command == "outbox"
+        and args.counts
+        and args.id is None
+        and args.key is None
+    ):
+        parser.error("outbox --counts requires --id ID or --key KEY")
     if args.command == "send" and args.if_unanswered:
         if (
             not RETRY_KEY.fullmatch(args.key or "")
@@ -1469,6 +1496,7 @@ def dispatch(db, args):
             mid=args.id,
             key=retry_token(args),
             reply_to=getattr(args, "reply_to", None),
+            counts=getattr(args, "counts", False),
         )
     if op == "inbox":
         check(args.call)

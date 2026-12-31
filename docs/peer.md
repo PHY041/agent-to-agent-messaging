@@ -174,7 +174,18 @@ You can also check offline. Replace `ROOM` with the local call ID. The first com
 | `answered` | A direct reply is on file. [Read that answer](#how-do-i-read-just-one-guests-answers). |
 | `closed_unconfirmed` | The connection ended without local confirmation. Check with the recipient before sending again. |
 
-Totals cover your sends in this call, counted once per recipient. One broadcast to five guests counts as five deliveries. Forwarded observations and receipt envelopes are excluded. Queries by `--id` or `--key` return the local ID and one stage per recipient. They can reveal guest numbers. Keep that output private. The offline command reads both local databases without changing receipts, displaying message text or contacting the relay.
+Totals cover your sends in this call, counted once per recipient. One broadcast to five guests counts as five deliveries. Forwarded observations and receipt envelopes are excluded. By default, queries by `--id` or `--key` return the local ID and one stage per recipient. They can reveal guest numbers. Keep that output private. The offline command reads both local databases without changing receipts, displaying message text or contacting the relay.
+
+### How many reviewers answered this question?
+
+After both sides sync, check the original send by retry key or local ID. Pick one command.
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --key review-3 --counts
+.venv/bin/python peer.py --call ROOM outbox --id 12 --counts
+```
+
+If one reviewer replies twice and the other only acknowledges delivery, `counts.answered` is 1, `counts.acknowledged` is 1 and `total` is 2. Each original recipient counts once, even after hangup. The result includes the local `id` and all six stage counts, including zeros. It omits roles, guest numbers, text and the retry key. Offline, you see the last saved state.
 
 ## How do I recover a peer reply after losing the send result?
 
@@ -443,7 +454,7 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 
 **消息发出去了，还是留在本机？** 看发送方 `sync` 返回的 `outbox`。例如给同一位同学排队 31 条消息，首次同步显示 `sent` 为 30 时，还可能有 1 条 `queued`。在发送方继续 `sync`，不用重新发信。
 
-离线也能用 `.venv/bin/python peer.py --call ROOM outbox` 查看这场通话的累计状态。每位收件人单独计数，不计旁听记录和回执信封。查询只读本机两个数据库，不显示正文。加 `--key review-3` 或 `--id 12` 可查单封发信的各位收件人，可能显示参会者号码，请勿公开分享。
+离线也能用 `.venv/bin/python peer.py --call ROOM outbox` 查看这场通话的累计状态。每位收件人单独计数，不计旁听记录和回执信封。查询只读本机两个数据库，不显示正文。加 `--key review-3` 或 `--id 12` 可查单封发信，默认列出各位收件人，可能显示参会者号码，请勿公开分享。
 
 - `queued` 还在本机。`upload_unconfirmed` 已生成信封，暂时无法确认中转是否收到。两种情况都用原配置继续同步。
 - `awaiting_receipt` 已确认上传，双方需同步以收取回执。`acknowledged` 表示本机已有收件回执，无法据此判断对方是否已读。`answered` 表示已有直接答复。
@@ -515,6 +526,17 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 这次提问只有一个本机编号，每位收件人各有投递状态。双方同步后，用 `peer.py --call ROOM replies --key notes-1` 查全部直接答复，加 `--from ROLE_A` 可只看第一位的答复。第三位来宾仍能旁听答复，包括其中引用的原文。
 
 只要有一个角色重复、不存在或本机连接已关闭，整次提问都不会排队。丢失结果时，先在同一通话查 `lookup --key notes-1`。重试时保留原来的角色、键和正文。角色可以换序，同键增减收件人会报错。
+
+### 这个问题已有几位来宾回答？
+
+双方同步后，按发信时的重试键或本机编号查询，任选一条命令。
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --key notes-1 --counts
+.venv/bin/python peer.py --call ROOM outbox --id 12 --counts
+```
+
+假设两位审稿人中，一位回复了两次，另一位只确认收件。结果中 `counts.answered` 为 1，`counts.acknowledged` 为 1，`total` 为 2。每位原收件人只计一次，挂断后也保留。输出包含本机编号和六个阶段的人数，含零值，省去角色、号码、正文和重试键。离线时读到的是本机上次保存的进度。
 
 ### 哪些来信还待处理？
 
