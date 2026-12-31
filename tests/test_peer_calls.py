@@ -654,6 +654,40 @@ class CallTests(unittest.TestCase):
         peer.sync(self.a, host)
         self.assertEqual(peer.pending_calls(self.a), [dict(expected, from_closed=1)])
 
+    def test_connection_filter_rechecks_a_departure_before_sending_a_reply(self):
+        host, _, _, left, right = self.conference()
+        for db, room, text in ((self.b, left, "first"), (self.c, right, "second")):
+            post(db, room, text)
+            peer.sync(db, room)
+        peer.sync(self.a, host)
+
+        def inbox(connection):
+            args = Namespace(
+                command="inbox",
+                call=host,
+                origin=ORIGIN,
+                after=None,
+                limit=None,
+                connection=connection,
+            )
+            return {m["text"]: m["id"] for m in peer.dispatch(self.a, args)["messages"]}
+
+        before = inbox("open")
+        self.assertEqual(set(before), {"first", "second"})
+        peer.hangup(self.b, left)
+        peer.sync(self.a, host)
+        self.assertEqual(inbox("open"), {"second": before["second"]})
+        self.assertEqual(inbox("closed"), {"first": before["first"]})
+        with self.assertRaises(ValueError):
+            post(self.a, host, "too late", before["first"])
+        post(self.a, host, "received", before["second"])
+        peer.sync(self.a, host)
+        peer.sync(self.c, right)
+        [(original, _, _), (_, text, parent)] = messages(self.c, right)
+        self.assertEqual((text, parent), ("received", original))
+        self.assertEqual(inbox("open"), {})
+        self.assertEqual(inbox("closed"), {"first": before["first"]})
+
     def test_host_can_read_one_guests_reply_after_both_guests_answer(self):
         host, b, c, left, right = self.conference()
         question = post(self.a, host, "Any updates?")

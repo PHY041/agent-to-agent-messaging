@@ -1126,6 +1126,15 @@ def options():
             "Omit --after to revisit earlier pending items."
         ),
     )
+    inbox.add_argument(
+        "--connection",
+        choices=("open", "closed"),
+        action=SingleOption,
+        help=(
+            "Filter by the sender's saved connection before paging. Requires both "
+            "local databases. An open connection does not imply the peer is online."
+        ),
+    )
     for page in (inbox, replies):
         page.add_argument(
             "--after", type=int, action=SingleOption, help="Previous next_after"
@@ -1357,12 +1366,26 @@ def dispatch(db, args):
         )
     if op == "inbox":
         check(args.call)
+        connection = getattr(args, "connection", None)
+        selection = None
+        if connection is not None:
+            check(connection in ("open", "closed"))
+            # A closed link keeps its role, but its saved state is erased.
+            # Only the presence of that state matters here.
+            selection = {
+                role: bool(is_open) == (connection == "open")
+                for role, is_open in db.execute(
+                    "SELECT role, state IS NOT NULL FROM phone.legs WHERE room=?",
+                    (room,),
+                )
+            }
         return link.handle(
             db,
             argparse.Namespace(
                 action="pending-inbox",
                 room=room,
                 role="me",
+                sender_selection=selection,
                 after=args.after,
                 limit=args.limit,
             ),
@@ -1445,7 +1468,9 @@ def main():
         else:
             database = closing(store(args.home))
         with database as db:
-            if args.command in ("outbox", "calls", "history"):
+            if args.command in ("outbox", "calls", "history") or (
+                args.command == "inbox" and args.connection is not None
+            ):
                 phone = (args.home / "phone.db").absolute()
                 check(not phone.is_symlink() and phone.is_file())
                 db.execute("ATTACH DATABASE ? AS phone", (phone.as_uri() + "?mode=ro",))
@@ -1483,6 +1508,11 @@ def main():
                 "Use an incoming ID for --reply-to or your own send for --id or --key."
             )
         if args.command == "inbox":
+            if args.connection is not None:
+                sys.exit(
+                    "Cannot filter the inbox. Check the call, page options and "
+                    "both local databases. Omit --connection for a mailbox-only copy."
+                )
             sys.exit("Cannot read the inbox. Check the profile, call and page options.")
         if args.command == "replies":
             sys.exit(

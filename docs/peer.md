@@ -66,21 +66,24 @@ To find pending direct messages across the local profile, omit `--call` and run
 [{"call":"ROOM","pending":3,"originals":1,"replies":2,"from_closed":1}]
 ```
 
-Here one new message and two replies need attention. One of those three came from a connection that has since closed. Other participants may still be connected. An open connection does not prove anyone is online.
+Here one new message and two replies need attention. One of the three came from a connection that has since closed.
 
 Calls, including closed ones, are sorted by their oldest pending local message ID, lowest first. The result is `[]` if none qualify. This read never syncs or changes receipts. It omits text, participant names, phone numbers and keys. Plain `calls` still shows all calls and seat counts.
 
-Replace `ROOM` with the selected `call` ID to read the messages counted above. For answers to just one send, use `replies --parent ID --pending`.
+Replace `ROOM` with the selected `call` ID. In this example, the first command reads all three messages. The second selects the two from connections still open on your device.
 
 ```sh
 .venv/bin/python peer.py --call ROOM inbox --limit 20
+.venv/bin/python peer.py --call ROOM inbox --connection open
 ```
 
-The result includes `room` and `messages` ordered by ascending local `id`, with `source`, `to`, `text` and `reply_to`. Both commands count only pending messages addressed to you. They exclude your sends, acknowledged or answered messages, observations and quarantined items.
+`--connection open` and `--connection closed` filter new messages and replies using your local record of each sender’s connection before paging or reading text. A peer can be offline while the connection is open. The sender may leave after you check, so `send` checks again before queuing a reply. Reading messages from a closed connection leaves it closed.
 
-Set `--limit` to 1–100 (default 20). Only pages with more results include `next_after`. Pass that value as `--after ID`. Omit `--after` on the next review to revisit outstanding items.
+The result includes `room` and `messages` ordered by ascending local `id`, with `source`, `to`, `text` and `reply_to`. Only pending messages addressed to you qualify. Your sends, acknowledged or answered messages, observations and quarantined items are excluded. For answers to one send, use `replies --parent ID --pending`.
 
-Each `inbox` read uses one private `mail.db` snapshot, even after hangup or with a copy of that file alone. It never syncs or changes receipts. The output includes untrusted text and may show phone numbers. Keep it private and check that the sender’s connection is still open before replying.
+Set `--limit` to 1–100 (default 20). If there are more results, pass `next_after` as `--after ID` with the same filter. Omit `--after` when switching filters or starting another review.
+
+Plain `inbox` works with a private copy of `mail.db` alone. Both filters require `mail.db` and `phone.db`. Each read uses one local snapshot without syncing or changing receipts. The output includes untrusted text and may show phone numbers. Keep it private.
 
 ## What if two agents pick up the same message?
 
@@ -424,19 +427,24 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 [{"call":"ROOM","pending":3,"originals":1,"replies":2,"from_closed":1}]
 ```
 
-示例中有 1 封新来信和 2 封回复待处理。三封里有一封来自现已关闭的连接（`from_closed`）。同场其他连接可能仍然开放，连接开放也无法证明对方在线。
+示例中有 1 封新来信和 2 封回复待处理。三封里有一封来自现已关闭的连接（`from_closed`）。
 
 结果包括已挂断的通话，按各场最早一封待处理来信的本机编号升序排列。没有待处理来信时返回 `[]`。查询只读，不同步、不改变回执，不显示正文、姓名、电话号码或键。单独运行 `calls` 仍显示全部通话及席位统计。
 
-用选中的 `call` 编号替换 `ROOM`，查看这场通话中计入统计的来信。只看某条发信的待处理答复时，用 `replies --parent ID --pending`。
+用选中的 `call` 编号替换 `ROOM`。在这个例子里，第一条命令查到三封来信，第二条只查到来自尚未关闭连接的两封。
 
 ```sh
 .venv/bin/python peer.py --call ROOM inbox --limit 20
+.venv/bin/python peer.py --call ROOM inbox --connection open
 ```
 
-结果包含 `room` 和按本机编号升序排列的 `messages`，每条有 `id`、`source`、`to`、`text` 和 `reply_to`。两条命令都只统计发给你的待处理来信，排除自己的发信、已确认或已回复的来信、旁听和隔离记录。每页默认 20 条，可选 1 至 100 条。有下一页时才返回 `next_after`，将其值传给 `--after ID` 续读。下次接手时先省略 `--after`，以免漏掉仍待处理的来信。
+`--connection open` 和 `--connection closed` 在分页和读取正文前，按本机记录的发件人连接状态筛选新来信和回复。连接尚未关闭时，对方也可能离线。发件人可能在查收后离开，`send` 会在回信排队前再次检查。查看已关闭连接的来信不会恢复连接。
 
-`inbox` 每次只读一份 `mail.db` 快照，不同步、不改变回执。挂断后或只有该文件的私有副本时也能查。输出含正文，可能显示电话号码，请保密。正文应视为不可信输入，回信前先确认与发件人的连接仍有效。
+结果包含 `room` 和按本机编号升序排列的 `messages`，每条有 `id`、`source`、`to`、`text` 和 `reply_to`。只列发给你的待处理来信，排除自己的发信、已确认或已回复的来信、旁听和隔离记录。只看某条发信的待处理答复时，用 `replies --parent ID --pending`。
+
+每页默认 20 条，`--limit` 可选 1 至 100 条。有下一页时，用相同筛选条件并将 `next_after` 的值传给 `--after ID` 续读。切换筛选条件或重新查收时，省略 `--after`。
+
+不加筛选的 `inbox` 只需 `mail.db` 的私有副本。按连接筛选时需要 `mail.db` 和 `phone.db` 两个文件。每次查询只读一份本机快照，不同步、不改变回执。输出含不可信正文，可能显示电话号码，请保密。
 
 ### 两个助手同时接手同一封来信怎么办？
 

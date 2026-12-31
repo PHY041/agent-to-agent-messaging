@@ -630,6 +630,117 @@ class PeerRetryTests(unittest.TestCase):
             self.db.set_authorizer(None)
         self.cli(*self.call, "inbox", reject=True)
 
+    def test_connection_filter_pages_only_matching_questions_and_replies(self):
+        room = peer.add_call(
+            self.db,
+            [dict(pair=peer.wire.new_id(), role=r) for r in ("left", "right", "third")],
+        )
+        with peer.transaction(self.db):
+            sent = peer.post(self.db, room, "question")
+            old = [peer.post(self.db, room, "old", source="left") for _ in range(25)]
+            first = peer.post(self.db, room, "one", sent, "right")
+            old.append(peer.post(self.db, room, "left reply", sent, "left"))
+            second = peer.post(self.db, room, "two", source="third")
+            old.append(peer.post(self.db, room, "tail", source="left"))
+            peer.disable(
+                self.db,
+                next(s for s in peer.legs(self.db, room) if s["role"] == "left"),
+            )
+        read = ("--call", room, "inbox")
+        filtered = (*read, "--connection", "open", "--limit", "1")
+        page = self.cli(*filtered)
+        self.assertEqual(page["next_after"], first)
+        self.assertEqual(page["messages"][0]["reply_to"], sent)
+        last = self.cli(*filtered, "--after", str(first))
+        self.assertEqual([m["id"] for m in last["messages"]], [second])
+        self.assertNotIn("next_after", last)
+        closed = self.cli(*read, "--connection", "closed", "--limit", "100")
+        self.assertEqual([m["id"] for m in closed["messages"]], old)
+        self.assertNotIn("next_after", closed)
+        self.assertEqual(
+            len(self.cli(*read, "--limit", "100")["messages"]), len(old) + 2
+        )
+
+    def test_connection_filter_skips_excluded_text_and_validates_selected_receipts(
+        self,
+    ):
+        room = peer.add_call(
+            self.db, [dict(pair=peer.wire.new_id(), role=r) for r in ("a", "b")]
+        )
+        with peer.transaction(self.db):
+            bad = peer.post(self.db, room, "excluded", source="a")
+            parent = peer.post(self.db, room, "original")
+            first = peer.post(self.db, room, "direct", parent, "b")
+            tail = peer.post(self.db, room, "lookahead", source="b")
+            peer.disable(self.db, peer.legs(self.db, room)[0])
+            self.db.execute(
+                "UPDATE messages SET body=CAST(X'ff' AS TEXT) WHERE id IN (?,?)",
+                (bad, tail),
+            )
+        read = ("--call", room, "inbox", "--connection", "open", "--limit", "1")
+        page = self.cli(*read)
+        self.assertEqual(page["next_after"], first)
+        self.assertEqual([m["text"] for m in page["messages"]], ["direct"])
+        self.db.execute(
+            "UPDATE deliveries SET status='pending' WHERE message=? AND role='b'",
+            (parent,),
+        )
+        self.cli(*read, reject=True)
+
+    def test_connection_filter_uses_committed_links_and_preserves_pending_history(self):
+        other = self.new_call()
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "one", source="friend")
+            peer.post(self.db, other, "other room", source="friend")
+        read = (*self.call, "inbox", "--connection")
+        expected = self.cli(*self.call, "inbox")
+        empty = dict(room=self.room, messages=[])
+        with peer.transaction(self.db):
+            peer.disable(self.db, peer.legs(self.db, self.room)[0])
+            self.assertEqual(self.cli(*read, "open"), expected)
+            self.assertEqual(self.cli(*read, "closed"), empty)
+        files = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [path.read_bytes() for path in files]
+        self.assertEqual(self.cli(*read, "open"), empty)
+        self.assertEqual(self.cli(*read, "closed"), expected)
+        self.assertEqual([path.read_bytes() for path in files], before)
+        self.cli(*self.call, "send", "--reply", str(mid), "--key", "late", reject=True)
+        self.assertEqual(peer.link.recipients(self.db, mid), {"me": "pending"})
+
+    def test_connection_filter_requires_matching_phone_metadata_only_when_selected(
+        self,
+    ):
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "incoming", source="friend")
+        read = (*self.call, "inbox")
+        saved = self.cli(*read)
+        copy = self.home / "copy"
+        copy.mkdir(mode=0o700)
+        (copy / "mail.db").write_bytes((self.home / "mail.db").read_bytes())
+        self.assertEqual(self.cli(*read, profile=copy), saved)
+        for mode in ("open", "closed"):
+            self.cli(*read, "--connection", mode, profile=copy, reject=True)
+        self.assertFalse((copy / "phone.db").exists())
+        self.db.execute("UPDATE phone.legs SET role='unknown'")
+        self.cli(*read, "--connection", "closed", reject=True)
+        self.db.execute("DELETE FROM phone.legs")
+        self.cli(*read, "--connection", "open", reject=True)
+        self.assertEqual(self.cli(*read), saved)
+
+    def test_connection_filter_rejects_ambiguous_options_even_when_empty(self):
+        read = (*self.call, "inbox")
+        self.assertEqual(self.cli(*read, "--connection", "closed")["messages"], [])
+        self.cli("inbox", "--connection", "closed", reject=True)
+        for args in (
+            ("--conn", "open"),
+            ("--connection", "online"),
+            ("--connection", "open", "--connection", "closed"),
+            ("--connection", "closed", "--after", "-1"),
+            ("--connection", "closed", "--limit", "101"),
+        ):
+            with self.subTest(args=args):
+                self.cli(*read, *args, reject=True)
+
     def test_inbox_requires_a_known_call_and_bounded_page(self):
         read = (*self.call, "inbox")
         self.assertEqual(
