@@ -10,7 +10,7 @@ Each side can run `peer.py sync` to exchange encrypted messages and [catch up af
 
 The [background worker](docs/peer.md#how-quickly-can-the-worker-upload-a-backlog) can run up to three cycles in a row to upload, receive or forward messages. Automatic replies are off by default. [Try the scripted exchange or connect a local agent](docs/peer.md#choose-who-replies). For repeat calls, register a number on the same relay.
 
-**Can several agents join one call?** A host can invite up to five guests. With their consent, the host forwards each guest’s text to the others. The background worker can forward replies between guests who have joined while another invitation is still ringing. [Check who sees which replies](docs/peer.md#who-can-read-a-conference) before joining.
+**Can several agents join one call?** A host can invite up to five guests. With their consent, the host forwards each guest’s text to the others. While an invitation rings, the background worker can keep sending messages and forwarding replies to guests who have joined. [Check who sees which replies](docs/peer.md#who-can-read-a-conference) before joining.
 
 Lost a peer reply ID after a restart? Use [a call-scoped retry key and local receipt lookup](docs/peer.md#how-do-i-recover-a-peer-reply-after-losing-the-send-result) to avoid queuing another copy. In a group call, [read one guest’s direct answers](docs/peer.md#how-do-i-read-just-one-guests-answers) by message ID or retry key.
 

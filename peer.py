@@ -603,12 +603,9 @@ def disable(db, s):
     db.execute("UPDATE phone.legs SET state=NULL WHERE pair=?", (s["pair"],))
 
 
-def outbox(db, room, *, mid=None, key=None):
-    """Count local sends once per addressed recipient, or inspect one send."""
-    check(mid is None or key is None)
-    # A receipt can arrive even when the relay's upload response was lost.
-    # Join on the addressed leg, excluding forwarded observations and receipts.
-    query = """
+# A receipt can arrive even when the relay's upload response was lost.
+# Join on the addressed leg, excluding forwarded observations and receipts.
+OUTBOX_STAGES = """
         SELECT m.id, d.role, CASE
             WHEN l.pair IS NULL THEN NULL
             WHEN d.status IN ('answered', 'acknowledged') THEN d.status
@@ -624,16 +621,25 @@ def outbox(db, room, *, mid=None, key=None):
         LEFT JOIN phone.legs l ON l.room=m.room AND l.role=d.role
         LEFT JOIN phone.wire w ON w.pair=l.pair AND w.mid=m.id
         WHERE m.room=? AND m.source='me'"""
-    if mid is not None or key is not None:
-        if mid is not None:
-            check(type(mid) is int and 1 <= mid <= link.MAX_ID)
-            query += " AND m.id=?"
-        else:
-            query += " AND m.token=?"
-        rows = db.execute(query, (room, mid if mid is not None else key)).fetchall()
-        check(rows and all(stage for _, _, stage in rows))
-        return dict(id=rows[0][0], recipients={role: stage for _, role, stage in rows})
 
+
+def outbox(db, room, *, mid=None, key=None):
+    """Count local sends once per addressed recipient, or inspect one send."""
+    check(mid is None or key is None)
+    if mid is None and key is None:
+        return outbox_totals(db, room, ())[0]
+    if mid is not None:
+        check(type(mid) is int and 1 <= mid <= link.MAX_ID)
+        query = OUTBOX_STAGES + " AND m.id=?"
+    else:
+        query = OUTBOX_STAGES + " AND m.token=?"
+    rows = db.execute(query, (room, mid if mid is not None else key)).fetchall()
+    check(rows and all(stage for _, _, stage in rows))
+    return dict(id=rows[0][0], recipients={role: stage for _, role, stage in rows})
+
+
+def outbox_totals(db, room, connected_roles):
+    """Count all deliveries and the subset still uploadable to connected peers."""
     counts = dict(
         queued=0,
         upload_unconfirmed=0,
@@ -642,12 +648,16 @@ def outbox(db, room, *, mid=None, key=None):
         answered=0,
         closed_unconfirmed=0,
     )
-    for stage, total in db.execute(
-        f"SELECT stage, count(*) FROM ({query}) GROUP BY stage", (room,)
+    ready_uploads = 0
+    for role, stage, total in db.execute(
+        f"SELECT role, stage, count(*) FROM ({OUTBOX_STAGES}) GROUP BY role, stage",
+        (room,),
     ):
         check(stage in counts)
-        counts[stage] = total
-    return counts
+        counts[stage] += total
+        if role in connected_roles and stage in ("queued", "upload_unconfirmed"):
+            ready_uploads += total
+    return counts, ready_uploads
 
 
 def sync(db, room, *, max_batches=MAX_BATCHES, ready_only=False):
@@ -664,6 +674,7 @@ def sync(db, room, *, max_batches=MAX_BATCHES, ready_only=False):
     states = legs(db, room)
     check(states, "No active call")
     destinations = []
+    connected_roles = set()
     # Give each participant a turn before following any full page.
     pending = deque((state, 1) for state in states)
     while pending:
@@ -698,6 +709,7 @@ def sync(db, room, *, max_batches=MAX_BATCHES, ready_only=False):
                     pending.append((s, batch + 1))
                     continue
                 result["more_possible"] = True
+            connected_roles.add(s["role"])
             result["connected"] += 1
         except (ValueError, OSError, http.client.HTTPException, TypeError, KeyError):
             if len(states) == 1:
@@ -709,7 +721,7 @@ def sync(db, room, *, max_batches=MAX_BATCHES, ready_only=False):
     activity = result["sent"] or result["received"] or result["failed"]
     if activity and forwarding_pending(db, room, destinations):
         result["forwarding_pending"] = True
-    result["outbox"] = outbox(db, room)
+    result["outbox"], result["ready_uploads"] = outbox_totals(db, room, connected_roles)
     return result
 
 
@@ -902,24 +914,15 @@ def run(db, room, args):
                 stats[k] for k in ("sent", "received", "closed", "failed")
             ):
                 print(json.dumps(stats), flush=True)
-            pending = stats["outbox"]
-            more_uploads = stats["uploaded_messages"] and (
-                pending["queued"] or pending["upload_unconfirmed"]
-            )
+            # Room-wide totals can include every copy for a ringing guest.
+            more_uploads = stats["uploaded_messages"] and stats["ready_uploads"]
             # Only a full last page on one leg qualifies. The next cycle may
             # find nothing, in which case it goes back to the normal delay.
             more_incoming = default_batches and stats.get("more_possible")
-            # Full inboxes and pending forwards belong to paired guests.
-            # Queued host uploads may be for someone still ringing.
-            more_work = (
-                more_incoming
-                or stats.get("forwarding_pending")
-                or (more_uploads and not stats["waiting"])
-            )
             if (
                 quick_cycles
                 and consecutive < MAX_CONSECUTIVE_CYCLES
-                and more_work
+                and (more_incoming or more_uploads or stats.get("forwarding_pending"))
                 and not (stats["failed"] or stats["closed"])
             ):
                 continue
