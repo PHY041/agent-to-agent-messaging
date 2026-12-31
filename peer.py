@@ -686,31 +686,45 @@ def reply_stages(db, room, mid):
     return dict(reply_to=mid, status=receipt["recipients"]["me"], replies=replies)
 
 
-def outbox(db, room, *, mid=None, key=None, reply_to=None, counts=False):
-    """Check a call, one local send or our replies to one incoming ID."""
-    check(sum(x is not None for x in (mid, key, reply_to)) <= 1)
-    check(not counts or mid is not None or key is not None)
+def _outbox_counts(mid, recipients):
+    """Count each addressed delivery once, including after follow-up replies."""
+    stages = empty_stage_counts()
+    for stage in recipients.values():
+        stages[stage] += 1
+    return dict(id=mid, total=len(recipients), counts=stages)
+
+
+def outbox(db, room, *, mid=None, ids=None, key=None, reply_to=None, counts=False):
+    """Check a call, selected local sends or our replies to one incoming ID."""
+    check(sum(x is not None for x in (mid, ids, key, reply_to)) <= 1)
+    check(not counts or mid is not None or ids is not None or key is not None)
     if reply_to is not None:
         return reply_stages(db, room, reply_to)
-    if mid is None and key is None:
+    if mid is None and ids is None and key is None:
         return outbox_totals(db, room, ())[0]
-    if mid is not None:
-        check(type(mid) is int and 1 <= mid <= link.MAX_ID)
-        query = OUTBOX_STAGES + " AND m.id=?"
-    else:
+    if key is not None:
         query = OUTBOX_STAGES + " AND m.token=?"
-    rows = db.execute(query, (room, mid if mid is not None else key)).fetchall()
-    check(rows)
-    send_id = rows[0][0]
-    check(all(stage and rid == send_id for rid, _, stage in rows))
-    recipients = {role: stage for _, role, stage in rows}
-    check(len(recipients) == len(rows))
+        params = (room, key)
+    else:
+        selected = [mid] if ids is None else ids
+        check(isinstance(selected, list))
+        marks = link.id_placeholders(selected)
+        query = OUTBOX_STAGES + f" AND m.id IN ({marks})"
+        params = (room, *selected)
+
+    # One query gives every selected delivery the same view of both stores.
+    by_id = {}
+    for send_id, role, stage in db.execute(query, params):
+        recipients = by_id.setdefault(send_id, {})
+        check(stage and role not in recipients)
+        recipients[role] = stage
+    if ids is not None:
+        check(len(by_id) == len(ids))
+        return dict(statuses=[_outbox_counts(i, by_id[i]) for i in ids])
+    check(len(by_id) == 1)
+    ((send_id, recipients),) = by_id.items()
     if counts:
-        # Each original delivery has one stage, even after multiple replies.
-        stages = empty_stage_counts()
-        for stage in recipients.values():
-            stages[stage] += 1
-        return dict(id=send_id, total=len(recipients), counts=stages)
+        return _outbox_counts(send_id, recipients)
     return dict(id=send_id, recipients=recipients)
 
 
@@ -1143,6 +1157,14 @@ def options():
         "--id", action=SingleOption, type=int, help="Local queued ID of your send"
     )
     selected.add_argument(
+        "--ids",
+        action=SingleOption,
+        type=link.selector_id,
+        nargs="+",
+        metavar="ID",
+        help="Count stages for 1-100 distinct local sends in request order, without roles",
+    )
+    selected.add_argument(
         "--reply-to",
         action=SingleOption,
         type=int,
@@ -1266,9 +1288,10 @@ def options():
         args.command == "outbox"
         and args.counts
         and args.id is None
+        and args.ids is None
         and args.key is None
     ):
-        parser.error("outbox --counts requires --id ID or --key KEY")
+        parser.error("outbox --counts requires --id ID, --ids ID ... or --key KEY")
     if args.command == "send" and args.if_unanswered:
         if (
             not RETRY_KEY.fullmatch(args.key or "")
@@ -1494,6 +1517,7 @@ def dispatch(db, args):
             db,
             room,
             mid=args.id,
+            ids=getattr(args, "ids", None),
             key=retry_token(args),
             reply_to=getattr(args, "reply_to", None),
             counts=getattr(args, "counts", False),
@@ -1658,6 +1682,11 @@ def main():
                 "Cannot read calls. Check the private profile and both database files."
             )
         if args.command == "outbox":
+            if args.ids is not None:
+                sys.exit(
+                    "Cannot verify all delivery stages. Check both local databases "
+                    "and use 1-100 distinct local send IDs from this call."
+                )
             sys.exit(
                 "Cannot verify the outbox. Check the profile and call. "
                 "Use an incoming ID for --reply-to or your own send for --id or --key."

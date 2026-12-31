@@ -691,6 +691,49 @@ class CallTests(unittest.TestCase):
         self.assertEqual(sum(final.values()), 2)
         self.assertEqual((final["answered"], final["closed_unconfirmed"]), (1, 1))
 
+    def test_outbox_batch_keeps_broadcast_stages_separate_after_forwarding(self):
+        host, _, _, left, right = self.conference()
+        first = post(self.a, host, "Review?")
+        peer.sync(self.a, host)
+        peer.sync(self.b, left)
+        [(local, _, _)] = messages(self.b, left)
+        post(self.b, left, "Yes", local)
+        post(self.b, left, "One more note", local)
+        peer.sync(self.b, left)
+        peer.sync(self.a, host)
+        second = post(self.a, host, "Publish?")
+
+        def row(mid, **stages):
+            counts = peer.empty_stage_counts()
+            counts.update(stages)
+            return dict(id=mid, total=2, counts=counts)
+
+        selected = [second, first]
+        self.assertEqual(
+            peer.outbox(self.a, host, ids=selected),
+            dict(
+                statuses=[
+                    row(second, queued=2),
+                    row(first, answered=1, awaiting_receipt=1),
+                ]
+            ),
+        )
+        peer.sync(self.a, host)
+        peer.sync(self.c, right)
+        self.assertEqual(len(peer.history(self.c, right)["observations"]), 2)
+        # The left guest never collected the second broadcast.
+        peer.hangup(self.b, left)
+        peer.sync(self.a, host)
+        self.assertEqual(
+            peer.outbox(self.a, host, ids=selected, counts=True),
+            dict(
+                statuses=[
+                    row(second, acknowledged=1, closed_unconfirmed=1),
+                    row(first, answered=1, acknowledged=1),
+                ]
+            ),
+        )
+
     def test_pending_calls_separate_direct_replies_from_conference_observations(self):
         host, _, _, left, right = self.conference()
         post(self.a, host, "Ready?")

@@ -187,6 +187,31 @@ After both sides sync, check the original send by retry key or local ID. Pick on
 
 If one reviewer replies twice and the other only acknowledges delivery, `counts.answered` is 1, `counts.acknowledged` is 1 and `total` is 2. Each original recipient counts once, even after hangup. The result includes the local `id` and all six stage counts, including zeros. It omits roles, guest numbers, text and the retry key. Offline, you see the last saved state.
 
+### Which messages are still queued on my computer?
+
+Two questions can both show `pending` in the mailbox while one is still on this computer and the other has reached the relay. To check both offline, use their local send IDs from `queued` or the [sender's open questions](adapters.md#which-of-my-questions-still-need-answers) in this call.
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --ids 8 3
+```
+
+Read `statuses` in the order you asked for. In this example, both copies of question 8 are still local. Both copies of question 3 have reached the relay and are waiting for receipts.
+
+```json
+{"statuses":[
+  {"id":8,"total":2,"counts":{"queued":2,"upload_unconfirmed":0,"awaiting_receipt":0,"acknowledged":0,"answered":0,"closed_unconfirmed":0}},
+  {"id":3,"total":2,"counts":{"queued":0,"upload_unconfirmed":0,"awaiting_receipt":2,"acknowledged":0,"answered":0,"closed_unconfirmed":0}}
+]}
+```
+
+Continue syncing the existing call. A missing receipt alone is no reason to resend.
+
+- Supply `--ids` once with 1–100 distinct local send IDs, including replies you sent. Omit `--id`, `--key` and `--reply-to`. Even one ID returns a list under `statuses`.
+- Each row has the same six counts as `--id ID --counts`. With `--ids`, counts are automatic. The result omits names, numbers, keys and message text.
+- One read checks both local databases without contacting the relay. An incoming ID, a send from another call or an unknown delivery stage fails the whole selection. Check the IDs and profile before retrying the read.
+
+To reproduce locally with the peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_batch_`. The tests use temporary profiles and a relay over standard input and output.
+
 ## How do I recover a peer reply after losing the send result?
 
 If a process might exit before saving its local message ID, use this example in place of the unkeyed send above. Choose one nonsecret key **before the first attempt**. Get the local call ID from `calls`. Use the same profile, call, key, exact text and local parent on every attempt. Omit `--reply` for a new question.
@@ -537,6 +562,18 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 ```
 
 假设两位审稿人中，一位回复了两次，另一位只确认收件。结果中 `counts.answered` 为 1，`counts.acknowledged` 为 1，`total` 为 2。每位原收件人只计一次，挂断后也保留。输出包含本机编号和六个阶段的人数，含零值，省去角色、号码、正文和重试键。离线时读到的是本机上次保存的进度。
+
+### 哪些发信还在本机排队？
+
+两封原信在信箱里都显示待确认，其中一封可能还在本机，另一封已经上传。把下面的 8 和 3 换成这场通话里发送时返回的本机编号 `queued`，也可从[尚未收齐答复的原信](adapters.md#which-of-my-questions-still-need-answers)里选编号。
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --ids 8 3
+```
+
+返回的 `statuses` 先列 8 再列 3，每条包含编号、收件人总数和六个投递阶段的计数。比如 8 的 `counts.queued` 为 2，表示有两份仍在本机。3 的 `counts.awaiting_receipt` 为 2，表示两份已上传，正在等回执。继续同步现有通话即可，缺回执时不要直接重发。
+
+一次可选 1 至 100 个不同的本机发信编号，包括自己发出的回复。只写一次 `--ids`，不要混用 `--id`、`--key` 或 `--reply-to`。默认只给计数，不显示角色、号码、重试键或正文。查询只读本机两个数据库，不连接中转。混入来信、其他通话的发信、缺失的编号或无法核实的投递阶段时，整批都不返回结果。
 
 ### 哪些来信还待处理？
 
