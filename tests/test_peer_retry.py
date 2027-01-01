@@ -3,6 +3,7 @@
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from importlib.util import find_spec
+from io import StringIO
 import json
 from pathlib import Path
 import sqlite3
@@ -97,6 +98,77 @@ class PeerRetryTests(unittest.TestCase):
             conference=conference,
             ready=ready,
         )
+
+    def test_peer_rate_limit_counts_only_dials_still_pending_on_this_call(self):
+        a, b = [dict(self.dialed_leg(i, ready=False), dial={}) for i in (1, 2)]
+        room = peer.add_call(self.db, [a, b])
+        args = Namespace(
+            command="dial",
+            origin="https://relay.invalid",
+            numbers=[a["number"], b["number"]],
+        )
+        with patch.object(peer, "_dial", return_value=(room, {a["pair"]})):
+            self.assertEqual(
+                peer.dispatch(self.db, args),
+                dict(call=room, awaiting_retry=2, rate_limited=1),
+            )
+            # A second client saved the confirmation before the receipt was read.
+            del a["dial"]
+            peer.save(self.db, a)
+            self.assertEqual(
+                peer.dispatch(self.db, args), dict(call=room, awaiting_retry=1)
+            )
+            peer.disable(self.db, b)
+            self.assertEqual(
+                peer.dispatch(self.db, args), dict(call=room, awaiting_retry=0)
+            )
+
+    def test_peer_rate_limit_counts_only_http_429_among_failed_connections(self):
+        guests = [self.dialed_leg(i) for i in range(1, 5)]
+        room = peer.add_call(self.db, guests)
+        errors = [
+            peer.Refused(429),
+            TimeoutError("Private 429"),
+            peer.Refused(503),
+            peer.Refused(429),
+        ]
+        with patch.object(peer, "api", side_effect=errors):
+            result = peer.sync(self.db, room)
+        self.assertEqual((result["failed"], result["rate_limited"]), (4, 2))
+        for private in ("Private", room, *(s["number"] for s in guests)):
+            self.assertNotIn(private, json.dumps(result))
+        with patch.object(peer, "api", side_effect=TimeoutError("429")):
+            retry = peer.sync(self.db, room)
+        self.assertEqual(retry["failed"], 4)
+        self.assertNotIn("rate_limited", retry)
+
+    def test_peer_rate_limit_single_sync_keeps_the_failure_and_suggests_waiting(self):
+        argv = ["peer.py", "--home", str(self.home), *self.call, "sync"]
+        with (
+            patch("sys.argv", argv),
+            patch.object(peer, "sync", side_effect=peer.Refused(429)),
+            self.assertRaises(SystemExit) as stopped,
+        ):
+            peer.main()
+        self.assertIn("HTTP 429", str(stopped.exception))
+        self.assertIn("same call", str(stopped.exception))
+        self.assertNotIn(self.room, str(stopped.exception))
+
+    def test_peer_rate_limit_single_worker_keeps_retry_delays(self):
+        argv = ["peer.py", *self.call, "run", "--cycles", "2"]
+        errors = [peer.Refused(429), TimeoutError("Private")]
+        with (
+            patch("sys.argv", argv),
+            patch.object(peer, "sync", side_effect=errors),
+            patch.object(peer.time, "sleep") as pause,
+            patch("sys.stderr", new_callable=StringIO) as stderr,
+        ):
+            peer.dispatch(self.db, peer.options())
+        pause.assert_called_once_with(10)
+        limited, unavailable = stderr.getvalue().splitlines()
+        self.assertIn("HTTP 429", limited)
+        self.assertNotIn("429", unavailable)
+        self.assertNotIn("Private", stderr.getvalue())
 
     def test_guest_list_shows_only_open_roles_in_one_committed_call(self):
         peer.disable(self.db, peer.legs(self.db, self.room)[0])

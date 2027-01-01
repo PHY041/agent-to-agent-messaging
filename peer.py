@@ -35,6 +35,10 @@ class Refused(ValueError):
         super().__init__(f"Relay returned HTTP {status}")
 
 
+def rate_limited(exc):
+    return isinstance(exc, Refused) and exc.status == 429
+
+
 def check(condition, message="Invalid call data"):
     if not condition:
         raise ValueError(message)
@@ -342,6 +346,11 @@ def remember(db, origin, number, key):
 
 
 def dial(db, origin, numbers):
+    room, _ = _dial(db, origin, numbers)
+    return room
+
+
+def _dial(db, origin, numbers):
     line = get_line(db, origin)
     check(1 <= len(numbers) <= 5 and len(numbers) == len(set(numbers)))
     conference = len(numbers) > 1
@@ -360,13 +369,15 @@ def dial(db, origin, numbers):
         )
         states.append(state)
     room = add_call(db, states)
+    limited = set()
     for state in states:
         try:
             activate(db, state)
-        except (Refused, OSError, http.client.HTTPException):
+        except (Refused, OSError, http.client.HTTPException) as exc:
             # Sync retries the saved call with exactly the same keys and ID.
-            continue
-    return room
+            if rate_limited(exc):
+                limited.add(state["pair"])
+    return room, limited
 
 
 def incoming(db, origin):
@@ -981,11 +992,19 @@ def sync(db, room, *, max_batches=MAX_BATCHES, ready_only=False):
                 result["more_possible"] = True
             connected_roles.add(s["role"])
             result["connected"] += 1
-        except (ValueError, OSError, http.client.HTTPException, TypeError, KeyError):
+        except (
+            ValueError,
+            OSError,
+            http.client.HTTPException,
+            TypeError,
+            KeyError,
+        ) as exc:
             if len(states) == 1:
                 raise
             # A failed participant cannot hold up the other members.
             result["failed"] += 1
+            if rate_limited(exc):
+                result["rate_limited"] = result.get("rate_limited", 0) + 1
     # A successful idle pass has no new work to forward. Avoid scanning the
     # call history again on every idle poll.
     activity = result["sent"] or result["received"] or result["failed"]
@@ -1210,7 +1229,13 @@ def run(db, room, args):
             if isinstance(exc, Refused) and exc.status not in (429, 500, 502, 503, 504):
                 raise
             failures = min(failures + 1, 6)
-            print("Relay unavailable, retrying saved state.", file=sys.stderr)
+            if rate_limited(exc):
+                print(
+                    "Relay limit reached (HTTP 429). Saved call retained.",
+                    file=sys.stderr,
+                )
+            else:
+                print("Relay unavailable, retrying saved state.", file=sys.stderr)
         if (not args.cycles or count < args.cycles) and legs(db, room):
             consecutive = 0
             time.sleep(max(args.interval, min(120, args.interval * 2**failures)))
@@ -1255,7 +1280,14 @@ def options():
     issue.add_argument("--out", type=Path, required=True)
     subs.add_parser("accept", help="Paste the private invitation at the hidden prompt")
     subs.add_parser("register").add_argument("--issuer-file", type=Path)
-    subs.add_parser("dial").add_argument("numbers", nargs="+")
+    subs.add_parser(
+        "dial",
+        help="Call one to five numbers",
+        description=(
+            "Each number counts separately. If rate_limited appears, wait and "
+            "use --call ROOM sync with the saved call ID instead of dialing again."
+        ),
+    ).add_argument("numbers", nargs="+")
     subs.add_parser("rings")
     answer_cmd = subs.add_parser("answer")
     answer_cmd.add_argument("id")
@@ -1319,7 +1351,12 @@ def options():
         ),
     )
     subs.add_parser("hangup")
-    sync_cmd = subs.add_parser("sync", allow_abbrev=False, help="Sync queued messages")
+    sync_cmd = subs.add_parser(
+        "sync",
+        allow_abbrev=False,
+        help="Sync queued messages",
+        description="In a group, rate_limited counts failed connections that returned HTTP 429.",
+    )
     send = subs.add_parser("send", allow_abbrev=False, help="Queue one line from stdin")
     destination = send.add_mutually_exclusive_group()
     destination.add_argument("--reply", action=SingleOption, type=int)
@@ -1914,8 +1951,13 @@ def dispatch(db, args):
     if op == "rings":
         return [info for info, _ in incoming(db, origin)]
     if op == "dial":
-        room = dial(db, origin, args.numbers)
-        return dict(call=room, awaiting_retry=sum("dial" in s for s in legs(db, room)))
+        room, limited = _dial(db, origin, args.numbers)
+        # Another process may have confirmed or closed a dial before this read.
+        pending = {s["pair"] for s in legs(db, room) if "dial" in s}
+        receipt = dict(call=room, awaiting_retry=len(pending))
+        if blocked := limited & pending:
+            receipt["rate_limited"] = len(blocked)
+        return receipt
     if op == "answer":
         return dict(call=answer(db, origin, args.id, args.conference))
     if op == "decline":
@@ -2134,6 +2176,10 @@ def main():
         if result is not None:
             print(json.dumps(result, ensure_ascii=False))
     except Refused as exc:
+        if args.command == "sync" and rate_limited(exc):
+            sys.exit(
+                "Relay limit reached (HTTP 429). Wait before syncing the same call again."
+            )
         sys.exit(
             f"Relay refused operation (HTTP {exc.status}). Check calls before retrying."
         )
