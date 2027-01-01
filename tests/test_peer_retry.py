@@ -639,6 +639,95 @@ class PeerRetryTests(unittest.TestCase):
         for value in ("Private", "review", "friend", "statuses"):
             self.assertNotIn(value, error)
 
+    def test_outbox_pairing_separates_identical_queues_without_names_or_writes(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2, ready=False)
+        room = peer.add_call(self.db, [a, b])
+        call = ("--call", room)
+        ids = [
+            self.cli(*call, "send", "--to", leg["role"], "--key", key)["queued"]
+            for leg, key in ((b, "later"), (a, "now"))
+        ]
+        stores = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [path.read_bytes() for path in stores]
+        read = (*call, "outbox", "--uploads")
+        counts = dict(peer.empty_stage_counts(), queued=1)
+        rows = [dict(id=i, reply_to=None, total=1, counts=counts) for i in ids]
+        self.assertEqual(self.cli(*read), dict(statuses=rows))
+        result = self.invoke(*read, "--pairing", text="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        for row, waiting in zip(rows, (1, 0), strict=True):
+            row["waiting_for_pairing"] = waiting
+        self.assertEqual(json.loads(result.stdout), dict(statuses=rows))
+        self.assertEqual([path.read_bytes() for path in stores], before)
+
+    def test_outbox_pairing_counts_only_outstanding_open_copies_in_one_read(self):
+        legs = [self.dialed_leg(i, ready=False) for i in range(1, 5)]
+        room = peer.add_call(self.db, legs)
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, room, "Private", key="peer:draft")
+            for sent, leg in enumerate(legs[:2]):
+                self.db.execute(
+                    "INSERT INTO phone.wire VALUES(?,?,?,'private','out',?)",
+                    (leg["pair"], peer.wire.new_id(), mid, sent),
+                )
+            peer.disable(self.db, legs[2])
+        page = self.read_counts_without_message_text(
+            lambda db: peer.outbox(db, room, uploads=True, pairing=True)
+        )
+        counts = dict(
+            peer.empty_stage_counts(),
+            queued=1,
+            upload_unconfirmed=1,
+            awaiting_receipt=1,
+            closed_unconfirmed=1,
+        )
+        row = dict(id=mid, reply_to=None, total=4, counts=counts, waiting_for_pairing=2)
+        self.assertEqual(page, dict(statuses=[row]))
+
+    def test_outbox_pairing_waits_for_committed_acceptance_even_with_keys(self):
+        leg = self.dialed_leg(1, side="guest")
+        room = peer.add_call(self.db, [dict(leg, pending={"box": "private"})])
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "Hello")
+        read = ("--call", room, "outbox", "--uploads", "--pairing")
+        with peer.transaction(self.db):
+            peer.save(self.db, leg)
+            self.assertEqual(self.cli(*read)["statuses"][0]["waiting_for_pairing"], 1)
+        self.assertEqual(self.cli(*read)["statuses"][0]["waiting_for_pairing"], 0)
+
+    def test_outbox_pairing_rejects_inconsistent_routes_without_partial_output(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        call = ("--call", room)
+        for leg in (a, b):
+            self.cli(*call, "send", "--to", leg["role"], text="Private")
+        read = (*call, "outbox", "--uploads", "--pairing")
+        for bad in (dict(b, ready=1), dict(b, role=a["role"])):
+            peer.save(self.db, dict(bad, token="private-token"))
+            error = self.cli(*read, reject=True)
+            for value in (
+                "Private",
+                "private-token",
+                "statuses",
+                b["number"],
+                b["pair"],
+            ):
+                self.assertNotIn(value, error)
+        peer.save(self.db, b)
+        self.db.execute(
+            "UPDATE rooms SET roles=? WHERE name=?",
+            (json.dumps(["me", a["role"]]), room),
+        )
+        self.cli(*read, reject=True)
+
+    def test_outbox_pairing_requires_uploads(self):
+        self.cli(*self.call, "send", "--key", "review")
+        for options in ((), ("--id", "1"), ("--key", "review")):
+            self.cli(*self.call, "outbox", "--pairing", *options, reject=True)
+        with self.assertRaises(ValueError):
+            peer.outbox(self.db, self.room, pairing=True)
+
     def test_outbox_uploads_recovers_original_and_reply_without_text_or_writes(self):
         a, b = self.dialed_leg(1), self.dialed_leg(2)
         room = peer.add_call(self.db, [a, b])

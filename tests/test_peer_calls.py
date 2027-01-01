@@ -707,6 +707,33 @@ class CallTests(unittest.TestCase):
             peer.sync(db, room)
             self.assertEqual(messages(db, room), [(1, "Ready?", None)])
 
+    def test_outbox_pairing_separates_late_join_from_lost_upload_response(self):
+        host, guest, later = self.one_joined_one_ringing()
+        mid = post(self.a, host, "Ready?")
+
+        def pending():
+            with patch.object(
+                peer, "request", side_effect=AssertionError("relay access")
+            ):
+                return peer.outbox(self.a, host, uploads=True, pairing=True)["statuses"]
+
+        # The host learns about each acceptance only on its next sync.
+        self.assertEqual(pending()[0]["waiting_for_pairing"], 2)
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 1)
+        late = peer.answer(self.c, ORIGIN, later, conference=True)
+        self.assertEqual(pending()[0]["waiting_for_pairing"], 1)
+        self.drop = ("send", "after")
+        self.assertEqual(peer.sync(self.a, host)["failed"], 1)
+        [row] = pending()
+        self.assertEqual(row["id"], mid)
+        self.assertEqual(row["counts"]["upload_unconfirmed"], 1)
+        self.assertEqual(row["waiting_for_pairing"], 0)
+        peer.sync(self.a, host)
+        self.assertEqual(pending(), [])
+        for db, room in ((self.b, guest), (self.c, late)):
+            peer.sync(db, room)
+            self.assertEqual(messages(db, room), [(1, "Ready?", None)])
+
     def test_outbox_uploads_continues_after_cursor_uploads_during_sync(self):
         room, guest = self.connect()
         post(self.b, guest, "Review?")

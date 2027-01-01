@@ -698,7 +698,21 @@ def _outbox_counts(mid, recipients):
     return dict(id=mid, total=len(recipients), counts=stages)
 
 
-def _outbox_uploads(db, room, after, limit):
+def _waiting_for_pairing(role, raw_roles, pair, state):
+    """Validate the stored route before attributing an upload to a pairing."""
+    roles = json.loads(raw_roles)
+    check(isinstance(roles, list) and "me" in roles and role in roles and role != "me")
+    leg = json.loads(state)
+    check(
+        isinstance(leg, dict)
+        and leg.get("pair") == pair
+        and leg.get("role") == role
+        and type(leg.get("ready")) is bool
+    )
+    return pairing_state(leg) != "joined"
+
+
+def _outbox_uploads(db, room, after, limit, pairing):
     """Page by local send, retaining every addressed delivery of each match."""
     after = 0 if after is None else after
     limit = 20 if limit is None else limit
@@ -713,6 +727,9 @@ def _outbox_uploads(db, room, after, limit):
             ).fetchone()
         )
 
+    # Fetch pairing details only on request, in the same snapshot as the counts.
+    fields = ", r.roles, l.pair, l.state" if pairing else ""
+    roster = "LEFT JOIN rooms r ON r.name=m.room" if pairing else ""
     # Filter before limiting IDs. Keep unknown stages so an inconsistent
     # delivery fails the read instead of silently disappearing from the queue.
     rows = db.execute(
@@ -723,8 +740,9 @@ def _outbox_uploads(db, room, after, limit):
               AND coalesce(({OUTBOX_STAGE}) IN ('queued','upload_unconfirmed'), 1)
             ORDER BY m.id LIMIT ?
         )
-        SELECT m.id, m.reply_to, d.role, {OUTBOX_STAGE}, p.source, received.status
+        SELECT m.id, m.reply_to, d.role, {OUTBOX_STAGE}, p.source, received.status{fields}
         {OUTBOX_JOINS}
+        {roster}
         LEFT JOIN messages p ON p.id=m.reply_to AND p.room=m.room
         LEFT JOIN deliveries received ON received.message=p.id AND received.role='me'
         WHERE m.id IN (SELECT id FROM selected)
@@ -732,15 +750,24 @@ def _outbox_uploads(db, room, after, limit):
         (room, after, limit + 1),
     )
     statuses = []
+    waiting_by_role = {}
     for (mid, parent), group in groupby(rows, key=lambda row: row[:2]):
         recipients = {}
-        for _, _, role, stage, author, receipt in group:
+        waiting = 0
+        for _, _, role, stage, author, receipt, *route in group:
             check(stage and role != "me" and role not in recipients)
             if parent is not None:
                 check(type(parent) is int and 0 < parent < mid)
                 check(role == author and receipt == "answered")
+            if pairing and stage in ("queued", "upload_unconfirmed"):
+                if role not in waiting_by_role:
+                    waiting_by_role[role] = _waiting_for_pairing(role, *route)
+                waiting += waiting_by_role[role]
             recipients[role] = stage
-        statuses.append(dict(_outbox_counts(mid, recipients), reply_to=parent))
+        row = dict(_outbox_counts(mid, recipients), reply_to=parent)
+        if pairing:
+            row["waiting_for_pairing"] = waiting
+        statuses.append(row)
     result = dict(statuses=statuses[:limit])
     if len(statuses) > limit:
         result["next_after"] = statuses[limit - 1]["id"]
@@ -757,6 +784,7 @@ def outbox(
     reply_to=None,
     counts=False,
     uploads=False,
+    pairing=False,
     after=None,
     limit=None,
 ):
@@ -764,8 +792,8 @@ def outbox(
     selectors = sum(x is not None for x in (mid, ids, key, reply_to))
     if uploads:
         check(not selectors)
-        return _outbox_uploads(db, room, after, limit)
-    check(selectors <= 1 and after is None and limit is None)
+        return _outbox_uploads(db, room, after, limit, pairing)
+    check(selectors <= 1 and after is None and limit is None and not pairing)
     check(not counts or mid is not None or ids is not None or key is not None)
     if reply_to is not None:
         return reply_stages(db, room, reply_to)
@@ -1230,6 +1258,11 @@ def options():
         action="store_true",
         help="With --id or --key, count recipients by stage without listing roles",
     )
+    inspect.add_argument(
+        "--pairing",
+        action="store_true",
+        help="With --uploads, count copies waiting for pairing per send",
+    )
     selected = inspect.add_mutually_exclusive_group()
     selected.add_argument(
         "--uploads",
@@ -1374,6 +1407,8 @@ def options():
     if args.command == "calls" and args.uploads and args.call:
         parser.error("omit --call for calls --uploads or use --call ROOM outbox")
     if args.command == "outbox" and not args.uploads:
+        if args.pairing:
+            parser.error("outbox --pairing requires --uploads")
         if args.after is not None or args.limit is not None:
             parser.error("outbox --after and --limit require --uploads")
         if args.counts and args.id is None and args.ids is None and args.key is None:
@@ -1504,24 +1539,13 @@ def upload_calls(db):
     calls = {}
     for room, role, oldest, total, stage, raw, pair, state in rows:
         check(stage in ("queued", "upload_unconfirmed") and oldest > 0)
-        roles = json.loads(raw)
-        check(
-            isinstance(roles, list) and "me" in roles and role in roles and role != "me"
-        )
-        leg = json.loads(state)
-        check(
-            isinstance(leg, dict)
-            and leg.get("pair") == pair
-            and leg.get("role") == role
-            and type(leg.get("ready")) is bool
-        )
         if room not in calls:
             calls[room] = dict(
                 call=room, queued=0, upload_unconfirmed=0, waiting_for_pairing=0
             )
         entry = calls[room]
         entry[stage] += total
-        if pairing_state(leg) != "joined":
+        if _waiting_for_pairing(role, raw, pair, state):
             entry["waiting_for_pairing"] += total
     return list(calls.values())
 
@@ -1655,6 +1679,7 @@ def dispatch(db, args):
             reply_to=getattr(args, "reply_to", None),
             counts=getattr(args, "counts", False),
             uploads=getattr(args, "uploads", False),
+            pairing=getattr(args, "pairing", False),
             after=getattr(args, "after", None),
             limit=getattr(args, "limit", None),
         )

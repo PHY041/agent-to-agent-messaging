@@ -229,6 +229,27 @@ Here 26 is an original and 27 answers incoming message 1. If any copy is queued 
 
 With the peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_uploads_` to exercise a late join and a sync between pages using a local relay.
 
+### Which send is waiting for a guest to join?
+
+Two messages can each have one queued copy. Add `--pairing` to see which one still needs a connection without looking up either guest's number.
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --uploads --pairing
+```
+
+```json
+{"statuses":[
+  {"id":1,"reply_to":null,"total":1,"counts":{"queued":1,"upload_unconfirmed":0,"awaiting_receipt":0,"acknowledged":0,"answered":0,"closed_unconfirmed":0},"waiting_for_pairing":1},
+  {"id":2,"reply_to":null,"total":1,"counts":{"queued":1,"upload_unconfirmed":0,"awaiting_receipt":0,"acknowledged":0,"answered":0,"closed_unconfirmed":0},"waiting_for_pairing":0}
+]}
+```
+
+Here send 1 is waiting for pairing. Send 2 has a paired recipient and can upload on the next successful sync. Continue syncing the same call. The host can learn about a new acceptance on that sync.
+
+`waiting_for_pairing` counts the subset of `queued` and `upload_unconfirmed` copies whose pairing is incomplete or unconfirmed locally. A zero says nothing about current connectivity or delivery. Use `--pairing` on each page where you need the count. Omit it to keep the original output.
+
+Run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_pairing_` with the same dependencies to reproduce a late join and a lost upload confirmation.
+
 ### Which messages are still queued on my computer?
 
 Two questions can both show `pending` in the mailbox while one is still on this computer and the other has reached the relay. To check both offline, use their local send IDs from `queued` or the [sender's open questions](adapters.md#which-of-my-questions-still-need-answers) in this call.
@@ -616,6 +637,18 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 只要有一份还在排队或上传结果未确认，`statuses` 就会列出这条发信，汇总所有收件人的六个投递阶段。每条只列一次。`reply_to` 为 `null` 表示原信，为数字时指向你回复的那条来信。例如 [示例中的 27](#how-do-i-find-pending-uploads-without-message-ids) 是给来信 1 的回复。查询不显示正文、重试键或参会者号码，也不会自动同步。
 
 默认从最早的发信开始，每页 20 条。可用 `--limit` 设置 1 至 100 条。若有 `next_after`，在同一通话中把它作为 `--after` 续查。上一页的末条消息已上传也能继续。省略 `--after` 可刷新。上传未确认时，中转可能已经收到这条消息，请沿用原通话同步，避免重复发信。
+
+### 哪条发信还在等来宾接听？
+
+两条发信都显示排队一份时，加 `--pairing` 就能分辨哪一条还在等配对，无需查看来宾号码。
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --uploads --pairing
+```
+
+[示例中](#which-send-is-waiting-for-a-guest-to-join)，发信 1 的 `waiting_for_pairing` 为 1，还在等本机确认配对。发信 2 的值为 0，收件人已配对，下次成功同步时可以上传。继续同步原通话，主持人也能在同步时获知新来宾已接听。
+
+这个字段只统计 `queued` 和 `upload_unconfirmed` 中配对尚未完成或本机尚未确认配对的份数。值为 0 不能证明对方在线或已收件。翻页时保留 `--pairing` 可继续查看，省略则保持原输出。
 
 ### 哪些发信还在本机排队？
 
