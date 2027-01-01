@@ -817,25 +817,60 @@ def _outbox_seats(mid, recipients, roster):
     return dict(id=mid, recipients=rows)
 
 
-def _outbox_open_questions(db, room, limit, before, seats):
+def _connection_selection(db, room, connection, sender=None):
+    if connection is None and sender is None:
+        return None
+    check(connection in (None, "open", "closed"))
+    # Hangup erases the saved state while retaining the role and its receipts.
+    return {
+        role: (sender is None or role == sender)
+        and (connection is None or bool(is_open) == (connection == "open"))
+        for role, is_open in db.execute(
+            "SELECT role, state IS NOT NULL FROM phone.legs WHERE room=?", (room,)
+        )
+    }
+
+
+def _outbox_open_questions(db, room, limit, before, seats, connection):
     """Select by mailbox receipts, then resolve transport stages in the same snapshot."""
+    selection = _connection_selection(db, room, connection)
     page = link.handle(
         db,
         argparse.Namespace(
-            action="open-questions", room=room, role="me", limit=limit, before=before
+            action="open-questions",
+            room=room,
+            role="me",
+            limit=limit,
+            before=before,
+            recipient_selection=selection,
         ),
     )
     ids = [row["id"] for row in page["statuses"]]
+    roster = conference_roster(db, room)[0] if seats else None
     if not ids:
-        if seats:
-            conference_roster(db, room)  # Still require a conference host.
         return page
-    rows = _outbox_sends(db, room, ids=ids, seats=seats)["statuses"]
-    if seats:
-        for row in rows:
+    deliveries = _outbox_recipients(db, room, ids=ids)
+    rows = []
+    for mid in ids:
+        targets = deliveries[mid]
+        if seats:
+            row = _outbox_seats(mid, targets, roster)
             row["unanswered_seats"] = [
                 r["seat"] for r in row["recipients"] if r["stage"] != "answered"
             ]
+            if selection is not None:
+                row["matching_seats"] = [
+                    n for n in row["unanswered_seats"] if selection[roster[n - 1]]
+                ]
+        else:
+            row = _outbox_counts(mid, targets)
+            if selection is not None:
+                row["matching_unanswered"] = sum(
+                    selection[role]
+                    for role, stage in targets.items()
+                    if stage != "answered"
+                )
+        rows.append(row)
     return dict(page, statuses=rows)
 
 
@@ -852,6 +887,7 @@ def outbox(
     uploads=False,
     pairing=False,
     open_questions=False,
+    connection=None,
     before=None,
     after=None,
     limit=None,
@@ -862,11 +898,11 @@ def outbox(
         check(not selectors and not uploads and not pairing and after is None)
         check(not (counts and seats))
         if db.in_transaction:
-            return _outbox_open_questions(db, room, limit, before, seats)
+            return _outbox_open_questions(db, room, limit, before, seats, connection)
         with db:
             db.execute("BEGIN")
-            return _outbox_open_questions(db, room, limit, before, seats)
-    check(before is None)
+            return _outbox_open_questions(db, room, limit, before, seats, connection)
+    check(before is None and connection is None)
     if uploads:
         check(not selectors and not (counts and seats))
         return _outbox_uploads(db, room, after, limit, pairing, seats)
@@ -883,7 +919,7 @@ def outbox(
     )
 
 
-def _outbox_sends(db, room, *, mid=None, ids=None, key=None, counts=False, seats=False):
+def _outbox_recipients(db, room, *, mid=None, ids=None, key=None):
     if key is not None:
         query = OUTBOX_STAGES + " AND m.token=?"
         params = (room, key)
@@ -901,6 +937,11 @@ def _outbox_sends(db, room, *, mid=None, ids=None, key=None, counts=False, seats
         check(stage and role not in recipients)
         recipients[role] = stage
     check(len(by_id) == (len(ids) if ids is not None else 1))
+    return by_id
+
+
+def _outbox_sends(db, room, *, mid=None, ids=None, key=None, counts=False, seats=False):
+    by_id = _outbox_recipients(db, room, mid=mid, ids=ids, key=key)
     if seats:
         # Resolve the fixed roster once for every send in this snapshot.
         roster, _ = conference_roster(db, room)
@@ -1455,6 +1496,15 @@ def options():
         metavar="ID",
         help="Previous next_before from --open-questions",
     )
+    inspect.add_argument(
+        "--connection",
+        choices=("open", "closed"),
+        action=SingleOption,
+        help=(
+            "With --open-questions, filter by unanswered recipients' saved "
+            "connections before paging. Open does not imply online."
+        ),
+    )
     selected = inspect.add_mutually_exclusive_group()
     selected.add_argument(
         "--open-questions",
@@ -1626,6 +1676,12 @@ def options():
         parser.error("use --from-seat N instead of --from with --seats")
     if args.command == "outbox" and args.before is not None and not args.open_questions:
         parser.error("outbox --before requires --open-questions")
+    if (
+        args.command == "outbox"
+        and args.connection is not None
+        and not args.open_questions
+    ):
+        parser.error("outbox --connection requires --open-questions")
     if args.command == "outbox" and args.open_questions:
         if args.after is not None or args.pairing:
             parser.error("outbox --open-questions cannot use --after or --pairing")
@@ -2052,6 +2108,7 @@ def dispatch(db, args):
             uploads=getattr(args, "uploads", False),
             pairing=getattr(args, "pairing", False),
             open_questions=getattr(args, "open_questions", False),
+            connection=getattr(args, "connection", None),
             before=getattr(args, "before", None),
             after=getattr(args, "after", None),
             limit=getattr(args, "limit", None),
@@ -2060,19 +2117,7 @@ def dispatch(db, args):
         check(args.call)
         seats, sender = seat_selection(db, room, args)
         connection = getattr(args, "connection", None)
-        selection = None
-        if connection is not None or sender is not None:
-            check(connection in (None, "open", "closed"))
-            # A closed link keeps its role, but its saved state is erased.
-            # Apply both filters to candidates and lookahead before reading text.
-            selection = {
-                role: (sender is None or role == sender)
-                and (connection is None or bool(is_open) == (connection == "open"))
-                for role, is_open in db.execute(
-                    "SELECT role, state IS NOT NULL FROM phone.legs WHERE room=?",
-                    (room,),
-                )
-            }
+        selection = _connection_selection(db, room, connection, sender)
         page = link.handle(
             db,
             argparse.Namespace(

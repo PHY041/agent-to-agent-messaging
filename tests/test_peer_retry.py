@@ -1398,6 +1398,121 @@ class PeerRetryTests(unittest.TestCase):
         finally:
             self.db.set_authorizer(None)
 
+    def test_open_questions_connection_filters_before_page_and_lookahead(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+
+        def ask(leg):
+            return peer._post(
+                self.db, room, "Review", None, "me", None, False, targets=[leg["role"]]
+            )["id"]
+
+        with peer.transaction(self.db):
+            ask(a)
+            older = ask(b)
+            ask(a)
+            newer = ask(b)
+            for _ in range(101):
+                ask(a)
+            peer.disable(self.db, a)
+        read = (
+            "--call",
+            room,
+            "outbox",
+            "--open-questions",
+            "--connection",
+            "open",
+            "--seats",
+            "--limit",
+            "1",
+        )
+        row = dict(
+            recipients=[dict(seat=2, stage="queued")],
+            unanswered_seats=[2],
+            matching_seats=[2],
+        )
+        self.assertEqual(
+            self.cli(*read), dict(statuses=[dict(row, id=newer)], next_before=newer)
+        )
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "Ready", newer, b["role"])
+            peer.post(self.db, room, "Later")
+        self.assertEqual(
+            self.cli(*read, "--before", str(newer)),
+            dict(statuses=[dict(row, id=older)]),
+        )
+
+    def test_open_questions_connection_counts_only_unanswered_matching_targets(self):
+        a, b, c, d = [self.dialed_leg(i, ready=i != 4) for i in range(1, 5)]
+        room = peer.add_call(self.db, [a, b, c, d])
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, room, "Review")
+            peer.post(self.db, room, "Done", mid, b["role"])
+            peer.disable(self.db, a)
+        read = ("--call", room, "outbox", "--open-questions")
+        [row] = self.cli(*read)["statuses"]
+        self.assertEqual(row["total"], 4)
+        for connection, seats in (("open", [3, 4]), ("closed", [1])):
+            query = (*read, "--connection", connection)
+            expected = dict(statuses=[dict(row, matching_unanswered=len(seats))])
+            self.assertEqual(self.cli(*query), expected)
+            self.assertEqual(self.cli(*query, "--counts"), expected)
+            [detail] = self.cli(*query, "--seats")["statuses"]
+            self.assertEqual(detail["matching_seats"], seats)
+            self.assertEqual(detail["unanswered_seats"], [1, 3, 4])
+
+    def test_open_questions_connection_reads_committed_routes_without_writes(self):
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "Private")
+        read = (*self.call, "outbox", "--open-questions", "--connection")
+        with peer.transaction(self.db):
+            peer.disable(self.db, peer.legs(self.db, self.room)[0])
+            [row] = self.cli(*read, "open")["statuses"]
+            self.assertEqual(row["counts"]["queued"], 1)
+            self.assertEqual(self.cli(*read, "closed"), dict(statuses=[]))
+        stores = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [path.read_bytes() for path in stores]
+        self.assertEqual(self.cli(*read, "open"), dict(statuses=[]))
+        [row] = self.cli(*read, "closed")["statuses"]
+        self.assertEqual(row["counts"]["closed_unconfirmed"], 1)
+        self.assertEqual(row["matching_unanswered"], 1)
+        self.assertEqual([path.read_bytes() for path in stores], before)
+
+    def test_open_questions_connection_checks_all_routes_and_selected_receipts(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, room, "Private")
+            peer.disable(self.db, a)
+        read = ("--call", room, "outbox", "--open-questions", "--connection")
+        self.assertEqual(self.cli(*read, "open")["statuses"][0]["id"], mid)
+        self.db.execute(
+            "UPDATE deliveries SET status='answered' WHERE message=? AND role=?",
+            (mid, a["role"]),
+        )
+        self.cli(*read, "open", reject=True)
+        self.db.execute("DELETE FROM phone.legs WHERE pair=?", (a["pair"],))
+        self.cli(*read, "closed", reject=True)
+
+    def test_open_questions_connection_requires_one_filter_and_valid_cursor(self):
+        other = self.new_call()
+        with peer.transaction(self.db):
+            mid = str(peer.post(self.db, other, "Other"))
+        read = (*self.call, "outbox")
+        query = ("--open-questions", "--connection", "closed")
+        self.assertEqual(self.cli(*read, *query), dict(statuses=[]))
+        for args in (
+            ("--connection", "open"),
+            ("--uploads", "--connection", "closed"),
+            ("--open-questions", "--connection", "online"),
+            (*query, "--connection", "open"),
+            (*query, "--before", mid),
+            (*query, "--limit", "0"),
+            (*query, "--seats"),
+        ):
+            with self.subTest(args=args):
+                self.cli(*read, *args, reject=True)
+
     def test_outbox_uploads_recovers_original_and_reply_without_text_or_writes(self):
         a, b = self.dialed_leg(1), self.dialed_leg(2)
         room = peer.add_call(self.db, [a, b])
