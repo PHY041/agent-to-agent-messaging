@@ -732,6 +732,78 @@ class PeerRetryTests(unittest.TestCase):
         )
         self.assertEqual(peer.legs(self.db, self.room), [])
 
+    def test_outbox_seats_keep_only_addressed_guests_after_hangup(self):
+        a, b, c, d = [self.dialed_leg(i) for i in range(1, 5)]
+        room = peer.add_call(self.db, [d, a, c, b])
+        call = ("--call", room)
+        key = ("--key", "review")
+        mid = self.cli(*call, "send", "--to-seat", "4", "2", *key)["queued"]
+        self.cli(*self.call, "send", *key)
+        with peer.transaction(self.db):
+            for _ in range(2):
+                peer.post(self.db, room, "Done", mid, source=b["role"])
+            for leg in (a, b, c, d):
+                peer.disable(self.db, leg)
+            self.db.execute("UPDATE messages SET body=CAST(X'ff' AS TEXT)")
+        stores = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [p.read_bytes() for p in stores]
+        read = (*call, "outbox", "--seats")
+        expected = dict(
+            id=mid,
+            recipients=[
+                dict(seat=2, stage="answered"),
+                dict(seat=4, stage="closed_unconfirmed"),
+            ],
+        )
+        self.assertEqual(self.cli(*read, *key), expected)
+        self.assertEqual(self.cli(*read, "--id", str(mid)), expected)
+        self.assertEqual([p.read_bytes() for p in stores], before)
+
+    def test_outbox_seats_show_the_reply_to_its_original_author(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        call = ("--call", room)
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, room, "When?", source=b["role"])
+        key = ("--key", "time")
+        rid = self.cli(*call, "send", "--reply", str(mid), *key)["queued"]
+        read = (*call, "outbox", "--seats")
+        self.cli(*read, "--id", str(mid), reject=True)
+        self.assertEqual(
+            self.cli(*read, *key),
+            dict(id=rid, recipients=[dict(seat=2, stage="queued")]),
+        )
+
+    def test_outbox_seats_require_a_single_send_and_a_host_conference(self):
+        room = peer.add_call(self.db, [self.dialed_leg(1), self.dialed_leg(2)])
+        key = ("--key", "review")
+        mid = str(self.cli("--call", room, "send", *key)["queued"])
+        self.cli(*self.call, "send", *key)
+        self.cli(*self.call, "outbox", "--seats", *key, reject=True)
+        read = ("--call", room, "outbox", "--seats")
+        for flags in (
+            (),
+            ("--uploads",),
+            ("--ids", mid),
+            ("--reply-to", mid),
+            (*key, "--counts"),
+            (*key, "--pairing"),
+            ("--id", mid, "--limit", "1"),
+        ):
+            with self.subTest(flags=flags):
+                self.cli(*read, *flags, reject=True)
+
+    def test_outbox_seats_reject_a_missing_unaddressed_leg_without_partial_output(self):
+        a, b, c = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [a, b, c])
+        call = ("--call", room)
+        key = ("--key", "private-key")
+        self.cli(*call, "send", "--to-seat", "2", "3", *key)
+        self.db.execute("DELETE FROM phone.legs WHERE pair=?", (a["pair"],))
+        error = self.cli(*call, "outbox", *key, "--seats", reject=True)
+        for value in (room, key[1], b["number"], c["number"]):
+            self.assertNotIn(value, error)
+
     def test_outbox_counts_distinct_responders_per_question(self):
         legs = [self.dialed_leg(i) for i in range(1, 4)]
         room = peer.add_call(self.db, legs)

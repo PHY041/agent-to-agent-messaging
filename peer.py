@@ -787,6 +787,7 @@ def outbox(
     key=None,
     reply_to=None,
     counts=False,
+    seats=False,
     uploads=False,
     pairing=False,
     after=None,
@@ -794,6 +795,8 @@ def outbox(
 ):
     """Check a call, selected local sends or our replies to one incoming ID."""
     selectors = sum(x is not None for x in (mid, ids, key, reply_to))
+    if seats:
+        check(not counts and (mid is not None or key is not None))
     if uploads:
         check(not selectors)
         return _outbox_uploads(db, room, after, limit, pairing)
@@ -826,6 +829,18 @@ def outbox(
     ((send_id, recipients),) = by_id.items()
     if counts:
         return _outbox_counts(send_id, recipients)
+    if seats:
+        # A closed leg still owns its seat and can have a confirmed receipt.
+        roster, _ = conference_roster(db, room)
+        check(recipients.keys() <= set(roster))
+        return dict(
+            id=send_id,
+            recipients=[
+                dict(seat=seat, stage=recipients[role])
+                for seat, role in enumerate(roster, 1)
+                if role in recipients
+            ],
+        )
     return dict(id=send_id, recipients=recipients)
 
 
@@ -1291,10 +1306,16 @@ def options():
     inspect = subs.add_parser(
         "outbox", allow_abbrev=False, help="Check local delivery stages for one call"
     )
-    inspect.add_argument(
+    display = inspect.add_mutually_exclusive_group()
+    display.add_argument(
         "--counts",
         action="store_true",
         help="With --id or --key, count recipients by stage without listing roles",
+    )
+    display.add_argument(
+        "--seats",
+        action="store_true",
+        help="With --id or --key, show each recipient's stage by conference seat",
     )
     inspect.add_argument(
         "--pairing",
@@ -1463,6 +1484,8 @@ def options():
         args.seats = True
     if args.command == "replies" and args.seats and args.replies_from is not None:
         parser.error("use --from-seat N instead of --from with --seats")
+    if args.command == "outbox" and args.seats and args.id is None and args.key is None:
+        parser.error("outbox --seats requires --id or --key")
     if args.command == "outbox" and not args.uploads:
         if args.pairing:
             parser.error("outbox --pairing requires --uploads")
@@ -1823,6 +1846,7 @@ def dispatch(db, args):
             key=retry_token(args),
             reply_to=getattr(args, "reply_to", None),
             counts=getattr(args, "counts", False),
+            seats=getattr(args, "seats", False),
             uploads=getattr(args, "uploads", False),
             pairing=getattr(args, "pairing", False),
             after=getattr(args, "after", None),
@@ -2025,6 +2049,11 @@ def main():
                 "Cannot read calls. Check the private profile and both database files."
             )
         if args.command == "outbox":
+            if args.seats:
+                sys.exit(
+                    "Cannot verify delivery by seat. Check both local databases, "
+                    "the host conference and your send ID or key."
+                )
             if args.uploads:
                 sys.exit(
                     "Cannot verify pending uploads. Check the profile and call. "

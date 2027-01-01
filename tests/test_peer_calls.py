@@ -707,6 +707,33 @@ class CallTests(unittest.TestCase):
             peer.sync(db, room)
             self.assertEqual(messages(db, room), [(1, "Ready?", None)])
 
+    def test_outbox_seats_keep_each_recipient_through_retry_and_decline(self):
+        host, guest, later = self.one_joined_one_ringing()
+        peer.sync(self.a, host)
+        roster = peer.guest_list(self.a, host, by_seat=True)["guests"]
+        mid = post(self.a, host, "Review?")
+
+        def check_stages(joined, waiting):
+            stages = {"joined": joined, "waiting": waiting}
+            rows = [
+                dict(seat=row["seat"], stage=stages[row["state"]]) for row in roster
+            ]
+            self.assertEqual(
+                peer.outbox(self.a, host, mid=mid, seats=True),
+                dict(id=mid, recipients=rows),
+            )
+
+        self.drop = ("send", "after")
+        self.assertEqual(peer.sync(self.a, host)["failed"], 1)
+        check_stages("upload_unconfirmed", "queued")
+        peer.sync(self.a, host)
+        check_stages("awaiting_receipt", "queued")
+        peer.sync(self.b, guest)
+        self.assertEqual(messages(self.b, guest), [(1, "Review?", None)])
+        peer.decline(self.c, ORIGIN, later)
+        peer.sync(self.a, host)
+        check_stages("acknowledged", "closed_unconfirmed")
+
     def test_outbox_pairing_separates_late_join_from_lost_upload_response(self):
         host, guest, later = self.one_joined_one_ringing()
         mid = post(self.a, host, "Ready?")
