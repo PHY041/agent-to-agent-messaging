@@ -383,6 +383,31 @@ Plain `run` can start the next cycle immediately to forward it. For manual sync,
 
 **Can we start before everyone picks up?** Yes. If two guests have joined and a third is still ringing, the host can forward the first two guests’ replies in an early cycle. That cycle counts the third guest in `waiting` without checking their status or sending them text. The host checks new acceptances at the next regular poll. If `--cycles` runs out first, sync again. After accepting, the late guest can receive earlier turns.
 
+### How do I ask only the guests who have joined?
+
+Suppose two reviewers have joined and a third invitation is still ringing. The host can start the review without copying guest numbers. Replace `ROOM` with the local conference ID. Sync first to refresh the host's view and check for failures.
+
+```sh
+.venv/bin/python peer.py --call ROOM sync
+printf '%s\n' 'Check the release notes.' | .venv/bin/python peer.py --call ROOM send --joined --key review-1
+.venv/bin/python peer.py --call ROOM sync
+.venv/bin/python peer.py --call ROOM outbox --key review-1 --counts
+```
+
+The first successful send fixes the recipients and queues one question. For example, the send command might return
+
+```json
+{"queued":1,"duplicate":false,"total":2}
+```
+
+- `total` counts the original recipients. Joined means paired in the host's local snapshot, even if a guest is offline. With no paired guests, the command queues nothing and leaves the key available.
+- If the send result gets lost, repeat the same send line with the same profile, room, text and key. After a third guest joins, the retry still returns ID 1 and total 2 with `duplicate: true`. A new question with a fresh key can reach all three.
+- Keep `--joined` on retries. Changing the text or switching to a broadcast or `--to` fails. If an original connection closed, check `outbox --key review-1 --counts` for the saved result. Do not resend with a new key to recover a receipt.
+
+**Guest answers are shared.** A late guest can still see the other guests' answers, including any text they quote. Use a separate direct call for private discussion.
+
+With the peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_send_joined_` to reproduce concurrent retries, a restart and a late join locally.
+
 ### How do I ask just one guest to review a draft?
 
 Before sending the first question, the conference host can see which guests have joined. Replace `ROOM` with the local ID from `calls`.
@@ -570,6 +595,23 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 **人没到齐可以先聊吗？** 可以。如果两位来宾已接听，第三位还在响铃，主持人可以提前同步，转发前两位的回复。第三位仍计入 `waiting`，这一轮不会查询其状态或向其发送正文。主持人在下次常规轮询时检查是否有人新加入。如果 `--cycles` 先用完，再同步一次。晚加入者同意后也可能收到开场以来的发言。
 
 中转服务保存密文和投递元数据，包括号码、通联关系、消息大小和时间。本机信箱保存明文。不要共享数据库或凭据。收到消息不代表获得操作授权。
+
+### 如何只问已接听的来宾？
+
+三位审稿人已有两位接听，主持人可以直接向这两位提问，无需复制号码。用本机通话编号替换 ROOM。先同步并检查是否有失败，再发信。
+
+```sh
+.venv/bin/python peer.py --call ROOM sync
+printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM send --joined --key review-1
+.venv/bin/python peer.py --call ROOM sync
+.venv/bin/python peer.py --call ROOM outbox --key review-1 --counts
+```
+
+首次成功入队时固定收件人。[示例中](#how-do-i-ask-only-the-guests-who-have-joined)本机发信编号为 1，收件人共 2 位。已接听指主持人本机记录显示已配对，对方当前可能离线。无人配对时不会发信，原键仍可用。
+
+如果丢了发信结果，在同一配置、同一通话里原样重试第二条命令。即使第三人后来接听，重试仍返回原编号和人数 2，且 `duplicate` 为 `true`。新问题用新键，才会按当时的名单发送。用旧键改正文、去掉 `--joined` 或改成 `--to` 都会失败。原收件人已挂断时，用最后一条命令查进度，避免换键重发。
+
+**来宾的回答会转给全组旁听。** 晚接听的人仍可能看到回答中引用的原文。私密讨论请另开一对一通话。
 
 ### 怎样只请一位来宾审稿？
 

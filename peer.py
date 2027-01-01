@@ -141,6 +141,10 @@ def store(home):
         db.execute("""CREATE TABLE IF NOT EXISTS phone.wire (
             pair TEXT, wid TEXT, mid INTEGER, box TEXT, direction TEXT, sent INTEGER,
             PRIMARY KEY(pair,wid), UNIQUE(pair,mid))""")
+        # The original roles already live in deliveries. Keep only the selector
+        # and expected size here so an older broadcast cannot pass as --joined.
+        db.execute("""CREATE TABLE IF NOT EXISTS phone.joined_sends (
+            mid INTEGER PRIMARY KEY, room TEXT NOT NULL, total INTEGER NOT NULL)""")
     return db
 
 
@@ -1230,6 +1234,14 @@ def options():
     destination = send.add_mutually_exclusive_group()
     destination.add_argument("--reply", action=SingleOption, type=int)
     destination.add_argument(
+        "--joined",
+        action="store_true",
+        help=(
+            "With --call ROOM and --key KEY, ask all locally paired guests. "
+            "Retries keep the original recipients. Guest replies are shared."
+        ),
+    )
+    destination.add_argument(
         "--to",
         action=SingleOption,
         nargs="+",
@@ -1399,6 +1411,7 @@ def options():
         args.command in ("inbox", "replies", "outbox", "ack", "guests")
         or getattr(args, "key", None) is not None
         or getattr(args, "to", None) is not None
+        or getattr(args, "joined", False)
     )
     if args.call == "" or (needs_call and not args.call):
         parser.error("specify --call ROOM before the command, using the ID from calls")
@@ -1413,6 +1426,12 @@ def options():
             parser.error("outbox --after and --limit require --uploads")
         if args.counts and args.id is None and args.ids is None and args.key is None:
             parser.error("outbox --counts requires --id, --ids, --key or --uploads")
+    if (
+        args.command == "send"
+        and args.joined
+        and not RETRY_KEY.fullmatch(args.key or "")
+    ):
+        parser.error("--joined requires a valid --key KEY")
     if args.command == "send" and args.if_unanswered:
         if (
             not RETRY_KEY.fullmatch(args.key or "")
@@ -1470,6 +1489,28 @@ def guest_list(db, room):
         rows.append(dict(role=state["role"], state=pairing_state(state)))
     check(rows)
     return dict(call=room, guests=rows)
+
+
+def joined_targets(db, room, key):
+    """Select once under the send lock. A retry cannot add a late guest."""
+    joined = [
+        guest["role"]
+        for guest in guest_list(db, room)["guests"]
+        if guest["state"] == "joined"
+    ]
+    check(joined)
+    previous = db.execute(
+        """SELECT m.id, j.total FROM messages m
+           LEFT JOIN phone.joined_sends j ON j.room=m.room AND j.mid=m.id
+           WHERE m.room=? AND m.source='me' AND m.token=?""",
+        (room, key),
+    ).fetchone()
+    if previous is None:
+        return joined
+    mid, total = previous
+    original = list(link.recipients(db, mid))
+    check(len(original) == total and set(original) <= set(joined))
+    return original
 
 
 def call_summary(room, rows):
@@ -1744,9 +1785,19 @@ def dispatch(db, args):
         if isinstance(targets, str):
             targets = [targets]
         guarded = getattr(args, "if_unanswered", False)
+        joined = getattr(args, "joined", False)
+        if joined:
+            check(
+                key is not None
+                and targets is None
+                and args.reply is None
+                and not guarded
+            )
         check(args.reply is None or args.reply > 0)
         text = link.read_note()
         with transaction(db):
+            if joined:
+                targets = joined_targets(db, room, key)
             if guarded:
                 # Leave key replay and the first-answer decision to link.post.
                 check(key is not None)
@@ -1757,6 +1808,19 @@ def dispatch(db, args):
             receipt = dict(queued=result["id"])
             if key is not None:
                 receipt["duplicate"] = result["duplicate"]
+            if joined:
+                receipt["total"] = len(targets)
+                if not result["duplicate"]:
+                    db.execute(
+                        "INSERT INTO phone.joined_sends(mid,room,total) VALUES(?,?,?)",
+                        (result["id"], room, len(targets)),
+                    )
+            elif result["duplicate"]:
+                check(
+                    not db.execute(
+                        "SELECT 1 FROM phone.joined_sends WHERE mid=?", (result["id"],)
+                    ).fetchone()
+                )
             return receipt
     if op == "hangup":
         hangup(db, room)
@@ -1874,6 +1938,11 @@ def main():
                 "No receipt verified. Check the profile, call and original retry key."
             )
         if args.command == "send":
+            if args.joined:
+                sys.exit(
+                    "Send not confirmed. Check the host call and paired guests. "
+                    "Check lookup before retrying with --joined and the same key and text."
+                )
             if args.to is not None:
                 sys.exit(
                     "Send not confirmed. Check the host call and 1-5 distinct "
