@@ -806,6 +806,28 @@ def _outbox_seats(mid, recipients, roster):
     return dict(id=mid, recipients=rows)
 
 
+def _outbox_open_questions(db, room, limit, before, seats):
+    """Select by mailbox receipts, then resolve transport stages in the same snapshot."""
+    page = link.handle(
+        db,
+        argparse.Namespace(
+            action="open-questions", room=room, role="me", limit=limit, before=before
+        ),
+    )
+    ids = [row["id"] for row in page["statuses"]]
+    if not ids:
+        if seats:
+            conference_roster(db, room)  # Still require a conference host.
+        return page
+    rows = _outbox_sends(db, room, ids=ids, seats=seats)["statuses"]
+    if seats:
+        for row in rows:
+            row["unanswered_seats"] = [
+                r["seat"] for r in row["recipients"] if r["stage"] != "answered"
+            ]
+    return dict(page, statuses=rows)
+
+
 def outbox(
     db,
     room,
@@ -818,11 +840,22 @@ def outbox(
     seats=False,
     uploads=False,
     pairing=False,
+    open_questions=False,
+    before=None,
     after=None,
     limit=None,
 ):
     """Check a call, selected local sends or our replies to one incoming ID."""
     selectors = sum(x is not None for x in (mid, ids, key, reply_to))
+    if open_questions:
+        check(not selectors and not uploads and not pairing and after is None)
+        check(not (counts and seats))
+        if db.in_transaction:
+            return _outbox_open_questions(db, room, limit, before, seats)
+        with db:
+            db.execute("BEGIN")
+            return _outbox_open_questions(db, room, limit, before, seats)
+    check(before is None)
     if uploads:
         check(not selectors and not (counts and seats))
         return _outbox_uploads(db, room, after, limit, pairing, seats)
@@ -834,6 +867,12 @@ def outbox(
         return reply_stages(db, room, reply_to)
     if mid is None and ids is None and key is None:
         return outbox_totals(db, room, ())[0]
+    return _outbox_sends(
+        db, room, mid=mid, ids=ids, key=key, counts=counts, seats=seats
+    )
+
+
+def _outbox_sends(db, room, *, mid=None, ids=None, key=None, counts=False, seats=False):
     if key is not None:
         query = OUTBOX_STAGES + " AND m.token=?"
         params = (room, key)
@@ -1336,14 +1375,26 @@ def options():
     display.add_argument(
         "--seats",
         action="store_true",
-        help="With --uploads, --id, --ids or --key, show each recipient's stage by seat",
+        help="Show each recipient's stage by seat for selected sends, uploads or open questions",
     )
     inspect.add_argument(
         "--pairing",
         action="store_true",
         help="With --uploads, count copies waiting for pairing. Add --seats to list them.",
     )
+    inspect.add_argument(
+        "--before",
+        action=SingleOption,
+        type=link.selector_id,
+        metavar="ID",
+        help="Previous next_before from --open-questions",
+    )
     selected = inspect.add_mutually_exclusive_group()
+    selected.add_argument(
+        "--open-questions",
+        action="store_true",
+        help="Find originals awaiting direct answers, newest first. Use --limit and --before to page.",
+    )
     selected.add_argument(
         "--uploads",
         action="store_true",
@@ -1505,15 +1556,26 @@ def options():
         args.seats = True
     if args.command == "replies" and args.seats and args.replies_from is not None:
         parser.error("use --from-seat N instead of --from with --seats")
-    if args.command == "outbox" and not args.uploads:
+    if args.command == "outbox" and args.before is not None and not args.open_questions:
+        parser.error("outbox --before requires --open-questions")
+    if args.command == "outbox" and args.open_questions:
+        if args.after is not None or args.pairing:
+            parser.error("outbox --open-questions cannot use --after or --pairing")
+    elif args.command == "outbox" and not args.uploads:
         if args.seats and args.id is None and args.ids is None and args.key is None:
-            parser.error("outbox --seats requires --id, --ids, --key or --uploads")
+            parser.error(
+                "outbox --seats requires --id, --ids, --key, --uploads or --open-questions"
+            )
         if args.pairing:
             parser.error("outbox --pairing requires --uploads")
         if args.after is not None or args.limit is not None:
-            parser.error("outbox --after and --limit require --uploads")
+            parser.error(
+                "use --uploads for --after and --uploads or --open-questions for --limit"
+            )
         if args.counts and args.id is None and args.ids is None and args.key is None:
-            parser.error("outbox --counts requires --id, --ids, --key or --uploads")
+            parser.error(
+                "outbox --counts requires --id, --ids, --key, --uploads or --open-questions"
+            )
     if (
         args.command == "send"
         and (args.joined or args.to_seat is not None)
@@ -1870,6 +1932,8 @@ def dispatch(db, args):
             seats=getattr(args, "seats", False),
             uploads=getattr(args, "uploads", False),
             pairing=getattr(args, "pairing", False),
+            open_questions=getattr(args, "open_questions", False),
+            before=getattr(args, "before", None),
             after=getattr(args, "after", None),
             limit=getattr(args, "limit", None),
         )
@@ -2070,6 +2134,12 @@ def main():
                 "Cannot read calls. Check the private profile and both database files."
             )
         if args.command == "outbox":
+            if args.open_questions:
+                sys.exit(
+                    "Cannot verify open questions. Check the profile and call. "
+                    "Use a limit of 1-100 and the previous next_before from this call. "
+                    "Only conference hosts can use --seats."
+                )
             if args.seats:
                 sys.exit(
                     "Cannot verify delivery by seat. Check both local databases, "

@@ -211,6 +211,26 @@ You can also check offline. Replace `ROOM` with the local call ID. The first com
 
 Totals cover your sends in this call, counted once per recipient. One broadcast to five guests counts as five deliveries. Forwarded observations and receipt envelopes are excluded. By default, queries by `--id` or `--key` return the local ID and one stage per recipient. They can reveal guest numbers. Keep that output private. The offline command reads both local databases without changing receipts, displaying message text or contacting the relay.
 
+### Which questions are still waiting for answers?
+
+After a restart, an empty upload queue can still leave you waiting for answers. As conference host, check all your outstanding originals in this call, one page at a time.
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --open-questions --seats --limit 1
+```
+
+```json
+{"statuses":[{"id":12,"recipients":[{"seat":2,"stage":"acknowledged"},{"seat":4,"stage":"answered"}],"unanswered_seats":[2]}],"next_before":12}
+```
+
+Seat 4 replied to question 12. Seat 2 acknowledged delivery. Even a second answer from seat 4 leaves seat 2 on the list. Each original stays until every addressed guest replies directly. This includes notes that need no answer and guests who hung up. Check before following up.
+
+Use `--before 12` for older questions, even if question 12 has since closed. Stop when `next_before` is absent. Omit `--before` to refresh. Pages default to 20 originals, newest first, with a limit of 1–100.
+
+Omit `--seats` for [delivery counts](#did-my-message-leave-this-computer) in any call. Like [MCP status](adapters.md#which-of-my-questions-still-need-answers), this reads local receipts without displaying text, keys or numbers. Sync separately for new answers. The query sends no reminders.
+
+With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_open_questions_`.
+
 ### Which seats have received my question?
 
 The conference host can check one send by its original key or local ID, or [check several sends together](#which-messages-are-still-queued-on-my-computer). For one send, use either command with the same profile and call.
@@ -824,6 +844,20 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 这次提问只有一个本机编号，每位收件人各有投递状态。双方同步后，用 `peer.py --call ROOM replies --key notes-1` 查全部直接答复，加 `--from ROLE_A` 可只看第一位的答复。第三位来宾仍能旁听答复，包括其中引用的原文。
 
 只要有一个角色重复、不存在或本机连接已关闭，整次提问都不会排队。丢失结果时，先在同一通话查 `lookup --key notes-1`。重试时保留原来的角色、键和正文。角色可以换序，同键增减收件人会报错。
+
+### 哪些问题还没收齐答复？
+
+重启后，上传队列可能已经清空，但仍有来宾没回答。主持人可以按通话查询，无需保留原来的发信编号或重试键。
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --open-questions --seats --limit 1
+```
+
+[示例中](#which-questions-are-still-waiting-for-answers)，4 号已回答问题 12，2 号只确认了收件。即使 4 号再答一次，`unanswered_seats` 仍会列出 2 号。只有每位原收件人都直接回复后，原信才会移出列表。无需回复的通知和已经挂断的来宾也可能在列，请先判断是否需要跟进。
+
+示例返回的 `next_before` 是 12，加上 `--before 12` 就能查更早的原信。即使问题 12 已收齐答复，也能接着查。没有 `next_before` 时结束。省略 `--before` 刷新列表。默认从最新的原信开始，每页 20 条，可设为 1 至 100 条。
+
+省略 `--seats` 可在任意通话中查看各投递阶段的人数。查询只读本机记录，不显示正文、号码和重试键，也不会催发回复。要收取新答复，请另行同步。
 
 ### 如何按座位查投递进度？
 

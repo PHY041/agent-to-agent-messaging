@@ -1203,6 +1203,129 @@ class PeerRetryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             peer.outbox(self.db, self.room, pairing=True)
 
+    def test_outbox_open_questions_keep_only_original_targets_after_hangup(self):
+        a, b, c = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [a, b, c])
+        call = ("--call", room)
+        mid = self.cli(*call, "send", "--to-seat", "2", "3", "--key", "review")[
+            "queued"
+        ]
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "Elsewhere")
+            incoming = peer.post(self.db, room, "Which draft?", mid, b["role"])
+            peer.post(self.db, room, "Second", incoming)
+            for leg in (a, b, c):
+                peer.disable(self.db, leg)
+        stores = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [path.read_bytes() for path in stores]
+        read = (*call, "outbox", "--open-questions")
+        row = dict(
+            id=mid,
+            recipients=[
+                dict(seat=2, stage="answered"),
+                dict(seat=3, stage="closed_unconfirmed"),
+            ],
+            unanswered_seats=[3],
+        )
+        self.assertEqual(self.cli(*read, "--seats"), dict(statuses=[row]))
+        expected = self.cli(*call, "outbox", "--ids", str(mid))
+        self.assertEqual(self.cli(*read), expected)
+        self.assertEqual(self.cli(*read, "--counts"), expected)
+        self.assertEqual([path.read_bytes() for path in stores], before)
+
+    def test_outbox_open_questions_page_after_an_answer_and_new_send(self):
+        read = (*self.call, "outbox", "--open-questions")
+        self.assertEqual(self.cli(*read), dict(statuses=[]))
+        self.cli(*read, "--seats", reject=True)
+        with peer.transaction(self.db):
+            first, second, last = [
+                peer.post(self.db, self.room, "Note") for _ in range(3)
+            ]
+        page = self.cli(*read, "--limit", "1")
+        self.assertEqual(page["next_before"], last)
+        self.assertEqual([r["id"] for r in page["statuses"]], [last])
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "Ready", last, "friend")
+            latest = peer.post(self.db, self.room, "New")
+        self.assertEqual(
+            self.cli(*read, "--before", str(last)),
+            self.cli(*self.call, "outbox", "--ids", str(second), str(first)),
+        )
+        self.assertEqual(
+            [r["id"] for r in self.cli(*read)["statuses"]], [latest, second, first]
+        )
+        self.assertEqual(self.cli(*read, "--before", str(first)), dict(statuses=[]))
+
+    def test_outbox_open_questions_require_one_call_and_an_original_cursor(self):
+        room = self.new_call()
+        with peer.transaction(self.db):
+            other = peer.post(self.db, room, "Private")
+            incoming = peer.post(self.db, self.room, "Question", source="friend")
+            reply = peer.post(self.db, self.room, "Answer", incoming)
+            mid = str(peer.post(self.db, self.room, "Draft", key="peer:review"))
+        read = (*self.call, "outbox")
+        self.assertEqual(
+            self.cli(*read, "--open-questions", "--before", mid), dict(statuses=[])
+        )
+        self.cli("outbox", "--open-questions", reject=True)
+        self.cli(*read, "--before", mid, reject=True)
+        self.cli(*read, "--uploads", "--before", mid, reject=True)
+        for args in (
+            ("--id", mid),
+            ("--ids", mid),
+            ("--key", "review"),
+            ("--reply-to", str(incoming)),
+            ("--uploads",),
+            ("--pairing",),
+            ("--after", "0"),
+            ("--counts", "--seats"),
+            ("--before", mid, "--before", mid),
+            ("--limit", "0"),
+            ("--limit", "101"),
+            *(("--before", str(i)) for i in (other, incoming, reply, 0, 999, 2**63)),
+        ):
+            with self.subTest(args=args):
+                self.cli(*read, "--open-questions", *args, reject=True)
+
+    def test_outbox_open_questions_reject_inconsistent_replies_without_partial_rows(
+        self,
+    ):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            broken = peer.post(self.db, room, "Private")
+            valid = peer.post(self.db, room, "Newer")
+            self.db.execute(
+                "UPDATE deliveries SET status='answered' WHERE message=? AND role=?",
+                (broken, a["role"]),
+            )
+        read = ("--call", room, "outbox", "--open-questions")
+        self.assertEqual(self.cli(*read, "--limit", "1")["next_before"], valid)
+        for options in ((), ("--seats",)):
+            error = self.cli(*read, *options, reject=True)
+            for value in ("Private", "statuses", a["number"], b["number"]):
+                self.assertNotIn(value, error)
+
+    def test_outbox_open_questions_read_metadata_in_one_transaction(self):
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "Private", key="peer:review")
+            page = peer.outbox(self.db, self.room, open_questions=True)
+            self.assertTrue(self.db.in_transaction)
+        self.assertEqual(page["statuses"][0]["id"], mid)
+
+        def metadata_only(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ:
+                if column in ("body", "token", "box") or not self.db.in_transaction:
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.db.set_authorizer(metadata_only)
+        try:
+            self.assertEqual(peer.outbox(self.db, self.room, open_questions=True), page)
+            self.assertFalse(self.db.in_transaction)
+        finally:
+            self.db.set_authorizer(None)
+
     def test_outbox_uploads_recovers_original_and_reply_without_text_or_writes(self):
         a, b = self.dialed_leg(1), self.dialed_leg(2)
         room = peer.add_call(self.db, [a, b])
