@@ -529,6 +529,68 @@ class CallTests(unittest.TestCase):
         self.assertEqual(peer.legs(self.b, answered), [])
         self.assertEqual(peer.sync(self.a, room)["connected"], 1)
 
+    def test_peer_rate_limit_keeps_the_eighth_invitation_live_after_restart(self):
+        peer.register(self.a, ORIGIN, self.issuer)
+        b = peer.register(self.b, ORIGIN, self.issuer)
+        c = peer.register(self.c, ORIGIN, self.issuer)
+        for _ in range(7):
+            peer.dial(self.a, ORIGIN, [b])
+            [(ring, _)] = peer.incoming(self.b, ORIGIN)
+            peer.decline(self.b, ORIGIN, ring["id"])
+
+        args = Namespace(command="dial", origin=ORIGIN, numbers=[b, c])
+        result = peer.dispatch(self.a, args)
+        host = result["call"]
+        self.assertEqual(result, dict(call=host, awaiting_retry=1, rate_limited=1))
+        [(ring, _)] = peer.incoming(self.b, ORIGIN)
+        self.assertEqual(list(peer.incoming(self.c, ORIGIN)), [])
+
+        self.a.close()
+        self.a = self.phone("a")
+        stats = peer.sync(self.a, host)
+        self.assertEqual(
+            (stats["waiting"], stats["failed"], stats["rate_limited"]), (1, 1, 1)
+        )
+        self.assertEqual([r for r, _ in peer.incoming(self.b, ORIGIN)], [ring])
+        guest = peer.answer(self.b, ORIGIN, ring["id"], conference=True)
+        post(self.a, host, "Review?")
+        stats = peer.sync(self.a, host)
+        self.assertEqual(
+            (stats["connected"], stats["failed"], stats["rate_limited"]), (1, 1, 1)
+        )
+        peer.sync(self.b, guest)
+        self.assertEqual([text for _, text, _ in messages(self.b, guest)], ["Review?"])
+        for db in (self.b, self.c):
+            self.assertEqual(list(peer.incoming(db, ORIGIN)), [])
+
+    def test_peer_rate_limit_separates_a_lost_confirmation_and_retries_once(self):
+        peer.register(self.a, ORIGIN, self.issuer)
+        numbers = [peer.register(db, ORIGIN, self.issuer) for db in (self.b, self.c)]
+
+        def interrupted(origin, op, token, data):
+            if op == "dial":
+                if data["number"] == numbers[0]:
+                    raise peer.Refused(429)
+                self.request(origin, op, token, data)
+                raise TimeoutError("Private")
+            return self.request(origin, op, token, data)
+
+        with patch.object(peer, "request", interrupted):
+            result = peer.dispatch(
+                self.a, Namespace(command="dial", origin=ORIGIN, numbers=numbers)
+            )
+        host = result["call"]
+        self.assertEqual(result, dict(call=host, awaiting_retry=2, rate_limited=1))
+        self.assertEqual(list(peer.incoming(self.b, ORIGIN)), [])
+        [(existing, _)] = peer.incoming(self.c, ORIGIN)
+        self.a.close()
+        self.a = self.phone("a")
+        retried = peer.sync(self.a, host)
+        self.assertNotIn("rate_limited", retried)
+        self.assertEqual((retried["waiting"], retried["failed"]), (2, 0))
+        self.assertEqual(len(list(peer.incoming(self.b, ORIGIN))), 1)
+        self.assertEqual([r for r, _ in peer.incoming(self.c, ORIGIN)], [existing])
+
     def test_lost_dial_response_does_not_ring_twice(self):
         peer.register(self.a, ORIGIN, self.issuer)
         b = peer.register(self.b, ORIGIN, self.issuer)
@@ -1882,6 +1944,7 @@ class CallTests(unittest.TestCase):
             polls, pauses = self.run_worker(self.a, host, 3)
         self.assertEqual(pauses, [(2, 5)])
         self.assertEqual([p["failed"] for p in polls], [0, 1, 0])
+        self.assertEqual([p.get("rate_limited") for p in polls], [None, 1, None])
         self.assertEqual(polls[1]["outbox"]["upload_unconfirmed"], 1)
         self.assertEqual(polls[1]["ready_uploads"], 0)
         self.assertEqual(polls[-1]["outbox"]["queued"], 31)

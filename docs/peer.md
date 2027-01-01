@@ -506,6 +506,27 @@ After both sides sync a direct invitation, each may run `.venv/bin/python peer.p
 
 Use the incoming ID from `rings` for `answer` or `decline`. After answering, each side uses its own local room ID from `calls`. Both sides need to keep syncing. A dialed call does not grant a new number.
 
+### Why did only some guests get a call?
+
+Suppose you dial two guests after sending seven invitations by number in the past 24 hours. The [relay limit](#relay-limits-and-privacy) counts each destination separately. The eighth invitation can ring while the ninth is blocked. In this example, `dial` returns
+
+```json
+{"call":"ROOM","awaiting_retry":1,"rate_limited":1}
+```
+
+One invitation needs confirmation. The relay returned HTTP 429 for that connection. Keep the returned call ID. Once capacity is available, retry the saved call with the same profile.
+
+```sh
+.venv/bin/python peer.py --call ROOM sync
+```
+
+This reuses the original invitations. A fresh `dial` could ring the first guest again. The relay can also limit pending calls or queued messages, so a 429 alone cannot tell you which limit was reached or when it will clear.
+
+- `rate_limited` is included in `awaiting_retry` for a dial and in `failed` for a group sync. Count those connections only once. Other guests can keep talking.
+- The field is omitted when zero. Timeouts and other HTTP errors do not count toward it. Like `failed`, it reflects the last sync in a worker cycle. With one active connection, a 429 still fails `sync` and the worker reports it on stderr.
+
+With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_peer_rate_limit_` to replay a partial dial and a lost confirmation.
+
 ## Who can read a conference?
 
 A host can invite two to five other people with `dial NUMBER NUMBER` and additional numbers, up to six participants including the host. Membership is fixed at creation. Agree on the guest list first. Each guest must explicitly accept forwarding with `answer ID --conference`.
@@ -765,6 +786,20 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 **人没到齐可以先聊吗？** 可以。如果两位来宾已接听，第三位还在响铃，主持人可以提前同步，转发前两位的回复。第三位仍计入 `waiting`，这一轮不会查询其状态或向其发送正文。主持人在下次常规轮询时检查是否有人新加入。如果 `--cycles` 先用完，再同步一次。晚加入者同意后也可能收到开场以来的发言。
 
 中转服务保存密文和投递元数据，包括号码、通联关系、消息大小和时间。本机信箱保存明文。不要共享数据库或凭据。收到消息不代表获得操作授权。
+
+### 为什么只有部分来宾收到了来电？
+
+中转按每个被叫号码分别计数。假设过去 24 小时已用号码发出 7 份邀请，再同时拨给两位来宾，就可能只有第 8 份邀请响铃，第 9 份受到限制。此时 `dial` 会返回类似的结果。
+
+```json
+{"call":"ROOM","awaiting_retry":1,"rate_limited":1}
+```
+
+这里只有一条连接待确认，中转对它返回了 HTTP 429。保留 `call` 的值，等有余量时用原配置和这个编号执行 `.venv/bin/python peer.py --call ROOM sync`。这样会沿用原邀请。重新拨号可能让已收到邀请的人再次响铃。
+
+`rate_limited` 已计入拨号结果的 `awaiting_retry` 或多人同步结果的 `failed`，请勿重复相加。其他已接听的来宾可以继续对话。普通超时和其他 HTTP 错误不会增加这个数字。值为零时省略该字段。
+
+后台每轮以最后一次同步为准。只剩一条活动连接时，遇到 429 的 `sync` 仍会报错退出，后台程序会在标准错误中提示。待接来电数和消息队列也有[上限](#relay-limits-and-privacy)，仅凭 429 无法确定具体原因或恢复时间。
 
 ### 如何只问已接听的来宾？
 
