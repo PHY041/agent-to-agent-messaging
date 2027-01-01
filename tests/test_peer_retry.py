@@ -783,7 +783,7 @@ class PeerRetryTests(unittest.TestCase):
         read = ("--call", room, "outbox", "--seats")
         for flags in (
             (),
-            ("--uploads",),
+            ("--uploads", "--counts"),
             ("--ids", mid, "--counts"),
             ("--reply-to", mid),
             (*key, "--counts"),
@@ -1019,6 +1019,100 @@ class PeerRetryTests(unittest.TestCase):
         self.assertIn("1-100 distinct local send IDs", error)
         for value in ("Private", "review", "friend", "statuses"):
             self.assertNotIn(value, error)
+
+    def test_outbox_upload_seats_page_over_a_completed_cursor_and_keep_reply_ids(self):
+        a, b, c = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [c, a, b])
+        with peer.transaction(self.db):
+            peer.disable(self.db, a)
+            question = peer.post(self.db, room, "Draft")
+            incoming = peer.post(self.db, room, "Which one?", question, c["role"])
+            reply = peer.post(self.db, room, "Second", incoming)
+        read = ("--call", room, "outbox", "--uploads", "--seats", "--limit", "1")
+        first = dict(
+            id=question,
+            reply_to=None,
+            recipients=[dict(seat=2, stage="queued"), dict(seat=3, stage="answered")],
+        )
+        self.assertEqual(self.cli(*read), dict(statuses=[first], next_after=question))
+        peer.disable(self.db, b)
+        last = dict(
+            id=reply, reply_to=incoming, recipients=[dict(seat=3, stage="queued")]
+        )
+        self.assertEqual(
+            self.cli(*read, "--after", str(question)), dict(statuses=[last])
+        )
+        self.assertEqual(
+            self.cli(*read, "--pairing"),
+            dict(statuses=[dict(last, waiting_for_pairing=0, waiting_seats=[])]),
+        )
+
+    def test_outbox_upload_seats_pairing_only_lists_outstanding_unpaired_copies(self):
+        legs = [self.dialed_leg(i, ready=False) for i in range(1, 6)]
+        legs[0].update(dial={"box": "private"})
+        room = peer.add_call(self.db, legs[::-1])
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, room, "Private", key="peer:check")
+            for sent, leg in enumerate(legs[:2]):
+                self.db.execute(
+                    "INSERT INTO phone.wire VALUES(?,?,?,'private','out',?)",
+                    (leg["pair"], peer.wire.new_id(), mid, sent),
+                )
+            peer.disable(self.db, legs[2])
+            peer.save(self.db, dict(legs[3], ready=True))
+            self.db.execute("UPDATE messages SET body=CAST(X'ff' AS TEXT)")
+        reads = ("--call", room, "outbox", "--uploads", "--seats", "--pairing")
+        stores = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [p.read_bytes() for p in stores]
+        stages = [
+            "upload_unconfirmed",
+            "awaiting_receipt",
+            "closed_unconfirmed",
+            "queued",
+            "queued",
+        ]
+        row = dict(
+            id=mid,
+            reply_to=None,
+            waiting_for_pairing=2,
+            waiting_seats=[1, 5],
+            recipients=[dict(seat=i, stage=s) for i, s in enumerate(stages, 1)],
+        )
+        self.assertEqual(self.cli(*reads), dict(statuses=[row]))
+        self.assertEqual([p.read_bytes() for p in stores], before)
+
+    def test_outbox_upload_seats_use_one_committed_roster_for_the_page(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2, ready=False)
+        room = peer.add_call(self.db, [a, b])
+        read = ("--call", room, "outbox", "--uploads", "--seats", "--pairing")
+        with peer.transaction(self.db):
+            for _ in range(3):
+                peer.post(self.db, room, "Review?")
+        with peer.transaction(self.db):
+            peer.save(self.db, dict(b, ready=True))
+            page = self.cli(*read)
+        self.assertEqual([r["waiting_seats"] for r in page["statuses"]], [[2]] * 3)
+        with patch.object(
+            peer, "conference_roster", wraps=peer.conference_roster
+        ) as roster:
+            current = peer.outbox(self.db, room, uploads=True, seats=True, pairing=True)
+        roster.assert_called_once_with(self.db, room)
+        self.assertEqual(
+            [r["waiting_seats"] for r in current["statuses"]], [[], [], []]
+        )
+
+    def test_outbox_upload_seats_validate_host_even_without_pending_sends(self):
+        self.cli(*self.call, "outbox", "--uploads", "--seats", reject=True)
+        a, b, c = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [a, b, c])
+        read = ("--call", room, "outbox", "--uploads", "--seats")
+        self.assertEqual(self.cli(*read), dict(statuses=[]))
+        self.cli("--call", room, "send", "--to-seat", "3", "--key", "draft")
+        self.db.execute("DELETE FROM phone.legs WHERE pair=?", (a["pair"],))
+        for extra in ((), ("--pairing",)):
+            error = self.cli(*read, *extra, reject=True)
+            for value in (room, "draft", "statuses", c["number"]):
+                self.assertNotIn(value, error)
 
     def test_outbox_pairing_separates_identical_queues_without_names_or_writes(self):
         a, b = self.dialed_leg(1), self.dialed_leg(2, ready=False)
