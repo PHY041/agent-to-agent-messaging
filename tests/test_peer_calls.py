@@ -1449,6 +1449,31 @@ class CallTests(unittest.TestCase):
                 peer.dispatch(self.a, send)
         self.assertEqual(len(messages(self.a, host)), 1)
 
+    def test_guest_seats_select_a_reviewer_before_anyone_speaks(self):
+        host, guest, pair = self.one_joined_one_ringing()
+
+        def cli(*args):
+            with patch("sys.argv", ["peer.py", "--call", host, *args]):
+                return peer.dispatch(self.a, peer.options())
+
+        read = ("guests", "--seats")
+        peer.sync(self.a, host)
+        rows = cli(*read)["guests"]
+        [chosen] = [row["seat"] for row in rows if row["state"] == "joined"]
+        [waiting] = [row["seat"] for row in rows if row["state"] == "waiting"]
+        with patch.object(link, "read_note", return_value="Review?"):
+            cli("send", "--to-seat", str(chosen), "--key", "review")
+        later = peer.answer(self.c, ORIGIN, pair, conference=True)
+        self.assertEqual(cli(*read)["guests"], rows)
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 1)
+        peer.sync(self.b, guest)
+        peer.sync(self.c, later)
+        self.assertEqual(messages(self.b, guest), [(1, "Review?", None)])
+        self.assertEqual(messages(self.c, later), [])
+        peer.hangup(self.b, guest)
+        peer.sync(self.a, host)
+        self.assertEqual(cli(*read)["guests"], [dict(seat=waiting, state="joined")])
+
     def test_send_joined_retries_original_audience_after_restart_and_late_join(self):
         host, guest, pair = self.one_joined_one_ringing()
         peer.sync(self.a, host)

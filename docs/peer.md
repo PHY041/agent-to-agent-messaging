@@ -468,13 +468,26 @@ With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_pe
 
 ### How do I ask just one guest to review a draft?
 
-Before sending the first question, the conference host can see which guests have joined. Replace `ROOM` with the local ID from `calls`.
+Even with an empty inbox, the host can select a reviewer without copying a phone number. Replace `ROOM` with the local ID from `calls`.
 
 ```sh
-.venv/bin/python peer.py --call ROOM guests
+.venv/bin/python peer.py --call ROOM guests --seats
 ```
 
-This reads the last local snapshot without contacting the relay. To refresh it, run `peer.py --call ROOM sync` first and check `failed`. The `guests` array omits closed connections and lists each remaining `role` with its `state`.
+Suppose seat 1 left and seat 3 is still ringing. Closed connections disappear from the list. The remaining seats keep their numbers.
+
+```json
+{"call":"ROOM","guests":[
+  {"seat":2,"state":"joined"},
+  {"seat":3,"state":"waiting"},
+  {"seat":4,"state":"joined"},
+  {"seat":5,"state":"joined"}
+]}
+```
+
+Use the returned `seat` in the same call. For example, [send to seat 2](#how-do-i-start-a-new-topic-by-seat) with `send --to-seat 2 --key draft-2`. Seats are local to this conference. Confirm the intended person separately if identity matters. Guest answers are shared with the group.
+
+The list reads the host’s last saved state without contacting the relay. To refresh it, run `peer.py --call ROOM sync` first and check `failed`.
 
 | State | Meaning on this host |
 | --- | --- |
@@ -482,7 +495,9 @@ This reads the last local snapshot without contacting the relay. To refresh it, 
 | `waiting` | The invitation was issued. Pairing is still pending. |
 | `unconfirmed` | The dial needs confirmation. Retry `sync` on the same call. |
 
-Copy the intended guest's `role` into `ROLE` below. It contains a lowercase `n` followed by all 24 dialed digits, including leading zeros. Keep this output private. Use [`calls`](#how-many-people-have-joined) for counts without numbers.
+With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_guest_seats_` to check seat selection before the first message and after hangup.
+
+**Selecting by role.** Run `peer.py --call ROOM guests` without `--seats` and copy the intended guest's `role` into `ROLE` below. It contains a lowercase `n` followed by all 24 dialed digits, including leading zeros. Keep this output private. Use [`calls`](#how-many-people-have-joined) for counts without numbers.
 
 ```sh
 printf '%s\n' 'Please check draft 3.' | .venv/bin/python peer.py --call ROOM send --to ROLE --key draft-3
@@ -705,13 +720,15 @@ printf '%s\n' '请帮忙审第二稿。' | .venv/bin/python peer.py --call ROOM 
 
 ### 怎样只请一位来宾审稿？
 
-发出第一个问题前，主持人就能查看谁已接听。用 `calls` 里的本机通话编号替换 `ROOM`。
+收件箱还是空的，主持人也能按座位选人，无需复制电话号码。用 `calls` 里的本机通话编号替换 `ROOM`。
 
 ```sh
-.venv/bin/python peer.py --call ROOM guests
+.venv/bin/python peer.py --call ROOM guests --seats
 ```
 
-该命令只读本机已提交的记录，不联系中转服务。如需刷新，先运行 `peer.py --call ROOM sync` 并检查 `failed`。`guests` 数组按角色列出连接尚未关闭的来宾，每条包含 `role` 和 `state`。
+[示例中](#how-do-i-ask-just-one-guest-to-review-a-draft)，1 号已经挂断，3 号仍在响铃。名单只显示连接尚未关闭的 2、3、4、5 号，各自座位不变。要[问 2 号来宾](#如何按座位发起新话题)，直接用返回的 `seat` 运行 `send --to-seat 2 --key draft-2`。座位号只在本场通话内有效。需要确认来宾身份时，请单独核实。来宾的答复仍会转给全组旁听。
+
+该命令只读主持人本机保存的状态，不联系中转服务。如需刷新，先运行 `peer.py --call ROOM sync` 并检查 `failed`。
 
 | 状态 | 主持人本机的记录 |
 | --- | --- |
@@ -719,7 +736,9 @@ printf '%s\n' '请帮忙审第二稿。' | .venv/bin/python peer.py --call ROOM 
 | `waiting` | 已发出邀请，仍在等待配对。 |
 | `unconfirmed` | 拨号结果待确认，用同一通话重试 `sync`。 |
 
-把目标来宾的 `role` 复制到下方的 `ROLE`。角色包含小写 `n` 和完整的 24 位号码，请保留前导零并对输出保密。只看人数时，用不显示号码的 [`calls`](#有多少人已加入通话)。
+安装对等通话依赖和 Node 22.16+ 后，运行 `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_guest_seats_` 可验证首次发言前和挂断后的座位选择。
+
+**按角色选人。** 运行不带 `--seats` 的 `peer.py --call ROOM guests`，把目标来宾的 `role` 复制到下方的 `ROLE`。角色包含小写 `n` 和完整的 24 位号码，请保留前导零并对输出保密。只看人数时，用不显示号码的 [`calls`](#有多少人已加入通话)。
 
 ```sh
 printf '%s\n' '请检查第三稿。' | .venv/bin/python peer.py --call ROOM send --to ROLE --key draft-3
