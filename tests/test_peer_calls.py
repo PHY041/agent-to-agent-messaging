@@ -868,6 +868,37 @@ class CallTests(unittest.TestCase):
             ),
         )
 
+    def test_outbox_batch_seats_distinguish_questions_with_the_same_counts(self):
+        host, left, right = self.conference_in_poll_order()
+        first = post(self.a, host, "Review?")
+        second = post(self.a, host, "Publish?")
+        peer.sync(self.a, host)
+        for index, guest in enumerate((left, right)):
+            peer.sync(*guest)
+            post(*guest, "Yes", messages(*guest)[index][0])
+            peer.sync(*guest)
+        peer.sync(self.a, host)
+
+        selected = [second, first]
+        totals = peer.outbox(self.a, host, ids=selected)["statuses"]
+        self.assertEqual(totals[0]["counts"], totals[1]["counts"])
+
+        def row(mid, one, two):
+            return dict(
+                id=mid,
+                recipients=[dict(seat=1, stage=one), dict(seat=2, stage=two)],
+            )
+
+        self.assertEqual(
+            peer.outbox(self.a, host, ids=selected, seats=True),
+            dict(
+                statuses=[
+                    row(second, "acknowledged", "answered"),
+                    row(first, "answered", "acknowledged"),
+                ]
+            ),
+        )
+
     def test_pending_calls_separate_direct_replies_from_conference_observations(self):
         host, _, _, left, right = self.conference()
         post(self.a, host, "Ready?")

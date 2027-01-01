@@ -778,6 +778,17 @@ def _outbox_uploads(db, room, after, limit, pairing):
     return result
 
 
+def _outbox_seats(mid, recipients, roster):
+    # A closed leg still owns its seat and can have a confirmed receipt.
+    rows = [
+        dict(seat=seat, stage=recipients[role])
+        for seat, role in enumerate(roster, 1)
+        if role in recipients
+    ]
+    check(len(rows) == len(recipients))
+    return dict(id=mid, recipients=rows)
+
+
 def outbox(
     db,
     room,
@@ -796,7 +807,7 @@ def outbox(
     """Check a call, selected local sends or our replies to one incoming ID."""
     selectors = sum(x is not None for x in (mid, ids, key, reply_to))
     if seats:
-        check(not counts and (mid is not None or key is not None))
+        check(not counts and (mid is not None or ids is not None or key is not None))
     if uploads:
         check(not selectors)
         return _outbox_uploads(db, room, after, limit, pairing)
@@ -822,25 +833,18 @@ def outbox(
         recipients = by_id.setdefault(send_id, {})
         check(stage and role not in recipients)
         recipients[role] = stage
+    check(len(by_id) == (len(ids) if ids is not None else 1))
+    if seats:
+        # Resolve the fixed roster once for every send in this snapshot.
+        roster, _ = conference_roster(db, room)
+        order = ids if ids is not None else by_id
+        rows = [_outbox_seats(i, by_id[i], roster) for i in order]
+        return dict(statuses=rows) if ids is not None else rows[0]
     if ids is not None:
-        check(len(by_id) == len(ids))
         return dict(statuses=[_outbox_counts(i, by_id[i]) for i in ids])
-    check(len(by_id) == 1)
     ((send_id, recipients),) = by_id.items()
     if counts:
         return _outbox_counts(send_id, recipients)
-    if seats:
-        # A closed leg still owns its seat and can have a confirmed receipt.
-        roster, _ = conference_roster(db, room)
-        check(recipients.keys() <= set(roster))
-        return dict(
-            id=send_id,
-            recipients=[
-                dict(seat=seat, stage=recipients[role])
-                for seat, role in enumerate(roster, 1)
-                if role in recipients
-            ],
-        )
     return dict(id=send_id, recipients=recipients)
 
 
@@ -1315,7 +1319,7 @@ def options():
     display.add_argument(
         "--seats",
         action="store_true",
-        help="With --id or --key, show each recipient's stage by conference seat",
+        help="With --id, --ids or --key, show each recipient's stage by conference seat",
     )
     inspect.add_argument(
         "--pairing",
@@ -1340,7 +1344,7 @@ def options():
         type=link.selector_id,
         nargs="+",
         metavar="ID",
-        help="Count stages for 1-100 distinct local sends in request order, without roles",
+        help="Show 1-100 distinct local sends in request order, with counts by default",
     )
     selected.add_argument(
         "--reply-to",
@@ -1484,8 +1488,9 @@ def options():
         args.seats = True
     if args.command == "replies" and args.seats and args.replies_from is not None:
         parser.error("use --from-seat N instead of --from with --seats")
-    if args.command == "outbox" and args.seats and args.id is None and args.key is None:
-        parser.error("outbox --seats requires --id or --key")
+    if args.command == "outbox" and args.seats:
+        if args.id is None and args.ids is None and args.key is None:
+            parser.error("outbox --seats requires --id, --ids or --key")
     if args.command == "outbox" and not args.uploads:
         if args.pairing:
             parser.error("outbox --pairing requires --uploads")
@@ -2052,7 +2057,7 @@ def main():
             if args.seats:
                 sys.exit(
                     "Cannot verify delivery by seat. Check both local databases, "
-                    "the host conference and your send ID or key."
+                    "the host conference and your send IDs or key."
                 )
             if args.uploads:
                 sys.exit(
