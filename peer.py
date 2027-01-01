@@ -817,13 +817,13 @@ def _outbox_seats(mid, recipients, roster):
     return dict(id=mid, recipients=rows)
 
 
-def _connection_selection(db, room, connection, sender=None):
-    if connection is None and sender is None:
+def _connection_selection(db, room, connection, peer_role=None):
+    if connection is None and peer_role is None:
         return None
     check(connection in (None, "open", "closed"))
     # Hangup erases the saved state while retaining the role and its receipts.
     return {
-        role: (sender is None or role == sender)
+        role: (peer_role is None or role == peer_role)
         and (connection is None or bool(is_open) == (connection == "open"))
         for role, is_open in db.execute(
             "SELECT role, state IS NOT NULL FROM phone.legs WHERE room=?", (room,)
@@ -831,9 +831,11 @@ def _connection_selection(db, room, connection, sender=None):
     }
 
 
-def _outbox_open_questions(db, room, limit, before, seats, connection):
+def _outbox_open_questions(db, room, limit, before, seats, connection, to_seat):
     """Select by mailbox receipts, then resolve transport stages in the same snapshot."""
-    selection = _connection_selection(db, room, connection)
+    roster = conference_roster(db, room)[0] if seats else None
+    recipient = seat_role(roster, to_seat) if to_seat is not None else None
+    selection = _connection_selection(db, room, connection, recipient)
     page = link.handle(
         db,
         argparse.Namespace(
@@ -846,7 +848,6 @@ def _outbox_open_questions(db, room, limit, before, seats, connection):
         ),
     )
     ids = [row["id"] for row in page["statuses"]]
-    roster = conference_roster(db, room)[0] if seats else None
     if not ids:
         return page
     deliveries = _outbox_recipients(db, room, ids=ids)
@@ -888,6 +889,7 @@ def outbox(
     pairing=False,
     open_questions=False,
     connection=None,
+    to_seat=None,
     before=None,
     after=None,
     limit=None,
@@ -896,13 +898,18 @@ def outbox(
     selectors = sum(x is not None for x in (mid, ids, key, reply_to))
     if open_questions:
         check(not selectors and not uploads and not pairing and after is None)
+        seats = seats or to_seat is not None
         check(not (counts and seats))
         if db.in_transaction:
-            return _outbox_open_questions(db, room, limit, before, seats, connection)
+            return _outbox_open_questions(
+                db, room, limit, before, seats, connection, to_seat
+            )
         with db:
             db.execute("BEGIN")
-            return _outbox_open_questions(db, room, limit, before, seats, connection)
-    check(before is None and connection is None)
+            return _outbox_open_questions(
+                db, room, limit, before, seats, connection, to_seat
+            )
+    check(before is None and connection is None and to_seat is None)
     if uploads:
         check(not selectors and not (counts and seats))
         return _outbox_uploads(db, room, after, limit, pairing, seats)
@@ -1505,6 +1512,16 @@ def options():
             "connections before paging. Open does not imply online."
         ),
     )
+    inspect.add_argument(
+        "--to-seat",
+        type=seat_number,
+        action=SingleOption,
+        metavar="N",
+        help=(
+            "With --open-questions, show originals still awaiting a reply from "
+            "one conference seat. Implies --seats. Can combine with --connection."
+        ),
+    )
     selected = inspect.add_mutually_exclusive_group()
     selected.add_argument(
         "--open-questions",
@@ -1676,6 +1693,9 @@ def options():
         parser.error("use --from-seat N instead of --from with --seats")
     if args.command == "outbox" and args.before is not None and not args.open_questions:
         parser.error("outbox --before requires --open-questions")
+    if args.command == "outbox" and args.to_seat is not None:
+        if not args.open_questions or args.counts:
+            parser.error("outbox --to-seat requires --open-questions without --counts")
     if (
         args.command == "outbox"
         and args.connection is not None
@@ -2109,6 +2129,7 @@ def dispatch(db, args):
             pairing=getattr(args, "pairing", False),
             open_questions=getattr(args, "open_questions", False),
             connection=getattr(args, "connection", None),
+            to_seat=getattr(args, "to_seat", None),
             before=getattr(args, "before", None),
             after=getattr(args, "after", None),
             limit=getattr(args, "limit", None),
@@ -2319,7 +2340,8 @@ def main():
                 sys.exit(
                     "Cannot verify open questions. Check the profile and call. "
                     "Use a limit of 1-100 and the previous next_before from this call. "
-                    "Only conference hosts can use --seats."
+                    "Only conference hosts can use --seats or --to-seat. "
+                    "Use a seat from the original roster."
                 )
             if args.seats:
                 sys.exit(

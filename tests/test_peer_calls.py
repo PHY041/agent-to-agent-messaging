@@ -1097,6 +1097,38 @@ class CallTests(unittest.TestCase):
         self.assertEqual(outstanding("open"), dict(statuses=[]))
         self.assertEqual(outstanding("closed"), page([1], "answered"))
 
+    def test_open_questions_to_seat_keeps_original_seats_after_hangup(self):
+        host, left, right = self.conference_in_poll_order()
+        mid = post(self.a, host, "Ready?")
+        peer.sync(self.a, host)
+        peer.sync(*left)
+        peer.sync(*right)
+        peer.sync(self.a, host)
+        peer.hangup(*left)
+        peer.sync(self.a, host)
+
+        def outstanding(seat):
+            return peer.outbox(self.a, host, open_questions=True, to_seat=seat)
+
+        def page(seat, unanswered, second):
+            row = dict(
+                id=mid,
+                recipients=[
+                    dict(seat=1, stage="acknowledged"),
+                    dict(seat=2, stage=second),
+                ],
+                unanswered_seats=unanswered,
+                matching_seats=[seat],
+            )
+            return dict(statuses=[row])
+
+        self.assertEqual(outstanding(2), page(2, [1, 2], "acknowledged"))
+        post(*right, "Yes", messages(*right)[0][0])
+        peer.sync(*right)
+        peer.sync(self.a, host)
+        self.assertEqual(outstanding(2), dict(statuses=[]))
+        self.assertEqual(outstanding(1), page(1, [1], "answered"))
+
     def test_outbox_batch_seats_distinguish_questions_with_the_same_counts(self):
         host, left, right = self.conference_in_poll_order()
         first = post(self.a, host, "Review?")

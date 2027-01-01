@@ -1513,6 +1513,121 @@ class PeerRetryTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.cli(*read, *args, reject=True)
 
+    def test_open_questions_to_seat_filters_before_paging_and_lookahead(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [b, a])
+        with peer.transaction(self.db):
+            first = peer.post(self.db, room, "First")
+            second = peer.post(self.db, room, "Second")
+            for _ in range(21):
+                other = peer.post(self.db, room, "Still waiting on seat one")
+                peer.post(self.db, room, "Reviewed", other, b["role"])
+        read = (
+            "--call",
+            room,
+            "outbox",
+            "--open-questions",
+            "--to-seat",
+            "2",
+            "--limit",
+            "1",
+        )
+        page = self.cli(*read)
+        self.assertEqual(page["next_before"], second)
+        [row] = page["statuses"]
+        self.assertEqual(row["id"], second)
+        self.assertEqual(row["matching_seats"], [2])
+        self.assertEqual(row["unanswered_seats"], [1, 2])
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "Done", second, b["role"])
+            peer.post(self.db, room, "Later")
+        self.assertEqual(
+            self.cli(*read, "--before", str(second)),
+            dict(statuses=[dict(row, id=first)]),
+        )
+
+    def test_open_questions_to_seat_intersects_connection_and_original_targets(self):
+        a, b, c = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [c, b, a])
+        call = ("--call", room)
+        mid = self.cli(*call, "send", "--to-seat", "3", "1", "--key", "review")[
+            "queued"
+        ]
+        peer.disable(self.db, a)
+        read = (*call, "outbox", "--open-questions", "--to-seat")
+        row = dict(
+            id=mid,
+            recipients=[
+                dict(seat=1, stage="closed_unconfirmed"),
+                dict(seat=3, stage="queued"),
+            ],
+            unanswered_seats=[1, 3],
+        )
+        for seat, mode, opposite in ((1, "closed", "open"), (3, "open", "closed")):
+            expected = dict(statuses=[dict(row, matching_seats=[seat])])
+            self.assertEqual(self.cli(*read, str(seat)), expected)
+            self.assertEqual(
+                self.cli(*read, str(seat), "--seats", "--connection", mode), expected
+            )
+            self.assertEqual(
+                self.cli(*read, str(seat), "--connection", opposite), dict(statuses=[])
+            )
+        self.assertEqual(self.cli(*read, "2"), dict(statuses=[]))
+
+    def test_open_questions_to_seat_checks_the_original_roster_even_without_matches(
+        self,
+    ):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        read = ("outbox", "--open-questions", "--connection", "closed", "--to-seat")
+        self.assertEqual(self.cli("--call", room, *read, "2"), dict(statuses=[]))
+        self.cli(*self.call, *read, "1", reject=True)
+        self.cli("--call", room, *read, "3", reject=True)
+        self.db.execute("DELETE FROM phone.legs WHERE pair=?", (a["pair"],))
+        self.cli("--call", room, *read, "1", reject=True)
+
+    def test_open_questions_to_seat_rejects_ambiguous_selectors(self):
+        room = peer.add_call(self.db, [self.dialed_leg(1), self.dialed_leg(2)])
+        read = ("--call", room, "outbox")
+        query = ("--open-questions", "--to-seat", "1")
+        self.assertEqual(self.cli(*read, *query), dict(statuses=[]))
+        for args in (
+            ("--to-seat", "1"),
+            ("--uploads", "--to-seat", "1"),
+            ("--open-questions", "--to-seat", "01"),
+            (*query, "--to-seat", "2"),
+            (*query, "2"),
+            (*query, "--counts"),
+            (*query, "--before", "1"),
+        ):
+            with self.subTest(args=args):
+                self.cli(*read, *args, reject=True)
+
+    def test_open_questions_to_seat_reads_only_metadata_in_one_snapshot(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, room, "Private", key="peer:review")
+            peer.post(self.db, room, "Done", mid, a["role"])
+
+        def metadata_only(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ:
+                if column in ("body", "token", "box") or not self.db.in_transaction:
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.db.set_authorizer(metadata_only)
+        try:
+            page = peer.outbox(self.db, room, open_questions=True, to_seat=2)
+            self.assertFalse(self.db.in_transaction)
+        finally:
+            self.db.set_authorizer(None)
+        [row] = page["statuses"]
+        self.assertEqual(row["matching_seats"], [2])
+        self.assertEqual(row["recipients"][0], dict(seat=1, stage="answered"))
+        for value in ("Private", "review", a["number"], b["number"]):
+            self.assertNotIn(value, json.dumps(page))
+
     def test_outbox_uploads_recovers_original_and_reply_without_text_or_writes(self):
         a, b = self.dialed_leg(1), self.dialed_leg(2)
         room = peer.add_call(self.db, [a, b])
