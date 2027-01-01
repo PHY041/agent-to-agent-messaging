@@ -1334,6 +1334,93 @@ class PeerRetryTests(unittest.TestCase):
             self.cli(*self.call, op, "--key", "missing", profile=missing, reject=True)
             self.assertFalse(missing.exists())
 
+    def test_inbox_seats_preserve_mixed_messages_until_ack_or_reply(self):
+        ringing = self.dialed_leg(1, ready=False)
+        a, b = self.dialed_leg(2), self.dialed_leg(3)
+        room = peer.add_call(self.db, [b, ringing, a])
+        with peer.transaction(self.db):
+            parent = peer.post(self.db, room, "Review?")
+            answer = peer.post(self.db, room, "同意", parent, b["role"])
+            question = peer.post(self.db, room, "Next?", source=a["role"])
+        call = ("--call", room)
+        read = (*call, "inbox", "--seats")
+        first = dict(id=answer, seat=3, text="同意", reply_to=parent)
+        second = dict(id=question, seat=2, text="Next?", reply_to=None)
+        self.assertEqual(self.cli(*read), dict(room=room, messages=[first, second]))
+        self.assertEqual(peer.link.recipients(self.db, answer), {"me": "pending"})
+        self.cli(*call, "ack", str(answer))
+        self.assertEqual(self.cli(*read), dict(room=room, messages=[second]))
+        sent = self.cli(*call, "send", "--reply", str(question))
+        self.assertEqual(
+            peer.link.recipients(self.db, sent["queued"]), {a["role"]: "pending"}
+        )
+        self.assertEqual(self.cli(*read), dict(room=room, messages=[]))
+
+    def test_inbox_seats_intersect_connection_before_paging_and_reading_text(self):
+        a, b, c = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [c, b, a])
+        with peer.transaction(self.db):
+            other = peer.post(self.db, room, "Skip", source=c["role"])
+            first = peer.post(self.db, room, "One", source=b["role"])
+            last = peer.post(self.db, room, "Two", source=b["role"])
+            peer.post(self.db, room, "Tail", source=c["role"])
+            self.db.execute(
+                "UPDATE messages SET body=CAST(X'ff' AS TEXT) WHERE id=?", (other,)
+            )
+            peer.disable(self.db, a)
+        read = ("--call", room, "inbox", "--from-seat", "2", "--limit", "1")
+        row = dict(id=first, seat=2, text="One", reply_to=None)
+        page = dict(room=room, messages=[row], next_after=first)
+        self.assertEqual(self.cli(*read, "--connection", "open"), page)
+        peer.disable(self.db, b)
+        self.assertEqual(
+            self.cli(*read, "--connection", "open"), dict(room=room, messages=[])
+        )
+        closed = (*read, "--connection", "closed")
+        self.assertEqual(self.cli(*closed), page)
+        self.assertEqual(
+            self.cli(*closed, "--seats", "--after", str(first)),
+            dict(room=room, messages=[dict(row, id=last, text="Two")]),
+        )
+
+    def test_inbox_seats_require_a_valid_seat_on_a_host_conference(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        read = ("--call", room, "inbox", "--from-seat")
+        for flags in (("0",), ("3",), ("1", "--from-seat", "2"), (a["number"],)):
+            error = self.cli(*read, *flags, reject=True)
+            self.assertNotIn(a["number"], error)
+        self.cli(*self.call, "inbox", "--seats", reject=True)
+        peer.save(self.db, dict(b, side="guest"))
+        self.cli("--call", room, "inbox", "--seats", reject=True)
+
+    def test_inbox_seats_leave_a_mailbox_only_copy_usable(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "Check", source=b["role"])
+        copy = self.home / "copy"
+        copy.mkdir(mode=0o700)
+        (copy / "mail.db").write_bytes((self.home / "mail.db").read_bytes())
+        read = ("--call", room, "inbox")
+        self.cli(*read, "--seats", profile=copy, reject=True)
+        self.cli(*read, "--from-seat", "2", profile=copy, reject=True)
+        self.assertFalse((copy / "phone.db").exists())
+        self.assertEqual(
+            self.cli(*read, profile=copy)["messages"][0]["source"], b["role"]
+        )
+
+    def test_inbox_seats_reject_incomplete_roster_without_partial_results(self):
+        a, b, c = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [a, b, c])
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "Private", source=c["role"])
+            self.db.execute("DELETE FROM phone.legs WHERE pair=?", (a["pair"],))
+        for flags in (("--seats",), ("--from-seat", "2", "--connection", "open")):
+            error = self.cli("--call", room, "inbox", *flags, reject=True)
+            for value in ("Private", room, c["number"]):
+                self.assertNotIn(value, error)
+
     def test_inbox_mixes_new_questions_and_replies_without_changing_receipts(self):
         elsewhere = self.new_call()
         with peer.transaction(self.db):

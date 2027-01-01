@@ -1330,18 +1330,6 @@ def options():
         help="Only this recipient from the local send receipt",
     )
     replies.add_argument(
-        "--seats",
-        action="store_true",
-        help="Show conference seat numbers instead of routing roles. Text is unchanged.",
-    )
-    replies.add_argument(
-        "--from-seat",
-        type=seat_number,
-        action=SingleOption,
-        metavar="N",
-        help="Read only this guest's answers by conference seat. Implies --seats.",
-    )
-    replies.add_argument(
         "--pending",
         action="store_true",
         help="Skip replies you acknowledged or answered",
@@ -1376,6 +1364,19 @@ def options():
         ),
     )
     ack.add_argument("ids", metavar="ID", type=int, nargs="+")
+    for page in (inbox, replies):
+        page.add_argument(
+            "--seats",
+            action="store_true",
+            help="Show conference seat numbers instead of routing roles. Text is unchanged.",
+        )
+        page.add_argument(
+            "--from-seat",
+            type=seat_number,
+            action=SingleOption,
+            metavar="N",
+            help="Read only messages from this conference seat. Implies --seats.",
+        )
     for page in (inbox, replies, inspect):
         number = link.selector_id if page is inspect else int
         page.add_argument(
@@ -1437,7 +1438,7 @@ def options():
         parser.error("omit --call for calls --pending or use --call ROOM inbox")
     if args.command == "calls" and args.uploads and args.call:
         parser.error("omit --call for calls --uploads or use --call ROOM outbox")
-    if args.command == "replies" and args.from_seat is not None:
+    if args.command in ("inbox", "replies") and args.from_seat is not None:
         args.seats = True
     if args.command == "replies" and args.seats and args.replies_from is not None:
         parser.error("use --from-seat N instead of --from with --seats")
@@ -1520,30 +1521,48 @@ def guest_list(db, room):
     return dict(call=room, guests=rows)
 
 
-def seat_replies(db, page, seats):
+def seat_selection(db, room, args):
+    """Resolve a seat before the mailbox applies its filters and page limit."""
+    sender = getattr(args, "replies_from", None)
+    seat = getattr(args, "from_seat", None)
+    if not getattr(args, "seats", False) and seat is None:
+        return None, sender
+    check(sender is None)
+    seats, _ = conference_roster(db, room)
+    if seat is not None:
+        check(type(seat) is int and 1 <= seat <= len(seats))
+        sender = seats[seat - 1]
+    return seats, sender
+
+
+def seat_messages(page, seats):
     """Preserve the mailbox cursor and message IDs, omitting routing roles."""
-    if not page["messages"]:
-        return page
-    parent = page["messages"][0]["reply_to"]
-    recipients = link.recipients(db, parent)
-    answers = []
+    messages = []
     for message in page["messages"]:
         source = message["source"]
-        check(
-            source in seats
-            and recipients.get(source) == "answered"
-            and message["to"] == ["me"]
-            and message["reply_to"] == parent
-        )
-        answers.append(
+        check(source in seats and message["to"] == ["me"])
+        messages.append(
             dict(
                 id=message["id"],
                 seat=seats.index(source) + 1,
                 text=message["text"],
-                reply_to=parent,
+                reply_to=message["reply_to"],
             )
         )
-    return dict(page, messages=answers)
+    return dict(page, messages=messages)
+
+
+def seat_replies(db, page, seats):
+    # Unlike the pending inbox, replies may include already handled messages.
+    if page["messages"]:
+        parent = page["messages"][0]["reply_to"]
+        recipients = link.recipients(db, parent)
+        for message in page["messages"]:
+            check(
+                message["reply_to"] == parent
+                and recipients.get(message["source"]) == "answered"
+            )
+    return seat_messages(page, seats)
 
 
 def joined_targets(db, room, key):
@@ -1781,20 +1800,22 @@ def dispatch(db, args):
         )
     if op == "inbox":
         check(args.call)
+        seats, sender = seat_selection(db, room, args)
         connection = getattr(args, "connection", None)
         selection = None
-        if connection is not None:
-            check(connection in ("open", "closed"))
+        if connection is not None or sender is not None:
+            check(connection in (None, "open", "closed"))
             # A closed link keeps its role, but its saved state is erased.
-            # Only the presence of that state matters here.
+            # Apply both filters to candidates and lookahead before reading text.
             selection = {
-                role: bool(is_open) == (connection == "open")
+                role: (sender is None or role == sender)
+                and (connection is None or bool(is_open) == (connection == "open"))
                 for role, is_open in db.execute(
                     "SELECT role, state IS NOT NULL FROM phone.legs WHERE room=?",
                     (room,),
                 )
             }
-        return link.handle(
+        page = link.handle(
             db,
             argparse.Namespace(
                 action="pending-inbox",
@@ -1805,17 +1826,10 @@ def dispatch(db, args):
                 limit=args.limit,
             ),
         )
+        return seat_messages(page, seats) if seats is not None else page
     if op == "replies":
         check(args.call and (args.parent is None) != (args.key is None))
-        sender = args.replies_from
-        seat = getattr(args, "from_seat", None)
-        seats = None
-        if getattr(args, "seats", False) or seat is not None:
-            check(sender is None)
-            seats, _ = conference_roster(db, room)
-            if seat is not None:
-                check(type(seat) is int and 1 <= seat <= len(seats))
-                sender = seats[seat - 1]
+        seats, sender = seat_selection(db, room, args)
         page = link.handle(
             db,
             argparse.Namespace(
@@ -1919,7 +1933,7 @@ def main():
         read_phone = (
             args.command in ("outbox", "calls", "history", "guests")
             or (args.command == "inbox" and args.connection is not None)
-            or (args.command == "replies" and args.seats)
+            or (args.command in ("inbox", "replies") and args.seats)
         )
         if read_phone or args.command in ("lookup", "inbox", "replies"):
             check_home(args.home)
@@ -1989,6 +2003,11 @@ def main():
                 "Use an incoming ID for --reply-to or your own send for --id or --key."
             )
         if args.command == "inbox":
+            if args.seats:
+                sys.exit(
+                    "Cannot verify inbox seats. Check both local databases, "
+                    "the host conference, seat and page options."
+                )
             if args.connection is not None:
                 sys.exit(
                     "Cannot filter the inbox. Check the call, page options and "
