@@ -1363,6 +1363,27 @@ def options():
     lookup = subs.add_parser(
         "lookup", allow_abbrev=False, help="Read a local send receipt"
     )
+    original = subs.add_parser(
+        "sent-question",
+        allow_abbrev=False,
+        help="Read the text of selected originals you sent",
+        description=(
+            "Use --call ROOM with your local send IDs from outbox --open-questions "
+            "or a saved receipt. Prints the original text without syncing or changing receipts."
+        ),
+    )
+    originals = original.add_mutually_exclusive_group(required=True)
+    originals.add_argument(
+        "--id", action=SingleOption, type=link.selector_id, help="One local original ID"
+    )
+    originals.add_argument(
+        "--ids",
+        action=SingleOption,
+        type=link.selector_id,
+        nargs="+",
+        metavar="ID",
+        help=f"Read 1-{link.SENT_QUESTION_LIMIT} distinct originals in request order",
+    )
     inspect = subs.add_parser(
         "outbox", allow_abbrev=False, help="Check local delivery stages for one call"
     )
@@ -1540,7 +1561,7 @@ def options():
     if args.home is None:
         args.home = Path.home() / ".agent-mail" / "peer"
     needs_call = (
-        args.command in ("inbox", "replies", "outbox", "ack", "guests")
+        args.command in ("inbox", "replies", "sent-question", "outbox", "ack", "guests")
         or getattr(args, "key", None) is not None
         or getattr(args, "to", None) is not None
         or getattr(args, "to_seat", None) is not None
@@ -1985,6 +2006,14 @@ def dispatch(db, args):
             ),
         )
         return seat_replies(db, page, seats) if seats is not None else page
+    if op == "sent-question":
+        check(args.call)
+        return link.handle(
+            db,
+            argparse.Namespace(
+                action=op, room=room, role="me", id=args.id, ids=args.ids
+            ),
+        )
     if op == "lookup":
         return link.handle(
             db,
@@ -2081,7 +2110,12 @@ def main():
             or (args.command == "inbox" and args.connection is not None)
             or (args.command in ("inbox", "replies") and args.seats)
         )
-        if read_phone or args.command in ("lookup", "inbox", "replies"):
+        if read_phone or args.command in (
+            "lookup",
+            "inbox",
+            "replies",
+            "sent-question",
+        ):
             check_home(args.home)
             database = link.read_snapshot(args.home / "mail.db")
         elif args.command == "ack":
@@ -2180,6 +2214,11 @@ def main():
             sys.exit(
                 "Cannot read replies. Check the profile, call, original key or ID, "
                 "recipient and page options."
+            )
+        if args.command == "sent-question":
+            sys.exit(
+                "Cannot read the selected originals. Check the profile and call. "
+                f"Use 1-{link.SENT_QUESTION_LIMIT} distinct local IDs of originals you sent."
             )
         if args.command == "lookup":
             sys.exit(

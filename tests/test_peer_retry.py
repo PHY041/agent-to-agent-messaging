@@ -1758,6 +1758,95 @@ class PeerRetryTests(unittest.TestCase):
         self.assertEqual(peer.link.recipients(self.db, last), {"me": "pending"})
         self.assertEqual(peer.legs(self.db, self.room), [])
 
+    def test_peer_sent_question_reopens_an_outbox_id_without_changing_receipts(self):
+        text = "请审第二稿？"
+        mid = self.cli(*self.call, "send", "--key", "review", text=text)["queued"]
+        [row] = self.cli(*self.call, "outbox", "--open-questions")["statuses"]
+        self.assertEqual(row["id"], mid)
+        with peer.transaction(self.db):
+            answer = peer.post(self.db, self.room, "Ready", mid, "friend")
+            newer = peer.post(self.db, self.room, "Another draft")
+        self.assertEqual(
+            self.cli(*self.call, "outbox", "--open-questions")["statuses"][0]["id"],
+            newer,
+        )
+        stores = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [path.read_bytes() for path in stores]
+        read = (*self.call, "sent-question", "--id", str(row["id"]))
+        self.assertEqual(self.cli(*read), dict(id=mid, text=text))
+        self.assertEqual(peer.link.recipients(self.db, answer), {"me": "pending"})
+        self.assertEqual([path.read_bytes() for path in stores], before)
+
+    def test_peer_sent_question_reads_only_committed_mailbox_data(self):
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "Saved")
+        read = (*self.call, "sent-question", "--id", str(mid))
+        with peer.transaction(self.db):
+            self.db.execute("UPDATE messages SET body='Changed' WHERE id=?", (mid,))
+            self.assertEqual(self.cli(*read), dict(id=mid, text="Saved"))
+        copy = self.home / "copy"
+        self.cli(*read, profile=copy, reject=True)
+        self.assertFalse(copy.exists())
+        copy.mkdir(mode=0o700)
+        raw = (self.home / "mail.db").read_bytes()
+        (copy / "mail.db").write_bytes(raw)
+        self.assertEqual(self.cli(*read, profile=copy), dict(id=mid, text="Changed"))
+        self.assertEqual((copy / "mail.db").read_bytes(), raw)
+        self.assertFalse((copy / "phone.db").exists())
+
+    def test_peer_sent_question_reads_up_to_twenty_in_request_order(self):
+        with peer.transaction(self.db):
+            rows = [
+                dict(id=peer.post(self.db, self.room, str(i)), text=str(i))
+                for i in range(21)
+            ]
+        read = (*self.call, "sent-question", "--ids")
+        ids = [str(r["id"]) for r in reversed(rows)]
+        self.assertEqual(self.cli(*read, *ids[:20]), dict(messages=rows[:0:-1]))
+        self.assertEqual(self.cli(*read, ids[0]), dict(messages=rows[-1:]))
+        self.cli(*read, *ids, reject=True)
+
+    def test_peer_sent_question_requires_one_exact_selector_and_call(self):
+        mid = str(self.cli("send", text="Private")["queued"])
+        read = ("sent-question", "--id", mid)
+        self.assertEqual(self.cli(*self.call, *read), dict(id=int(mid), text="Private"))
+        self.cli(*read, reject=True)
+        for flags in (
+            (),
+            ("--ids",),
+            ("--ids", mid, mid),
+            ("--id", mid, "--ids", mid),
+            ("--id", mid, "--id", mid),
+            ("--ids", mid, "--ids", mid),
+            ("--i", mid),
+            *(("--id", value) for value in ("0", "-1", "999", str(2**63), "Private")),
+        ):
+            with self.subTest(flags=flags):
+                self.cli(
+                    *self.call, "sent-question", *flags, text="Private", reject=True
+                )
+
+    def test_peer_sent_question_withholds_all_text_on_one_invalid_selection(self):
+        elsewhere = self.new_call()
+        with peer.transaction(self.db):
+            original = peer.post(self.db, self.room, "Private")
+            incoming = peer.post(self.db, self.room, "Question", source="friend")
+            reply = peer.post(self.db, self.room, "Answer", incoming)
+            other = peer.post(self.db, elsewhere, "Other")
+            broken = peer.post(self.db, self.room, "Bad")
+            self.db.execute(
+                "UPDATE messages SET body=CAST(x'80' AS TEXT) WHERE id=?", (broken,)
+            )
+        read = (*self.call, "sent-question", "--ids", str(original))
+        self.assertEqual(
+            self.cli(*read), dict(messages=[dict(id=original, text="Private")])
+        )
+        for invalid in (incoming, reply, other, broken):
+            with self.subTest(invalid=invalid):
+                error = self.cli(*read, str(invalid), text="Private", reject=True)
+                for value in ("Question", "Answer", "Other", self.room):
+                    self.assertNotIn(value, error)
+
     def test_default_page_and_cursor_work_with_only_a_mailbox_snapshot(self):
         parent = self.cli(*self.call, "send", "--key", "review")["queued"]
         with peer.transaction(self.db):
