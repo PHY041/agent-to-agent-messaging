@@ -774,7 +774,7 @@ class PeerRetryTests(unittest.TestCase):
             dict(id=rid, recipients=[dict(seat=2, stage="queued")]),
         )
 
-    def test_outbox_seats_require_a_single_send_and_a_host_conference(self):
+    def test_outbox_seats_require_selected_sends_and_a_host_conference(self):
         room = peer.add_call(self.db, [self.dialed_leg(1), self.dialed_leg(2)])
         key = ("--key", "review")
         mid = str(self.cli("--call", room, "send", *key)["queued"])
@@ -784,7 +784,7 @@ class PeerRetryTests(unittest.TestCase):
         for flags in (
             (),
             ("--uploads",),
-            ("--ids", mid),
+            ("--ids", mid, "--counts"),
             ("--reply-to", mid),
             (*key, "--counts"),
             (*key, "--pairing"),
@@ -872,6 +872,71 @@ class PeerRetryTests(unittest.TestCase):
         ):
             with self.subTest(args=args):
                 self.cli(*self.call, *read, *args, reject=True)
+
+    def test_outbox_batch_seats_match_original_and_reply_after_hangup(self):
+        a, b, c = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [c, a, b])
+        call = ("--call", room)
+        first = self.cli(*call, "send", "--to-seat", "3", "2", "--key", "draft")[
+            "queued"
+        ]
+        with peer.transaction(self.db):
+            incoming = peer.post(self.db, room, "Which draft?", first, c["role"])
+            reply = peer.post(self.db, room, "Second", incoming)
+            for leg in (a, b, c):
+                peer.disable(self.db, leg)
+            self.db.execute("UPDATE messages SET body=CAST(X'ff' AS TEXT)")
+        stores = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [p.read_bytes() for p in stores]
+        read = (*call, "outbox", "--seats")
+        rows = [self.cli(*read, "--id", str(i)) for i in (reply, first)]
+        self.assertEqual(
+            rows[0]["recipients"], [dict(seat=3, stage="closed_unconfirmed")]
+        )
+        self.assertEqual(
+            rows[1]["recipients"],
+            [dict(seat=2, stage="closed_unconfirmed"), dict(seat=3, stage="answered")],
+        )
+        self.assertEqual(
+            self.cli(*read, "--ids", str(reply), str(first)), dict(statuses=rows)
+        )
+        self.assertEqual(self.cli(*read, "--ids", str(first)), dict(statuses=rows[1:]))
+        self.assertEqual([p.read_bytes() for p in stores], before)
+
+    def test_outbox_batch_seats_use_one_roster_for_one_hundred_sends(self):
+        room = peer.add_call(self.db, [self.dialed_leg(1), self.dialed_leg(2)])
+        with peer.transaction(self.db):
+            ids = [peer.post(self.db, room, "Review?") for _ in range(101)]
+        selected = ids[:100][::-1]
+        with patch.object(
+            peer, "conference_roster", wraps=peer.conference_roster
+        ) as roster:
+            result = peer.outbox(self.db, room, ids=selected, seats=True)
+        roster.assert_called_once_with(self.db, room)
+        self.assertEqual([row["id"] for row in result["statuses"]], selected)
+        read = ("--call", room, "outbox", "--ids")
+        self.assertEqual(self.cli(*read, *map(str, selected), "--seats"), result)
+        self.cli(*read, *map(str, ids), "--seats", reject=True)
+
+    def test_outbox_batch_seats_withhold_every_row_on_one_invalid_selection(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            first = peer.post(self.db, room, "Private")
+            incoming = peer.post(self.db, room, "Question", source=a["role"])
+            foreign = peer.post(self.db, self.room, "Other")
+            broken = peer.post(self.db, room, "Another")
+            self.db.execute(
+                "INSERT INTO phone.wire VALUES(?,?,?,NULL,'in',1)",
+                (b["pair"], peer.wire.new_id(), broken),
+            )
+        read = ("--call", room, "outbox", "--seats", "--ids", str(first))
+        for invalid in (first, incoming, foreign, broken, 999):
+            with self.subTest(invalid=invalid):
+                error = self.cli(*read, str(invalid), reject=True)
+                for value in ("Private", "statuses", a["number"], b["number"]):
+                    self.assertNotIn(value, error)
+        self.cli(*self.call, "outbox", "--seats", "--ids", str(foreign), reject=True)
 
     def test_outbox_batch_preserves_order_and_counts_local_replies(self):
         a, b = self.dialed_leg(1), self.dialed_leg(2)

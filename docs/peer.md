@@ -213,7 +213,7 @@ Totals cover your sends in this call, counted once per recipient. One broadcast 
 
 ### Which seats have received my question?
 
-The conference host can check one send by its original key or local ID. Use either command with the same profile and call.
+The conference host can check one send by its original key or local ID, or [check several sends together](#which-messages-are-still-queued-on-my-computer). For one send, use either command with the same profile and call.
 
 ```sh
 .venv/bin/python peer.py --call ROOM outbox --key review-3 --seats
@@ -309,8 +309,23 @@ Read `statuses` in the order you asked for. In this example, both copies of ques
 
 Continue syncing the existing call. A missing receipt alone is no reason to resend.
 
+**Who answered each question?** Later, both questions might have one answer and one receipt. The conference host can check the original recipients of both questions in one local snapshot.
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --ids 8 3 --seats
+```
+
+```json
+{"statuses":[
+  {"id":8,"recipients":[{"seat":2,"stage":"acknowledged"},{"seat":4,"stage":"answered"}]},
+  {"id":3,"recipients":[{"seat":2,"stage":"answered"},{"seat":4,"stage":"acknowledged"}]}
+]}
+```
+
+Seat 4 answered question 8 and seat 2 answered question 3. A receipt alone does not establish that the guest read the question. The order of sends follows the request. Within each send, [seat numbers stay fixed](#which-seats-have-received-my-question) after hangup.
+
 - Supply `--ids` once with 1–100 distinct local send IDs, including replies you sent. Omit `--id`, `--key` and `--reply-to`. Even one ID returns a list under `statuses`.
-- Each row has the same six counts as `--id ID --counts`. With `--ids`, counts are automatic. The result omits names, numbers, keys and message text.
+- By default each row has the same six counts as `--id ID --counts`. With `--seats`, each row matches `--id ID --seats`. Pick one view. Both omit names, phone numbers, keys and message text.
 - One read checks both local databases without contacting the relay. An incoming ID, a send from another call or an unknown delivery stage fails the whole selection. Check the IDs and profile before retrying the read.
 
 To reproduce locally with the peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_batch_`. The tests use temporary profiles and a relay over standard input and output.
@@ -793,7 +808,7 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 
 ### 如何按座位查投递进度？
 
-主持人用发信时的重试键或本机发信编号查一条消息。在原配置和同一场通话里任选一条命令。
+主持人可以用重试键或本机发信编号查一条消息，也可以[一次查多条发信](#哪些发信还在本机排队)。查一条时，在原配置和同一场通话里任选一条命令。
 
 ```sh
 .venv/bin/python peer.py --call ROOM outbox --key review-3 --seats
@@ -851,7 +866,17 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 
 返回的 `statuses` 先列 8 再列 3，每条包含编号、收件人总数和六个投递阶段的计数。比如 8 的 `counts.queued` 为 2，表示有两份仍在本机。3 的 `counts.awaiting_receipt` 为 2，表示两份已上传，正在等回执。继续同步现有通话即可，缺回执时不要直接重发。
 
-一次可选 1 至 100 个不同的本机发信编号，包括自己发出的回复。只写一次 `--ids`，不要混用 `--id`、`--key` 或 `--reply-to`。默认只给计数，不显示角色、号码、重试键或正文。查询只读本机两个数据库，不连接中转。混入来信、其他通话的发信、缺失的编号或无法核实的投递阶段时，整批都不返回结果。
+**两题都只有一位来宾回答，分别是谁？** 主持人可以一次查到每个问题的收件座位和投递状态。
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --ids 8 3 --seats
+```
+
+[示例中](#which-messages-are-still-queued-on-my-computer)，4 号回答了问题 8，2 号回答了问题 3。另一位都只确认收件，不能据此判断已读。发信按请求顺序排列，收件人按[固定座位号](#如何按座位查投递进度)排序，挂断后仍保留原座位。
+
+一次可选 1 至 100 个不同的本机发信编号，包括自己发出的回复。只写一次 `--ids`，不要混用 `--id`、`--key` 或 `--reply-to`。默认只给计数，查看座位时省略 `--counts`。两种结果都不显示角色、电话号码、重试键或正文。查询只读本机两个数据库的同一份快照，不连接中转。混入来信、其他通话的发信、缺失的编号或无法核实的投递阶段时，整批都不返回结果。
+
+安装对等通话依赖和 Node 22.16+ 后，运行 `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_batch_seats_` 可复现这个场景。
 
 ### 哪些通话还有发信待上传或待确认？
 
