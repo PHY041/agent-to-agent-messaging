@@ -1019,7 +1019,7 @@ def recipient_counts(row):
     return dict(id=row["id"], total=len(row["recipients"]), counts=counts)
 
 
-def open_questions(db, room, role, roles, limit, before):
+def open_questions(db, room, role, roles, limit, before, *, recipient_selection=None):
     """Page sent originals with outstanding recipients, in one read snapshot."""
     _check_page(0, limit)
     limit = 20 if limit is None else limit
@@ -1037,14 +1037,24 @@ def open_questions(db, room, role, roles, limit, before):
         )
         ceiling = before - 1
 
-    # Page by original ID. Keep missing or malformed deliveries in the
-    # selection so validation can reject them instead of declaring completion.
+    # Filter the page and lookahead by unanswered recipients, keeping the
+    # complete delivery list for receipt checks on each selected original.
+    peers = roles - {role}
+    excluded = ()
+    target_filter = ""
+    if recipient_selection is not None:
+        require(recipient_selection.keys() == peers, "Incomplete recipient selection")
+        excluded = tuple(p for p in peers if not recipient_selection[p])
+        if excluded:
+            # Unknown or missing recipients must still reach validation.
+            marks = ",".join("?" for _ in excluded)
+            target_filter = f"AND (d.role IS NULL OR d.role NOT IN ({marks}))"
     rows = db.execute(
-        """SELECT m.id FROM messages m LEFT JOIN deliveries d ON d.message=m.id
+        f"""SELECT m.id FROM messages m LEFT JOIN deliveries d ON d.message=m.id
            WHERE m.room=? AND m.source=? AND m.reply_to IS NULL AND m.id<=?
-           GROUP BY m.id HAVING max(d.status IS NOT 'answered')
+           GROUP BY m.id HAVING max(d.status IS NOT 'answered' {target_filter})
            ORDER BY m.id DESC LIMIT ?""",
-        (room, role, ceiling, limit + 1),
+        (room, role, ceiling, *excluded, limit + 1),
     ).fetchall()
     if not rows:
         return dict(statuses=[])
@@ -1059,7 +1069,6 @@ def open_questions(db, room, role, roles, limit, before):
     ):
         require(first > parent, "Invalid reply order")
         answered.add((parent, author))
-    peers = roles - {role}
     expected = set()
     for row in receipts:
         targets = row["recipients"]
@@ -1645,7 +1654,15 @@ def handle(db, args):
     if action == "sent-replies":
         return sent_replies(db, room, args.role, roles, args.limit, args.before)
     if action == "open-questions":
-        return open_questions(db, room, args.role, roles, args.limit, args.before)
+        return open_questions(
+            db,
+            room,
+            args.role,
+            roles,
+            args.limit,
+            args.before,
+            recipient_selection=getattr(args, "recipient_selection", None),
+        )
     if action == "sent-question":
         return _read_sent_questions(
             db, room, args.role, getattr(args, "id", None), getattr(args, "ids", None)

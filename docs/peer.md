@@ -249,7 +249,19 @@ Use `--before 12` for older questions, even if question 12 has since closed. Sto
 
 Omit `--seats` for [delivery counts](#did-my-message-leave-this-computer) in any call. Like [MCP status](adapters.md#which-of-my-questions-still-need-answers), this reads local receipts without displaying text, keys or numbers. Sync separately for new answers. The query sends no reminders.
 
-With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_open_questions_`.
+**After a guest hangs up**, skip questions waiting only on that guest. For example, if seat 1 left and question 2 is the only one still waiting on seat 2, this returns it on the first page.
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --open-questions --connection open --seats
+```
+
+```json
+{"statuses":[{"id":2,"recipients":[{"seat":2,"stage":"acknowledged"}],"unanswered_seats":[2],"matching_seats":[2]}]}
+```
+
+The filter runs before pagination. `open` includes saved connections that may still be ringing or offline. Use `closed` for guests who hung up. A question can appear in both views. Each shows every original recipient's stage. `matching_seats` lists just the unanswered seats matching the filter. Without `--seats`, `matching_unanswered` gives their count. Restart from the first page when switching filters.
+
+With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k open_questions_`.
 
 ### What did I ask in this call?
 
@@ -931,6 +943,14 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 示例返回的 `next_before` 是 12，加上 `--before 12` 就能查更早的原信。即使问题 12 已收齐答复，也能接着查。没有 `next_before` 时结束。省略 `--before` 刷新列表。默认从最新的原信开始，每页 20 条，可设为 1 至 100 条。
 
 省略 `--seats` 可在任意通话中查看各投递阶段的人数。查询只读本机记录，不显示正文、号码和重试键，也不会催发回复。要收取新答复，请另行同步。
+
+**有来宾挂断后**，可以先跳过只等他们回答的问题。例如，1 号已挂断，只有问题 2 还在等 2 号。用下面的命令，第一页就能找到它。
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --open-questions --connection open --seats
+```
+
+筛选在分页前生效。`open` 表示本机还保留连接，对方可能尚未接听或暂时离线。`closed` 用于查看已挂断的来宾。同一题可能出现在两组结果中，两边都保留所有原收件人的投递状态。`matching_seats` 只列出符合筛选条件的未答座位，省略 `--seats` 则用 `matching_unanswered` 显示相应人数。切换条件后从第一页重新查。
 
 ### 我在这场通话里问了什么？
 
