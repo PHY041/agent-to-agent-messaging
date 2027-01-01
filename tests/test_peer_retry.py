@@ -2471,6 +2471,113 @@ class PeerRetryTests(unittest.TestCase):
             expected = peer.link.recipients(self.db, row["id"])
             self.assertEqual(list(row["delivery"].items()), list(expected.items()))
 
+    def test_calls_open_questions_reorder_after_an_answer_is_committed(self):
+        other = self.new_call()
+        with peer.transaction(self.db):
+            first = peer.post(self.db, self.room, "First")
+            second = peer.post(self.db, other, "Second")
+            last = peer.post(self.db, self.room, "Last")
+        read = ("calls", "--open-questions")
+        a = dict(
+            call=self.room, open_questions=2, oldest_id=first, unanswered=2, to_closed=0
+        )
+        b = dict(
+            call=other, open_questions=1, oldest_id=second, unanswered=1, to_closed=0
+        )
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "Done", first, "friend")
+            self.assertEqual(self.cli(*read), [a, b])
+        self.assertEqual(
+            self.cli(*read),
+            [b, dict(a, open_questions=1, oldest_id=last, unanswered=1)],
+        )
+        self.assertEqual(
+            self.cli(*self.call, "sent-question", "--id", str(last)),
+            dict(id=last, text="Last"),
+        )
+
+    def test_calls_open_questions_count_only_original_targets_including_closed(self):
+        a, b, c = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [a, b, c])
+        call = ("--call", room)
+        mid = self.cli(*call, "send", "--to-seat", "2", "--key", "review")["queued"]
+        with peer.transaction(self.db):
+            other = peer.post(self.db, room, "All")
+            peer.post(self.db, room, "Ready", other, c["role"])
+            incoming = peer.post(self.db, room, "Which?", source=a["role"])
+            peer.post(self.db, room, "First", incoming)
+            peer.disable(self.db, b)
+        stores = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [path.read_bytes() for path in stores]
+        read = ("calls", "--open-questions")
+        row = dict(
+            call=room, open_questions=2, oldest_id=mid, unanswered=3, to_closed=2
+        )
+        self.assertEqual(self.cli(*read), [row])
+        self.assertEqual([path.read_bytes() for path in stores], before)
+        for leg in (a, c):
+            peer.disable(self.db, leg)
+        self.assertEqual(self.cli(*read), [dict(row, to_closed=3)])
+
+    def test_calls_open_questions_count_all_pages_without_text_or_keys(self):
+        room = peer.add_call(self.db, [self.dialed_leg(1), self.dialed_leg(2)])
+        with peer.transaction(self.db):
+            ids = [peer.post(self.db, room, str(i)) for i in range(105)]
+        self.assertEqual(
+            self.read_counts_without_message_text(peer.open_question_calls),
+            [
+                dict(
+                    call=room,
+                    open_questions=105,
+                    oldest_id=ids[0],
+                    unanswered=210,
+                    to_closed=0,
+                )
+            ],
+        )
+
+    def test_calls_open_questions_withhold_every_call_on_invalid_receipts(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "Private")
+            mid = peer.post(self.db, room, "Draft")
+            peer.post(self.db, room, "Done", mid, a["role"])
+        read = ("calls", "--open-questions")
+        self.assertEqual(len(self.cli(*read)), 2)
+        for sql, params in (
+            ("UPDATE deliveries SET status='answered' WHERE message=?", (mid,)),
+            ("UPDATE deliveries SET status='pending' WHERE message=?", (mid,)),
+            ("DELETE FROM deliveries WHERE message=? AND role=?", (mid, a["role"])),
+            ("DELETE FROM phone.legs WHERE pair=?", (b["pair"],)),
+        ):
+            with self.subTest(sql=sql):
+                self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    self.db.execute(sql, params)
+                    with self.assertRaises(ValueError):
+                        peer.open_question_calls(self.db)
+                finally:
+                    self.db.rollback()
+        self.db.execute("DELETE FROM deliveries WHERE message=?", (mid,))
+        error = self.cli(*read, reject=True)
+        for value in ("Private", "Draft", self.room, room, a["number"], b["number"]):
+            self.assertNotIn(value, error)
+
+    def test_calls_open_questions_require_profile_scope_without_creating_files(self):
+        read = ("calls", "--open-questions")
+        self.cli(*self.call, *read, reject=True)
+        self.cli(*read, "--pending", reject=True)
+        self.cli(*read, "--uploads", reject=True)
+        self.cli("calls", "--open", reject=True)
+        home = self.home / "missing"
+        self.assertEqual(self.cli(*read, profile=home), [])
+        self.assertFalse(home.exists())
+        home.mkdir(mode=0o700)
+        (home / "mail.db").write_bytes((self.home / "mail.db").read_bytes())
+        self.cli(*read, profile=home, reject=True)
+        self.assertFalse((home / "phone.db").exists())
+
     def test_calls_uploads_orders_by_oldest_remaining_send_across_calls(self):
         a, b, c = (
             self.dialed_leg(1),
