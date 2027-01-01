@@ -231,6 +231,24 @@ Omit `--seats` for [delivery counts](#did-my-message-leave-this-computer) in any
 
 With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_open_questions_`.
 
+### What did I ask in this call?
+
+Suppose the [open questions list](#which-questions-are-still-waiting-for-answers) shows seat 2 has yet to answer question 12. To pick up the review after a restart, use that local ID in the same profile and call.
+
+```sh
+.venv/bin/python peer.py --call ROOM sent-question --id 12
+```
+
+```json
+{"id":12,"text":"Which draft should we ship?"}
+```
+
+Read [the answers](#how-do-i-read-answers-without-printing-guest-numbers) separately with `peer.py --call ROOM replies --parent 12`. A host can add `--seats`. If you need several originals, `sent-question --ids 12 8` returns a `messages` list in the requested order. Use 1–20 distinct IDs. An incoming message, a reply or an ID from another call fails the entire selection without printing any text.
+
+This reads your saved originals from `mail.db`, even after everyone replies or hangs up. It works offline and leaves receipts unchanged. Only the selected IDs and text appear. The text itself may contain private information. [MCP clients](adapters.md#how-do-i-reopen-one-question-i-sent) still need explicit read access to sent text.
+
+With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_peer_sent_question_`.
+
 ### Which seats have received my question?
 
 The conference host can check one send by its original key or local ID, or [check several sends together](#which-messages-are-still-queued-on-my-computer). For one send, use either command with the same profile and call.
@@ -858,6 +876,22 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 示例返回的 `next_before` 是 12，加上 `--before 12` 就能查更早的原信。即使问题 12 已收齐答复，也能接着查。没有 `next_before` 时结束。省略 `--before` 刷新列表。默认从最新的原信开始，每页 20 条，可设为 1 至 100 条。
 
 省略 `--seats` 可在任意通话中查看各投递阶段的人数。查询只读本机记录，不显示正文、号码和重试键，也不会催发回复。要收取新答复，请另行同步。
+
+### 我在这场通话里问了什么？
+
+重启后，[待答列表](#哪些问题还没收齐答复)显示问题 12 还在等 2 号回答。沿用原来的配置和通话编号，就能只看这条原信。
+
+```sh
+.venv/bin/python peer.py --call ROOM sent-question --id 12
+```
+
+```json
+{"id":12,"text":"我们该发布哪一稿？"}
+```
+
+用 `peer.py --call ROOM replies --parent 12` 另查答复，主持人可以加 `--seats` [按座位查收](#如何按座位查收答复)。一次读多条原信用 `sent-question --ids 12 8`，结果中的 `messages` 按指定顺序排列。可选 1 至 20 个不同的本机编号。只要混入来信、回复或其他通话的编号，整批都不输出正文。
+
+即使答复已收齐或通话已挂断，也能从本机 `mail.db` 读取自己发送的原信。查询不联网，不改变回执，只输出选中的编号和原文。正文可能包含私人信息，请妥善保管。
 
 ### 如何按座位查投递进度？
 

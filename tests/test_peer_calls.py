@@ -898,6 +898,29 @@ class CallTests(unittest.TestCase):
             ),
         )
 
+    def test_peer_sent_question_excludes_replies_and_observations_after_hangup(self):
+        host, other, (db, room) = self.conference_in_poll_order()
+        post(*other, "Another guest's note")
+        peer.sync(*other)
+        mid = post(db, room, "Which draft?")
+        peer.sync(db, room)
+        peer.sync(self.a, host)
+        [parent] = [
+            i for i, text, _ in messages(self.a, host) if text == "Which draft?"
+        ]
+        for answer in ("The second", "Updated today"):
+            post(self.a, host, answer, parent)
+        peer.sync(self.a, host)
+        peer.sync(db, room)
+        peer.hangup(db, room)
+
+        self.assertEqual([p for _, _, p in messages(db, room)], [None, mid, mid])
+        self.assertEqual(len(peer.history(db, room)["observations"]), 1)
+        args = Namespace(
+            command="sent-question", origin=ORIGIN, call=room, id=mid, ids=None
+        )
+        self.assertEqual(peer.dispatch(db, args), dict(id=mid, text="Which draft?"))
+
     def test_outbox_open_questions_wait_for_each_guest_after_upload(self):
         host, left, right = self.conference_in_poll_order()
         mid = post(self.a, host, "Review?")
