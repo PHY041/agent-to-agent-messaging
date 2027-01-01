@@ -929,6 +929,42 @@ class CallTests(unittest.TestCase):
             [other] = peer.dispatch(db, args)["messages"]
             self.assertEqual(other["text"], "Busy")
 
+    def test_reply_seats_match_observations_after_the_first_guest_hangs_up(self):
+        host, observer, responder = self.conference_in_poll_order()
+        question = post(self.a, host, "Ready?")
+        peer.sync(self.a, host)
+        peer.sync(*responder)
+        [(local, _, _)] = messages(*responder)
+        post(*responder, "Yes", local)
+        peer.sync(*responder)
+        peer.sync(self.a, host)
+        peer.sync(self.a, host)
+        peer.sync(*observer)
+        [view] = peer.history(*observer)["observations"]
+        self.assertEqual(view["seat"], 2)
+        reply = messages(self.a, host)[-1][0]
+        expected = dict(
+            id=reply, seat=view["seat"], text=view["text"], reply_to=question
+        )
+
+        def read(*flags):
+            argv = [
+                "peer.py",
+                "--call",
+                host,
+                "replies",
+                "--parent",
+                str(question),
+                *flags,
+            ]
+            with patch("sys.argv", argv):
+                return peer.dispatch(self.a, peer.options())
+
+        self.assertEqual(read("--seats"), dict(room=host, messages=[expected]))
+        peer.hangup(*observer)
+        self.assertEqual(peer.sync(self.a, host)["closed"], 1)
+        self.assertEqual(read("--from-seat", "2"), dict(room=host, messages=[expected]))
+
     def test_conference_needs_opt_in_and_forwards_only_passive_observations(self):
         host, b, c, left, right = self.conference()
         question = post(self.a, host, "Any updates?")
