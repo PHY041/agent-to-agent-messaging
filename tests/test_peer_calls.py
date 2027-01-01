@@ -898,6 +898,38 @@ class CallTests(unittest.TestCase):
             ),
         )
 
+    def test_outbox_open_questions_wait_for_each_guest_after_upload(self):
+        host, left, right = self.conference_in_poll_order()
+        mid = post(self.a, host, "Review?")
+        peer.sync(self.a, host)
+        peer.sync(*left)
+        peer.sync(*right)
+        for text in ("Yes", "Looks good"):
+            post(*left, text, messages(*left)[0][0])
+        peer.sync(*left)
+        peer.sync(self.a, host)
+
+        def outstanding():
+            return peer.outbox(self.a, host, open_questions=True, seats=True)
+
+        self.assertEqual(peer.outbox(self.a, host, uploads=True), dict(statuses=[]))
+        self.assertEqual(
+            [parent for _, _, parent in messages(self.a, host)[1:]], [mid, mid]
+        )
+        row = dict(
+            id=mid,
+            recipients=[
+                dict(seat=1, stage="answered"),
+                dict(seat=2, stage="acknowledged"),
+            ],
+            unanswered_seats=[2],
+        )
+        self.assertEqual(outstanding(), dict(statuses=[row]))
+        post(*right, "Agreed", messages(*right)[0][0])
+        peer.sync(*right)
+        peer.sync(self.a, host)
+        self.assertEqual(outstanding(), dict(statuses=[]))
+
     def test_outbox_batch_seats_distinguish_questions_with_the_same_counts(self):
         host, left, right = self.conference_in_poll_order()
         first = post(self.a, host, "Review?")
