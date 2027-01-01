@@ -16,7 +16,7 @@
 
 主持人用 `peer.py --call ROOM replies --key review-1 --seats` [查收某一问的答复](docs/peer.md#如何按座位查收答复)。想[连同新问题一起查收](docs/peer.md#如何按座位查收待处理来信)，用 `peer.py --call ROOM inbox --seats`。两种查法都用座位号代替来宾号码，正文保持原样。只看 2 号来宾时用 `--from-seat 2`。
 
-需要点名时，用 `peer.py --call ROOM guests` [查看谁已接听](docs/peer.md#怎样只请一位来宾审稿)。输出含号码，请保密。用 `send --to ROLE_A ROLE_B` [同时请两位来宾审稿](docs/peer.md#如何只向几位来宾提同一个问题)，一个原信编号就能分别查投递状态。
+用 `peer.py --call ROOM send --to-seat 2 --key draft-2` [向 2 号来宾发起新话题](docs/peer.md#如何按座位发起新话题)。即使 1 号离开，2 号仍是原来的来宾。也可以[查看谁已接听](docs/peer.md#怎样只请一位来宾审稿)，再[按角色选择多位来宾](docs/peer.md#如何只向几位来宾提同一个问题)。角色中含有号码，请保密。
 
 把 `outbox --id 12 --counts` 中的 12 换成本机发信编号，就能[查看有几位审稿人已回答](docs/peer.md#这个问题已有几位来宾回答)，不显示号码。同一位审稿人回复两次也只算一人。
 重启后，用 `python3 peer.py calls --uploads` [找出有发信待上传的通话](docs/peer.md#哪些通话还有发信待上传或待确认)。用 `peer.py --call ROOM outbox --uploads` [找回原信和回复编号](docs/peer.md#忘了发信编号怎么找回待上传的原信和回复)，加 `--pairing` 查看[哪条发信还在等来宾接听](docs/peer.md#哪条发信还在等来宾接听)。已有编号时，用 `outbox --ids 8 3` [逐条查看投递进度](docs/peer.md#哪些发信还在本机排队)。

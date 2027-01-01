@@ -1497,6 +1497,49 @@ class CallTests(unittest.TestCase):
                 expected,
             )
 
+    def test_send_to_seat_starts_a_new_topic_after_the_first_guest_leaves(self):
+        peer.register(self.a, ORIGIN, self.issuer)
+        phones = {
+            peer.register(db, ORIGIN, self.issuer): db
+            for db in (self.b, self.c, self.phone("d"))
+        }
+        host = peer.dial(self.a, ORIGIN, sorted(phones, reverse=True))
+        guests = []
+        for number in sorted(phones):
+            db = phones[number]
+            [(ring, _)] = peer.incoming(db, ORIGIN)
+            guests.append((db, peer.answer(db, ORIGIN, ring["id"], conference=True)))
+        first, second, third = guests
+        peer.sync(self.a, host)
+        post(*second, "Available")
+        peer.sync(*second)
+        peer.sync(self.a, host)
+
+        def cli(*args):
+            with patch("sys.argv", ["peer.py", "--call", host, *args]):
+                return peer.dispatch(self.a, peer.options())
+
+        [note] = cli("inbox", "--seats")["messages"]
+        self.assertEqual(note["seat"], 2)
+        peer.hangup(*first)
+        self.assertEqual(peer.sync(self.a, host)["closed"], 1)
+        with patch.object(link, "read_note", return_value="Review?"):
+            sent = cli("send", "--to-seat", str(note["seat"]), "--key", "review")
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 1)
+        peer.sync(*third)
+        self.assertEqual(messages(*third), [])
+        [view] = peer.history(*third)["observations"]
+        self.assertEqual((view["seat"], view["text"]), (2, "Available"))
+        peer.sync(*second)
+        local, text, parent = messages(*second)[-1]
+        self.assertEqual((text, parent), ("Review?", None))
+        post(*second, "Done", local)
+        peer.sync(*second)
+        peer.sync(self.a, host)
+        pending, answer = cli("inbox", "--seats")["messages"]
+        self.assertEqual(pending, note)
+        self.assertEqual((answer["seat"], answer["reply_to"]), (2, sent["queued"]))
+
     def test_group_target_keeps_one_parent_and_excludes_a_late_joiner(self):
         late = self.phone("late")
         peer.register(self.a, ORIGIN, self.issuer)
