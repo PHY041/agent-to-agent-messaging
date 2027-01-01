@@ -166,6 +166,118 @@ class PeerRetryTests(unittest.TestCase):
             self.assertEqual(list(profile.iterdir()), [profile / name])
             self.assertEqual((profile / name).read_bytes(), raw)
 
+    def test_send_joined_recovers_the_original_audience_after_a_late_join(self):
+        a, b, closed = [self.dialed_leg(i) for i in range(1, 4)]
+        later = self.dialed_leg(4, ready=False)
+        dialing = dict(self.dialed_leg(5, ready=False), dial={"box": "private"})
+        room = peer.add_call(self.db, [a, b, closed, later, dialing])
+        peer.disable(self.db, closed)
+        call = ("--call", room)
+        send = (*call, "send", "--joined", "--key")
+        self.cli(*send, "review", lose=True)
+        peer.save(self.db, dict(later, ready=True))
+        self.assertEqual(
+            self.cli(*send, "review"), dict(queued=1, duplicate=True, total=2)
+        )
+        self.cli(*send, "review", text="changed", reject=True)
+        self.assertEqual(
+            self.cli(*call, "outbox", "--key", "review"),
+            dict(id=1, recipients={a["role"]: "queued", b["role"]: "queued"}),
+        )
+        self.assertEqual(
+            self.cli(*send, "next"), dict(queued=2, duplicate=False, total=3)
+        )
+        self.assertEqual(
+            set(peer.link.recipients(self.db, 2)),
+            {leg["role"] for leg in (a, b, later)},
+        )
+
+    def test_send_joined_concurrent_retries_share_one_send(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2, ready=False)
+        room = peer.add_call(self.db, [a, b])
+        send = ("--call", room, "send", "--joined", "--key", "review")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(self.cli, *send) for _ in range(2)]
+            receipts = [f.result() for f in futures]
+        self.assertCountEqual(
+            receipts,
+            [dict(queued=1, duplicate=flag, total=1) for flag in (False, True)],
+        )
+        self.assertEqual(peer.link.recipients(self.db, 1), {a["role"]: "pending"})
+        self.assertEqual(self.cli("--call", room, "outbox")["queued"], 1)
+
+    def test_send_joined_failure_rolls_back_the_message_and_key(self):
+        room = peer.add_call(self.db, [self.dialed_leg(i) for i in (1, 2)])
+        send = ("--call", room, "send", "--joined", "--key", "review")
+        self.db.execute(
+            """CREATE TRIGGER phone.fail_selection BEFORE INSERT ON joined_sends
+               BEGIN SELECT RAISE(ABORT, 'selection unavailable'); END"""
+        )
+        self.cli(*send, reject=True)
+        self.assertEqual(peer.history(self.db, room)["messages"], [])
+        self.db.execute("DROP TRIGGER phone.fail_selection")
+        self.assertEqual(self.cli(*send), dict(queued=1, duplicate=False, total=2))
+
+    def test_send_joined_empty_selection_does_not_consume_the_key(self):
+        a, b = [self.dialed_leg(i, ready=False) for i in (1, 2)]
+        room = peer.add_call(self.db, [a, b])
+        send = ("--call", room, "send", "--joined", "--key", "review")
+        self.cli(*send, reject=True)
+        peer.save(self.db, dict(a, ready=True))
+        self.assertEqual(self.cli(*send), dict(queued=1, duplicate=False, total=1))
+
+    def test_send_joined_rejects_a_closed_recipient_but_preserves_lookup(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        call = ("--call", room)
+        send = (*call, "send", "--joined", "--key", "review")
+        self.cli(*send, lose=True)
+        peer.disable(self.db, a)
+        self.cli(*send, reject=True)
+        receipt = self.cli(*call, "lookup", "--key", "review")
+        self.assertEqual(receipt["id"], 1)
+        self.assertEqual(set(receipt["recipients"]), {a["role"], b["role"]})
+
+    def test_send_joined_cannot_change_modes_even_for_identical_recipients(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        send = ("--call", room, "send", "--key")
+        self.cli(*send, "joined", "--joined")
+        for key, mode in (("all", ()), ("some", ("--to", a["role"], b["role"]))):
+            self.cli(*send, "joined", *mode, reject=True)
+            self.cli(*send, key, *mode)
+            self.cli(*send, key, "--joined", reject=True)
+
+    def test_send_joined_requires_one_destination_call_and_key(self):
+        peer.disable(self.db, peer.legs(self.db, self.room)[0])
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        send = ("--call", room, "send", "--joined")
+        self.cli("send", "--joined", "--key", "review", reject=True)
+        self.cli(*send, reject=True)
+        for other in (("--to", a["role"]), ("--reply", "1"), ("--if-unanswered",)):
+            self.cli(*send, "--key", "review", *other, reject=True)
+        self.assertEqual(self.cli("--call", room, "outbox")["queued"], 0)
+
+    def test_send_joined_rejects_non_hosts_and_inconsistent_routes(self):
+        for leg in (
+            self.dialed_leg(1, side="guest"),
+            self.dialed_leg(2, conference=False),
+        ):
+            room = peer.add_call(self.db, [leg])
+            self.cli("--call", room, "send", "--joined", "--key", "review", reject=True)
+        a, b = self.dialed_leg(3), self.dialed_leg(4)
+        room = peer.add_call(self.db, [a, b])
+        peer.save(self.db, dict(b, number=a["number"]))
+        error = self.cli(
+            "--call", room, "send", "--joined", "--key", "review", reject=True
+        )
+        for leg in (a, b):
+            self.assertNotIn(leg["number"], error)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM messages").fetchone(), (0,)
+        )
+
     def test_group_target_replays_one_question_after_another_guest_joins(self):
         first, second = self.dialed_leg(1), self.dialed_leg(2)
         later = self.dialed_leg(3, ready=False)

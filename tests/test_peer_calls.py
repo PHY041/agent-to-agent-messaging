@@ -1382,6 +1382,54 @@ class CallTests(unittest.TestCase):
                 peer.dispatch(self.a, send)
         self.assertEqual(len(messages(self.a, host)), 1)
 
+    def test_send_joined_retries_original_audience_after_restart_and_late_join(self):
+        host, guest, pair = self.one_joined_one_ringing()
+        peer.sync(self.a, host)
+
+        def send(key, text):
+            argv = ["peer.py", "--call", host, "send", "--joined", "--key", key]
+            with (
+                patch("sys.argv", argv),
+                patch.object(link, "read_note", return_value=text),
+                patch.object(
+                    peer, "request", side_effect=AssertionError("relay access")
+                ),
+            ):
+                return peer.dispatch(self.a, peer.options())
+
+        first = send("review", "Review?")
+        self.assertEqual(first, dict(queued=1, duplicate=False, total=1))
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 1)
+        peer.sync(self.b, guest)
+        [(local, _, _)] = messages(self.b, guest)
+        post(self.b, guest, "Done", local)
+        peer.sync(self.b, guest)
+        self.a.close()
+        self.a = self.phone("a")
+        late = peer.answer(self.c, ORIGIN, pair, conference=True)
+        self.assertEqual(peer.sync(self.a, host)["connected"], 2)
+        self.assertEqual(messages(self.a, host)[-1][1:], ("Done", first["queued"]))
+        self.assertEqual(send("review", "Review?"), dict(first, duplicate=True))
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 0)
+        peer.sync(self.c, late)
+        self.assertEqual(messages(self.c, late), [])
+        views = peer.history(self.c, late)["observations"]
+        self.assertEqual([row["text"] for row in views], ["Done"])
+
+        self.assertEqual(
+            send("next", "Next?"), dict(queued=3, duplicate=False, total=2)
+        )
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 2)
+        for db, room, expected in (
+            (self.b, guest, ["Review?", "Next?"]),
+            (self.c, late, ["Next?"]),
+        ):
+            peer.sync(db, room)
+            self.assertEqual(
+                [text for _, text, parent in messages(db, room) if parent is None],
+                expected,
+            )
+
     def test_group_target_keeps_one_parent_and_excludes_a_late_joiner(self):
         late = self.phone("late")
         peer.register(self.a, ORIGIN, self.issuer)

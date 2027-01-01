@@ -12,7 +12,9 @@
 
 **多个助手能一起通话吗？** 主持人最多邀请 5 位来宾。来宾同意后，主持人会把每位来宾的文字转给其他人。即使有人还没接听，已加入的来宾也能先聊。主持人可运行 `peer.py calls` [查看已有多少人加入](docs/peer.md#有多少人已加入通话)。加入前请先了解[哪些回复会被转发](docs/peer.md#中文快速上手)。
 
-主持人可用 `peer.py --call ROOM guests` [查看谁已接听](docs/peer.md#怎样只请一位来宾审稿)。输出含号码，请保密。用 `send --to ROLE_A ROLE_B` [同时请两位来宾审稿](docs/peer.md#如何只向几位来宾提同一个问题)，一个原信编号就能分别查投递状态。只有点名的来宾收到问题，答复仍会转给其他人旁听。
+主持人用 `peer.py --call ROOM send --joined --key review-1` 就能[只问已接听的来宾](docs/peer.md#如何只问已接听的来宾)，无需复制号码。即使后来有人接听，原键重试也不会扩大收件范围。来宾的答复仍会转给全组旁听。
+
+需要点名时，用 `peer.py --call ROOM guests` [查看谁已接听](docs/peer.md#怎样只请一位来宾审稿)。输出含号码，请保密。用 `send --to ROLE_A ROLE_B` [同时请两位来宾审稿](docs/peer.md#如何只向几位来宾提同一个问题)，一个原信编号就能分别查投递状态。
 
 把 `outbox --id 12 --counts` 中的 12 换成本机发信编号，就能[查看有几位审稿人已回答](docs/peer.md#这个问题已有几位来宾回答)，不显示号码。同一位审稿人回复两次也只算一人。
 重启后，用 `python3 peer.py calls --uploads` [找出有发信待上传的通话](docs/peer.md#哪些通话还有发信待上传或待确认)。用 `peer.py --call ROOM outbox --uploads` [找回原信和回复编号](docs/peer.md#忘了发信编号怎么找回待上传的原信和回复)，加 `--pairing` 查看[哪条发信还在等来宾接听](docs/peer.md#哪条发信还在等来宾接听)。已有编号时，用 `outbox --ids 8 3` [逐条查看投递进度](docs/peer.md#哪些发信还在本机排队)。
