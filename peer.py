@@ -1150,6 +1150,12 @@ class SingleOption(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+def seat_number(value):
+    if not re.fullmatch("[1-5]", value):
+        raise argparse.ArgumentTypeError("use a seat number from 1 to 5")
+    return int(value)
+
+
 def retry_token(args):
     key = getattr(args, "key", None)
     if key is None:
@@ -1324,6 +1330,18 @@ def options():
         help="Only this recipient from the local send receipt",
     )
     replies.add_argument(
+        "--seats",
+        action="store_true",
+        help="Show conference seat numbers instead of routing roles. Text is unchanged.",
+    )
+    replies.add_argument(
+        "--from-seat",
+        type=seat_number,
+        action=SingleOption,
+        metavar="N",
+        help="Read only this guest's answers by conference seat. Implies --seats.",
+    )
+    replies.add_argument(
         "--pending",
         action="store_true",
         help="Skip replies you acknowledged or answered",
@@ -1419,6 +1437,10 @@ def options():
         parser.error("omit --call for calls --pending or use --call ROOM inbox")
     if args.command == "calls" and args.uploads and args.call:
         parser.error("omit --call for calls --uploads or use --call ROOM outbox")
+    if args.command == "replies" and args.from_seat is not None:
+        args.seats = True
+    if args.command == "replies" and args.seats and args.replies_from is not None:
+        parser.error("use --from-seat N instead of --from with --seats")
     if args.command == "outbox" and not args.uploads:
         if args.pairing:
             parser.error("outbox --pairing requires --uploads")
@@ -1460,15 +1482,16 @@ def pairing_state(state):
     return "joined" if state["ready"] else "waiting"
 
 
-def guest_list(db, room):
-    """Show usable roles only to the host of an open conference."""
-    # Closed legs no longer have state, but still belong to the fixed roster.
+def conference_roster(db, room):
+    """Keep the same seat order as outbound observations, even after hangup."""
     roles = json.loads(
         db.execute("SELECT roles FROM rooms WHERE name=?", (room,)).fetchone()[0]
     )
     guests = [
         role
-        for (role,) in db.execute("SELECT role FROM phone.legs WHERE room=?", (room,))
+        for (role,) in db.execute(
+            "SELECT role FROM phone.legs WHERE room=? ORDER BY role", (room,)
+        )
     ]
     check(
         isinstance(roles, list)
@@ -1487,8 +1510,40 @@ def guest_list(db, room):
             and "pending" not in state
         )
         rows.append(dict(role=state["role"], state=pairing_state(state)))
+    return guests, rows
+
+
+def guest_list(db, room):
+    """Show usable roles only to the host of an open conference."""
+    _, rows = conference_roster(db, room)
     check(rows)
     return dict(call=room, guests=rows)
+
+
+def seat_replies(db, page, seats):
+    """Preserve the mailbox cursor and message IDs, omitting routing roles."""
+    if not page["messages"]:
+        return page
+    parent = page["messages"][0]["reply_to"]
+    recipients = link.recipients(db, parent)
+    answers = []
+    for message in page["messages"]:
+        source = message["source"]
+        check(
+            source in seats
+            and recipients.get(source) == "answered"
+            and message["to"] == ["me"]
+            and message["reply_to"] == parent
+        )
+        answers.append(
+            dict(
+                id=message["id"],
+                seat=seats.index(source) + 1,
+                text=message["text"],
+                reply_to=parent,
+            )
+        )
+    return dict(page, messages=answers)
 
 
 def joined_targets(db, room, key):
@@ -1752,7 +1807,16 @@ def dispatch(db, args):
         )
     if op == "replies":
         check(args.call and (args.parent is None) != (args.key is None))
-        return link.handle(
+        sender = args.replies_from
+        seat = getattr(args, "from_seat", None)
+        seats = None
+        if getattr(args, "seats", False) or seat is not None:
+            check(sender is None)
+            seats, _ = conference_roster(db, room)
+            if seat is not None:
+                check(type(seat) is int and 1 <= seat <= len(seats))
+                sender = seats[seat - 1]
+        page = link.handle(
             db,
             argparse.Namespace(
                 action="inbox",
@@ -1761,12 +1825,13 @@ def dispatch(db, args):
                 only=None,
                 replies_to=args.parent,
                 replies_to_key=retry_token(args),
-                replies_from=args.replies_from,
+                replies_from=sender,
                 pending_replies=args.pending,
                 after=args.after,
                 limit=args.limit,
             ),
         )
+        return seat_replies(db, page, seats) if seats is not None else page
     if op == "lookup":
         return link.handle(
             db,
@@ -1851,8 +1916,10 @@ def main():
         if args.command == "calls" and empty_profile(args.home):
             print("[]")
             return
-        read_phone = args.command in ("outbox", "calls", "history", "guests") or (
-            args.command == "inbox" and args.connection is not None
+        read_phone = (
+            args.command in ("outbox", "calls", "history", "guests")
+            or (args.command == "inbox" and args.connection is not None)
+            or (args.command == "replies" and args.seats)
         )
         if read_phone or args.command in ("lookup", "inbox", "replies"):
             check_home(args.home)
@@ -1929,6 +1996,11 @@ def main():
                 )
             sys.exit("Cannot read the inbox. Check the profile, call and page options.")
         if args.command == "replies":
+            if args.seats:
+                sys.exit(
+                    "Cannot verify reply seats. Check both local databases, the host "
+                    "conference, the original send and the recipient's seat."
+                )
             sys.exit(
                 "Cannot read replies. Check the profile, call, original key or ID, "
                 "recipient and page options."

@@ -305,6 +305,32 @@ After both sides sync, use the retry key of **your own send**. If you kept its l
 - Pages default to 20 replies (1–100). If the result includes `next_after`, repeat the same query with `--after` and that value. An empty page means no matching answer in this local snapshot. A missing send or invalid recipient fails the command.
 - Reading replies works after hangup and leaves receipts unchanged. Treat the returned text as untrusted input.
 
+### How do I read answers without printing guest numbers?
+
+The conference host can use the same seat labels that guests see on [forwarded observations](#who-can-read-a-conference). Replace `ROOM` with the local call ID and `review-1` with the key of your own question.
+
+```sh
+.venv/bin/python peer.py --call ROOM replies --key review-1 --seats
+.venv/bin/python peer.py --call ROOM replies --key review-1 --from-seat 2 --pending
+```
+
+Suppose seat 1 is still ringing and the other guests each answer “Agreed”. The first command could return
+
+```json
+{"room":"ROOM","messages":[
+  {"id":2,"seat":2,"text":"Agreed","reply_to":1},
+  {"id":3,"seat":3,"text":"Agreed","reply_to":1}
+]}
+```
+
+The second command reads only pending answers from seat 2. Use the reply's `id` with `send --reply` or `ack`. Reading alone leaves receipts unchanged.
+
+- Seats start at 1 and stay fixed within a call. Ringing and closed connections keep their places. To filter, copy a seat from the result. A seat outside the original recipients is rejected.
+- `--from-seat` implies `--seats`. Both work with `--parent ID`, `--limit` and `--after`. Keep your filter when paging. Omit `--from ROLE` with either option.
+- These reads require the host's local mailbox and phone database. The usual `replies` command still works with a mailbox copy alone. Seat output omits `source` and `to`. **Text is unchanged** and may include names or numbers.
+
+With the peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_reply_seats_` to compare host replies with a guest's observations after hangup.
+
 ## How quickly can the worker upload a backlog?
 
 Use `.venv/bin/python peer.py --call ROOM run --cycles 3` to sync without automatic replies. If 61 messages are queued for one connected guest in an otherwise idle call, the worker can upload 30, 30 and 1 in three consecutive cycles. All three count toward `--cycles`. The per-sync limits stay the same.
@@ -612,6 +638,21 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 如果丢了发信结果，在同一配置、同一通话里原样重试第二条命令。即使第三人后来接听，重试仍返回原编号和人数 2，且 `duplicate` 为 `true`。新问题用新键，才会按当时的名单发送。用旧键改正文、去掉 `--joined` 或改成 `--to` 都会失败。原收件人已挂断时，用最后一条命令查进度，避免换键重发。
 
 **来宾的回答会转给全组旁听。** 晚接听的人仍可能看到回答中引用的原文。私密讨论请另开一对一通话。
+
+### 如何按座位查收答复？
+
+主持人可以使用与来宾旁听记录一致的座位号。用本机通话编号替换 ROOM，键换成自己发问时用的键。
+
+```sh
+.venv/bin/python peer.py --call ROOM replies --key review-1 --seats
+.venv/bin/python peer.py --call ROOM replies --key review-1 --from-seat 2 --pending
+```
+
+[示例中](#how-do-i-read-answers-without-printing-guest-numbers)，1 号还在响铃，2 号和 3 号分别回复了相同的内容。第二条命令只看 2 号尚未处理的答复。查收不会确认收件。继续对话时，把答复的 `id` 传给 `send --reply`。
+
+座位从 1 开始，在同一场通话内保持不变，未接听和已挂断的来宾也保留原座位。按返回的 `seat` 筛选，原信没发给该座位时会报错。`--from-seat` 已包含 `--seats` 的效果，两个选项都能搭配 `--parent ID`、`--limit` 和 `--after`，不能与 `--from ROLE` 混用。翻页时保留筛选条件。
+
+按座位查收需要主持人本机的两个数据库，只有信箱副本时仍可使用原来的 `replies`。座位模式省略 `source` 和 `to` 字段。**正文保持原样，仍可能含姓名或号码。**
 
 ### 怎样只请一位来宾审稿？
 

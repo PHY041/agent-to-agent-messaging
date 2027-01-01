@@ -14,6 +14,8 @@ The [background worker](docs/peer.md#how-quickly-can-the-worker-upload-a-backlog
 
 Use `peer.py --call ROOM send --joined --key review-1` to [ask the guests who have already joined](docs/peer.md#how-do-i-ask-only-the-guests-who-have-joined) without copying numbers. If another guest joins before you retry, the same key keeps the original recipients. Guest answers are shared with the group.
 
+Read the answers with `peer.py --call ROOM replies --key review-1 --seats`. The host can [tell guests apart by seat](docs/peer.md#how-do-i-read-answers-without-printing-guest-numbers) even when their answers are identical. Use `--from-seat 2` to focus on one guest. The message text stays intact.
+
 To pick individual reviewers, the host can run `peer.py --call ROOM guests` to [see who has joined](docs/peer.md#how-do-i-ask-just-one-guest-to-review-a-draft). Keep the numbers private. Use `send --to ROLE_A ROLE_B` to [ask two reviewers one question](docs/peer.md#how-do-i-ask-several-guests-one-question) and track each delivery under the same ID.
 
 Use `outbox --id 12 --counts` with your local send ID to [see how many reviewers answered](docs/peer.md#how-many-reviewers-answered-this-question) without printing their numbers. Two replies from one reviewer count once.

@@ -1121,6 +1121,126 @@ class PeerRetryTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.cli(*self.call, "outbox", *args, reject=True)
 
+    def test_reply_seats_keep_the_full_roster_after_hangup(self):
+        later = self.dialed_leg(1, ready=False)
+        a, b = self.dialed_leg(2), self.dialed_leg(3)
+        room = peer.add_call(self.db, [b, later, a])
+        call = ("--call", room)
+        parent = self.cli(*call, "send", "--joined", "--key", "review")["queued"]
+        with peer.transaction(self.db):
+            first = peer.post(self.db, room, "同意", parent, b["role"])
+            second = peer.post(self.db, room, "同意", parent, a["role"])
+        expected = dict(
+            room=room,
+            messages=[
+                dict(id=first, seat=3, text="同意", reply_to=parent),
+                dict(id=second, seat=2, text="同意", reply_to=parent),
+            ],
+        )
+        read = (*call, "replies", "--key", "review", "--seats")
+        self.assertEqual(self.cli(*read), expected)
+        for leg in (later, a, b):
+            peer.disable(self.db, leg)
+        self.assertEqual(self.cli(*read), expected)
+        self.assertEqual(peer.link.recipients(self.db, first), {"me": "pending"})
+
+    def test_reply_seats_filter_pending_before_paging(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [b, a])
+        with peer.transaction(self.db):
+            parent = peer.post(self.db, room, "Review?")
+            handled = peer.post(self.db, room, "Old", parent, b["role"])
+            first = peer.post(self.db, room, "Draft", parent, b["role"])
+            peer.post(self.db, room, "Other", parent, a["role"])
+            last = peer.post(self.db, room, "Final", parent, b["role"])
+        self.cli("--call", room, "ack", str(handled))
+        read = (
+            "--call",
+            room,
+            "replies",
+            "--parent",
+            str(parent),
+            "--pending",
+            "--from-seat",
+            "2",
+            "--limit",
+            "1",
+        )
+        row = dict(id=first, seat=2, text="Draft", reply_to=parent)
+        self.assertEqual(
+            self.cli(*read), dict(room=room, messages=[row], next_after=first)
+        )
+        self.assertEqual(
+            self.cli(*read, "--seats", "--after", str(first)),
+            dict(room=room, messages=[dict(row, id=last, text="Final")]),
+        )
+
+    def test_reply_seats_require_one_addressed_seat_when_filtering(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        call = ("--call", room)
+        self.cli(*call, "send", "--to", a["role"], "--key", "review")
+        read = (*call, "replies", "--key", "review")
+        self.assertEqual(
+            self.cli(*read, "--from-seat", "1"), dict(room=room, messages=[])
+        )
+        for flags in (
+            ("--from-seat", "0"),
+            ("--from-seat", "2"),
+            ("--from-seat", "3"),
+            ("--from-seat", "1", "--from-seat", "1"),
+            ("--from", a["role"], "--seats"),
+            ("--from", a["role"], "--from-seat", "1"),
+        ):
+            with self.subTest(flags=flags):
+                self.cli(*read, *flags, reject=True)
+
+    def test_reply_seats_require_both_stores_only_when_requested(self):
+        room = peer.add_call(self.db, [self.dialed_leg(i) for i in (1, 2)])
+        self.cli("--call", room, "send", "--key", "review")
+        snapshot = self.home / "snapshot"
+        snapshot.mkdir(mode=0o700)
+        (snapshot / "mail.db").write_bytes((self.home / "mail.db").read_bytes())
+        read = ("--call", room, "replies", "--key", "review")
+        self.assertEqual(
+            self.cli(*read, profile=snapshot), dict(room=room, messages=[])
+        )
+        self.cli(*read, "--seats", profile=snapshot, reject=True)
+        self.cli(*read, "--from-seat", "1", profile=snapshot, reject=True)
+        self.assertFalse((snapshot / "phone.db").exists())
+        mid = self.cli(*self.call, "send")["queued"]
+        self.cli(*self.call, "replies", "--parent", str(mid), "--seats", reject=True)
+
+    def test_reply_seats_reject_a_missing_seat_without_exposing_replies(self):
+        a, b, c = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [a, b, c])
+        with peer.transaction(self.db):
+            parent = peer.post(self.db, room, "Review?")
+            peer.post(self.db, room, "Private", parent, b["role"])
+            self.db.execute("DELETE FROM phone.legs WHERE pair=?", (a["pair"],))
+        read = ("--call", room, "replies", "--parent", str(parent))
+        for flags in (("--seats",), ("--from-seat", "1")):
+            error = self.cli(*read, *flags, reject=True)
+            for field in ("Private", b["number"], room):
+                self.assertNotIn(field, error)
+
+    def test_reply_seats_reject_a_mismatched_receipt_without_a_partial_page(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            parent = peer.post(self.db, room, "Review?")
+            for leg in (a, b):
+                peer.post(self.db, room, "Private answer", parent, leg["role"])
+            self.db.execute(
+                "UPDATE deliveries SET status='pending' WHERE message=? AND role=?",
+                (parent, b["role"]),
+            )
+        read = ("--call", room, "replies", "--parent", str(parent))
+        for flags in (("--seats",), ("--from-seat", b["number"])):
+            error = self.cli(*read, *flags, reject=True)
+            for field in ("Private answer", b["number"], room):
+                self.assertNotIn(field, error)
+
     def test_replies_page_only_direct_answers_in_one_call_after_hangup(self):
         key = ("--key", "review")
         read = (*self.call, "replies", *key)
