@@ -734,6 +734,36 @@ class CallTests(unittest.TestCase):
         peer.sync(self.a, host)
         check_stages("acknowledged", "closed_unconfirmed")
 
+    def test_outbox_upload_seats_identify_the_ringing_guest_among_queued_copies(self):
+        host, _, later = self.one_joined_one_ringing()
+        peer.sync(self.a, host)
+        roster = peer.guest_list(self.a, host, by_seat=True)["guests"]
+        [waiting] = [row["seat"] for row in roster if row["state"] == "waiting"]
+        mid = post(self.a, host, "Review?")
+
+        def pending():
+            return peer.outbox(self.a, host, uploads=True, seats=True, pairing=True)
+
+        def check_stages(joined):
+            row = dict(
+                id=mid,
+                reply_to=None,
+                recipients=[
+                    dict(seat=i, stage="queued" if i == waiting else joined)
+                    for i in (1, 2)
+                ],
+                waiting_for_pairing=1,
+                waiting_seats=[waiting],
+            )
+            self.assertEqual(pending(), dict(statuses=[row]))
+
+        check_stages("queued")
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 1)
+        check_stages("awaiting_receipt")
+        peer.answer(self.c, ORIGIN, later, conference=True)
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 1)
+        self.assertEqual(pending(), dict(statuses=[]))
+
     def test_outbox_pairing_separates_late_join_from_lost_upload_response(self):
         host, guest, later = self.one_joined_one_ringing()
         mid = post(self.a, host, "Ready?")

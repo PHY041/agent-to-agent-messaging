@@ -288,7 +288,26 @@ Here send 1 is waiting for pairing. Send 2 has a paired recipient and can upload
 
 `waiting_for_pairing` counts the subset of `queued` and `upload_unconfirmed` copies whose pairing is incomplete or unconfirmed locally. A zero says nothing about current connectivity or delivery. Use `--pairing` on each page where you need the count. Omit it to keep the original output.
 
-Run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_pairing_` with the same dependencies to reproduce a late join and a lost upload confirmation.
+**Which seats are still waiting?** The conference host can read pending uploads and their recipients in one local snapshot, even without the original IDs.
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --uploads --seats --pairing
+```
+
+For example, one entry in `statuses` might be
+
+```json
+{"id":1,"reply_to":null,"recipients":[
+  {"seat":2,"stage":"awaiting_receipt"},
+  {"seat":3,"stage":"queued"}
+],"waiting_for_pairing":1,"waiting_seats":[3]}
+```
+
+Seat 2’s copy reached the relay. Seat 3 still needs pairing. Keep syncing the same call. Once the last upload is confirmed, this send leaves the list even if a receipt is still pending. Use [the send ID](#which-seats-have-received-my-question) to keep tracking it.
+
+`--seats` lists every original recipient of each matching send. With `--pairing`, `waiting_seats` lists only the fixed seats whose pending uploads still need pairing. Keep both options when paging. No guest numbers, text or retry keys appear.
+
+Run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_pairing_ -k test_outbox_upload_seats_` with the same dependencies to reproduce a late join and a lost upload confirmation.
 
 ### Which messages are still queued on my computer?
 
@@ -855,6 +874,18 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 [示例中](#which-send-is-waiting-for-a-guest-to-join)，发信 1 的 `waiting_for_pairing` 为 1，还在等本机确认配对。发信 2 的值为 0，收件人已配对，下次成功同步时可以上传。继续同步原通话，主持人也能在同步时获知新来宾已接听。
 
 这个字段只统计 `queued` 和 `upload_unconfirmed` 中配对尚未完成或本机尚未确认配对的份数。值为 0 不能证明对方在线或已收件。翻页时保留 `--pairing` 可继续查看，省略则保持原输出。
+
+**具体在等几号来宾？** 即使忘了发信编号，主持人也能在同一份本机快照中查到待上传的发信及其收件座位。
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --uploads --seats --pairing
+```
+
+[英文示例](#which-send-is-waiting-for-a-guest-to-join)中的发信 1 已把 2 号的副本上传到中转，3 号的副本仍在等待配对。继续同步原通话即可。最后一份上传确认后，整条发信会从列表移出。即使仍在等回执，也可以[按发信编号继续查看](#如何按座位查投递进度)。
+
+`--seats` 列出每条发信的所有原收件座位。加上 `--pairing` 后，`waiting_seats` 只列待上传且仍需配对的座位。翻页时保留这两个选项。查询不显示来宾号码、正文或重试键。
+
+安装对等通话依赖和 Node 22.16+ 后，运行 `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_upload_seats_` 可验证接听前后的变化。
 
 ### 哪些发信还在本机排队？
 

@@ -716,7 +716,7 @@ def _waiting_for_pairing(role, raw_roles, pair, state):
     return pairing_state(leg) != "joined"
 
 
-def _outbox_uploads(db, room, after, limit, pairing):
+def _outbox_uploads(db, room, after, limit, pairing, seats):
     """Page by local send, retaining every addressed delivery of each match."""
     after = 0 if after is None else after
     limit = 20 if limit is None else limit
@@ -731,9 +731,16 @@ def _outbox_uploads(db, room, after, limit, pairing):
             ).fetchone()
         )
 
-    # Fetch pairing details only on request, in the same snapshot as the counts.
-    fields = ", r.roles, l.pair, l.state" if pairing else ""
-    roster = "LEFT JOIN rooms r ON r.name=m.room" if pairing else ""
+    # The seat view already validates the pairing state for every open leg.
+    # Reuse it across the page instead of fetching state again per delivery.
+    waiting_by_role = {}
+    if seats:
+        roster, guests = conference_roster(db, room)
+        if pairing:
+            waiting_by_role = {g["role"]: g["state"] != "joined" for g in guests}
+    need_routes = pairing and not seats
+    fields = ", r.roles, l.pair, l.state" if need_routes else ""
+    join_rooms = "LEFT JOIN rooms r ON r.name=m.room" if need_routes else ""
     # Filter before limiting IDs. Keep unknown stages so an inconsistent
     # delivery fails the read instead of silently disappearing from the queue.
     rows = db.execute(
@@ -746,7 +753,7 @@ def _outbox_uploads(db, room, after, limit, pairing):
         )
         SELECT m.id, m.reply_to, d.role, {OUTBOX_STAGE}, p.source, received.status{fields}
         {OUTBOX_JOINS}
-        {roster}
+        {join_rooms}
         LEFT JOIN messages p ON p.id=m.reply_to AND p.room=m.room
         LEFT JOIN deliveries received ON received.message=p.id AND received.role='me'
         WHERE m.id IN (SELECT id FROM selected)
@@ -754,10 +761,9 @@ def _outbox_uploads(db, room, after, limit, pairing):
         (room, after, limit + 1),
     )
     statuses = []
-    waiting_by_role = {}
     for (mid, parent), group in groupby(rows, key=lambda row: row[:2]):
         recipients = {}
-        waiting = 0
+        waiting = set()
         for _, _, role, stage, author, receipt, *route in group:
             check(stage and role != "me" and role not in recipients)
             if parent is not None:
@@ -765,12 +771,23 @@ def _outbox_uploads(db, room, after, limit, pairing):
                 check(role == author and receipt == "answered")
             if pairing and stage in ("queued", "upload_unconfirmed"):
                 if role not in waiting_by_role:
+                    check(need_routes)
                     waiting_by_role[role] = _waiting_for_pairing(role, *route)
-                waiting += waiting_by_role[role]
+                if waiting_by_role[role]:
+                    waiting.add(role)
             recipients[role] = stage
-        row = dict(_outbox_counts(mid, recipients), reply_to=parent)
+        row = (
+            _outbox_seats(mid, recipients, roster)
+            if seats
+            else _outbox_counts(mid, recipients)
+        )
+        row["reply_to"] = parent
         if pairing:
-            row["waiting_for_pairing"] = waiting
+            row["waiting_for_pairing"] = len(waiting)
+            if seats:
+                row["waiting_seats"] = [
+                    i for i, role in enumerate(roster, 1) if role in waiting
+                ]
         statuses.append(row)
     result = dict(statuses=statuses[:limit])
     if len(statuses) > limit:
@@ -806,11 +823,11 @@ def outbox(
 ):
     """Check a call, selected local sends or our replies to one incoming ID."""
     selectors = sum(x is not None for x in (mid, ids, key, reply_to))
+    if uploads:
+        check(not selectors and not (counts and seats))
+        return _outbox_uploads(db, room, after, limit, pairing, seats)
     if seats:
         check(not counts and (mid is not None or ids is not None or key is not None))
-    if uploads:
-        check(not selectors)
-        return _outbox_uploads(db, room, after, limit, pairing)
     check(selectors <= 1 and after is None and limit is None and not pairing)
     check(not counts or mid is not None or ids is not None or key is not None)
     if reply_to is not None:
@@ -1319,12 +1336,12 @@ def options():
     display.add_argument(
         "--seats",
         action="store_true",
-        help="With --id, --ids or --key, show each recipient's stage by conference seat",
+        help="With --uploads, --id, --ids or --key, show each recipient's stage by seat",
     )
     inspect.add_argument(
         "--pairing",
         action="store_true",
-        help="With --uploads, count copies waiting for pairing per send",
+        help="With --uploads, count copies waiting for pairing. Add --seats to list them.",
     )
     selected = inspect.add_mutually_exclusive_group()
     selected.add_argument(
@@ -1488,10 +1505,9 @@ def options():
         args.seats = True
     if args.command == "replies" and args.seats and args.replies_from is not None:
         parser.error("use --from-seat N instead of --from with --seats")
-    if args.command == "outbox" and args.seats:
-        if args.id is None and args.ids is None and args.key is None:
-            parser.error("outbox --seats requires --id, --ids or --key")
     if args.command == "outbox" and not args.uploads:
+        if args.seats and args.id is None and args.ids is None and args.key is None:
+            parser.error("outbox --seats requires --id, --ids, --key or --uploads")
         if args.pairing:
             parser.error("outbox --pairing requires --uploads")
         if args.after is not None or args.limit is not None:
@@ -2057,7 +2073,7 @@ def main():
             if args.seats:
                 sys.exit(
                     "Cannot verify delivery by seat. Check both local databases, "
-                    "the host conference and your send IDs or key."
+                    "the host conference and your send or page options."
                 )
             if args.uploads:
                 sys.exit(
