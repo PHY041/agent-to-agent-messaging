@@ -120,6 +120,58 @@ class PeerRetryTests(unittest.TestCase):
             self.assertNotIn(leg["number"], calls)
         self.assertNotIn("private", calls)
 
+    def test_guest_seats_keep_gaps_and_pairing_states_before_any_mail(self):
+        first, second, third = [self.dialed_leg(i) for i in range(1, 4)]
+        waiting = self.dialed_leg(4, ready=False)
+        dialing = dict(self.dialed_leg(5, ready=False), dial={"box": "private"})
+        room = peer.add_call(self.db, [dialing, second, waiting, third, first])
+        call = ("--call", room)
+        peer.disable(self.db, first)
+        read = (*call, "guests", "--seats")
+        guests = [
+            dict(seat=2, state="joined"),
+            dict(seat=3, state="joined"),
+            dict(seat=4, state="waiting"),
+            dict(seat=5, state="unconfirmed"),
+        ]
+        with peer.transaction(self.db):
+            peer.disable(self.db, third)
+            self.assertEqual(self.cli(*read), dict(call=room, guests=guests))
+        self.assertEqual(
+            self.cli(*read), dict(call=room, guests=[guests[0], *guests[2:]])
+        )
+        self.assertEqual(self.cli(*call, "inbox", "--seats")["messages"], [])
+        self.assertEqual(
+            [r["role"] for r in self.cli(*call, "guests")["guests"]],
+            [second["role"], waiting["role"], dialing["role"]],
+        )
+
+    def test_guest_seats_reject_an_incomplete_roster_without_renumbering(self):
+        first, second, third = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [first, second, third])
+        peer.disable(self.db, first)
+        self.db.execute("DELETE FROM phone.legs WHERE pair=?", (first["pair"],))
+        error = self.cli("--call", room, "guests", "--seats", reject=True)
+        for value in (room, second["number"], third["number"]):
+            self.assertNotIn(value, error)
+
+    def test_guest_seats_require_an_open_host_call_and_both_databases(self):
+        first, second = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [first, second])
+        read = ("--call", room, "guests", "--seats")
+        self.cli("guests", "--seats", reject=True)
+        self.cli(*self.call, "guests", "--seats", reject=True)
+        copy = self.home / "copy"
+        copy.mkdir(mode=0o700)
+        (copy / "mail.db").write_bytes((self.home / "mail.db").read_bytes())
+        self.cli(*read, profile=copy, reject=True)
+        self.assertFalse((copy / "phone.db").exists())
+        peer.save(self.db, dict(first, side="guest"))
+        self.cli(*read, reject=True)
+        peer.disable(self.db, first)
+        peer.disable(self.db, second)
+        self.cli(*read, reject=True)
+
     def test_guest_list_requires_an_explicit_open_host_conference(self):
         peer.disable(self.db, peer.legs(self.db, self.room)[0])
         legs = [self.dialed_leg(1), self.dialed_leg(2)]

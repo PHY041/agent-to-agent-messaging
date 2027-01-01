@@ -1216,13 +1216,22 @@ def options():
             "Show how many deliveries still need pairing. No sync or message text."
         ),
     )
-    subs.add_parser(
+    guests = subs.add_parser(
         "guests",
-        help="List guest roles (includes numbers) and saved pairing states as host",
+        allow_abbrev=False,
+        help="List saved guest states by role (includes numbers) or by seat as host",
         description=(
             "Use --call ROOM before guests on the conference host. Read the "
             "last local snapshot without syncing. Roles contain phone numbers. "
             "Joined means paired, even if a guest is offline."
+        ),
+    )
+    guests.add_argument(
+        "--seats",
+        action="store_true",
+        help=(
+            "Show fixed seat numbers for send --to-seat without printing guest roles. "
+            "Closed seats are omitted and remaining seats keep their numbers."
         ),
     )
     subs.add_parser(
@@ -1255,7 +1264,7 @@ def options():
         metavar="N",
         help=(
             "With --call ROOM and --key KEY, ask one or more conference seats "
-            "from inbox --seats or replies --seats. Guest replies are shared."
+            "from guests --seats, inbox --seats or replies --seats. Guest replies are shared."
         ),
     )
     destination.add_argument(
@@ -1527,10 +1536,14 @@ def conference_roster(db, room):
     return guests, rows
 
 
-def guest_list(db, room):
-    """Show usable roles only to the host of an open conference."""
-    _, rows = conference_roster(db, room)
+def guest_list(db, room, *, by_seat=False):
+    """Show open guests using their roles or their original conference seats."""
+    seats, rows = conference_roster(db, room)
     check(rows)
+    if by_seat:
+        rows = [
+            dict(seat=seats.index(row["role"]) + 1, state=row["state"]) for row in rows
+        ]
     return dict(call=room, guests=rows)
 
 
@@ -1784,7 +1797,7 @@ def dispatch(db, args):
     room = select_room(db, args)
     if op == "guests":
         check(args.call)
-        return guest_list(db, room)
+        return guest_list(db, room, by_seat=getattr(args, "seats", False))
     if op == "history":
         # Both files must know the call. Closed connections still qualify.
         check(
