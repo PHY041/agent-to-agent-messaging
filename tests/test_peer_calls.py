@@ -983,6 +983,51 @@ class CallTests(unittest.TestCase):
         )
         self.assertEqual(peer.dispatch(db, args), dict(id=mid, text="Which draft?"))
 
+    def test_calls_open_questions_survive_empty_queues_and_restart(self):
+        host, left, right = self.conference_in_poll_order()
+        mid = post(self.a, host, "Ready?")
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 2)
+        for guest in (left, right):
+            peer.sync(*guest)
+        peer.sync(self.a, host)
+        self.assertEqual(peer.outbox(self.a, host)["acknowledged"], 2)
+        for text in ("Yes", "Confirmed"):
+            post(*left, text, messages(*left)[0][0])
+        peer.sync(*left)
+        peer.sync(self.a, host)
+        ids = [i for i, _, parent in messages(self.a, host) if parent == mid]
+        self.assertEqual(len(ids), 2)
+        with peer.transaction(self.a):
+            link.handle(
+                self.a, Namespace(action="ack-many", room=host, role="me", ids=ids)
+            )
+
+        def calls(**view):
+            return peer.dispatch(
+                self.a, Namespace(command="calls", origin=ORIGIN, **view)
+            )
+
+        self.a.close()
+        self.a = self.phone("a")
+        self.assertEqual(calls(pending=True), [])
+        self.assertEqual(calls(uploads=True), [])
+        self.assertEqual(
+            calls(open_questions=True),
+            [
+                dict(
+                    call=host,
+                    open_questions=1,
+                    oldest_id=mid,
+                    unanswered=1,
+                    to_closed=0,
+                )
+            ],
+        )
+        post(*right, "Agreed", messages(*right)[0][0])
+        peer.sync(*right)
+        peer.sync(self.a, host)
+        self.assertEqual(calls(open_questions=True), [])
+
     def test_outbox_open_questions_wait_for_each_guest_after_upload(self):
         host, left, right = self.conference_in_poll_order()
         mid = post(self.a, host, "Review?")

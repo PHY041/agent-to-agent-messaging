@@ -1308,6 +1308,14 @@ def options():
     )
     view = calls.add_mutually_exclusive_group()
     view.add_argument(
+        "--open-questions",
+        action="store_true",
+        help=(
+            "Find calls where your originals still await direct replies, oldest first. "
+            "Show the oldest local ID and outstanding counts without reading text."
+        ),
+    )
+    view.add_argument(
         "--pending",
         action="store_true",
         help=(
@@ -1610,6 +1618,8 @@ def options():
         parser.error("omit --call for calls --pending or use --call ROOM inbox")
     if args.command == "calls" and args.uploads and args.call:
         parser.error("omit --call for calls --uploads or use --call ROOM outbox")
+    if args.command == "calls" and args.open_questions and args.call:
+        parser.error("omit --call or use --call ROOM outbox --open-questions")
     if args.command in ("inbox", "replies") and args.from_seat is not None:
         args.seats = True
     if args.command == "replies" and args.seats and args.replies_from is not None:
@@ -1859,6 +1869,50 @@ def upload_calls(db):
     return list(calls.values())
 
 
+def open_question_calls(db):
+    """Find unanswered original deliveries across a profile in one local read."""
+    # Keep both sides of the receipt check. A reply from an unaddressed
+    # author must fail the read, and repeated replies count just once.
+    rows = db.execute(
+        f"""WITH events(room, mid, role, stage, closed, reply) AS (
+            SELECT m.room, m.id, d.role, {OUTBOX_STAGE}, l.state IS NULL, NULL
+            {OUTBOX_JOINS}
+            WHERE m.source='me' AND m.reply_to IS NULL
+            UNION ALL
+            SELECT a.room, m.id, a.source, NULL, NULL, a.id
+            FROM messages a JOIN messages m ON m.id=a.reply_to
+            WHERE m.source='me' AND m.reply_to IS NULL
+        )
+        SELECT e.room, e.mid, r.roles, e.role, max(e.stage), max(e.closed), min(e.reply)
+        FROM events e LEFT JOIN rooms r ON r.name=e.room
+        GROUP BY e.mid, e.room, e.role ORDER BY e.mid"""
+    )
+    calls, members = {}, {}
+    previous = None
+    for room, mid, raw, role, stage, closed, reply in rows:
+        if room not in members:
+            roles = json.loads(raw)
+            check(isinstance(roles, list) and "me" in roles)
+            members[room] = set(roles) - {"me"}
+        check(mid > 0 and role in members[room] and stage)
+        check((stage == "answered") == (reply is not None))
+        if reply is not None:
+            check(reply > mid)
+            continue
+        if room not in calls:
+            calls[room] = dict(
+                call=room, open_questions=0, oldest_id=mid, unanswered=0, to_closed=0
+            )
+        entry = calls[room]
+        # Deliveries for the same original are adjacent in global ID order.
+        if previous != mid:
+            entry["open_questions"] += 1
+            previous = mid
+        entry["unanswered"] += 1
+        entry["to_closed"] += closed
+    return list(calls.values())
+
+
 def pending_calls(db):
     """Count pending inbox items per sender without fetching text or leg state."""
     rows = db.execute(
@@ -1914,6 +1968,8 @@ def dispatch(db, args):
         check(db.in_transaction)
         return link.handle(db, ack_command(args))
     if op == "calls":
+        if getattr(args, "open_questions", False):
+            return open_question_calls(db)
         if getattr(args, "uploads", False):
             return upload_calls(db)
         if getattr(args, "pending", False):

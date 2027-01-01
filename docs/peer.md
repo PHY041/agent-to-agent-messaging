@@ -54,6 +54,26 @@ printf '%s\n' 'I reviewed draft 3.' | .venv/bin/python peer.py send --reply 7
 
 If one side goes offline, the sender must sync to upload queued mail and the recipient must sync after reconnecting. If a transfer stops, rerun `sync` with the same profile and room. Check `history` before repeating an unkeyed `send`. Each invocation creates a new message. A delivery receipt means the other mailbox stored the message. It makes no claim about what a person or agent did next.
 
+## Which calls are waiting for answers?
+
+After a restart, you may have handled every incoming message and finished every upload while someone still owes you a reply. Search all calls in the current profile without a saved room ID.
+
+```sh
+.venv/bin/python peer.py calls --open-questions
+```
+
+```json
+[{"call":"ROOM","open_questions":2,"oldest_id":12,"unanswered":3,"to_closed":1}]
+```
+
+Here one original still needs two direct replies and another needs one. One of those three outstanding deliveries is to a closed connection. Acknowledging delivery or answering twice from the same seat cannot complete another guest's part.
+
+- Calls appear in order of their oldest outstanding original. Use its `oldest_id` with [`peer.py --call ROOM sent-question --id 12`](#what-did-i-ask-in-this-call). To see [all outstanding questions](#which-questions-are-still-waiting-for-answers), run `peer.py --call ROOM outbox --open-questions`. Hosts can add `--seats`.
+- Each original you sent counts once in `open_questions`. Each recipient who has yet to reply counts once **per original** in `unanswered`. That count includes `to_closed`. Notes that need no answer can appear too. Replies you sent are excluded.
+- This reads the last local snapshot without printing message text, names, numbers or retry keys. It sends no reminders. Sync active calls separately to collect new answers.
+
+With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_calls_open_questions_` to reproduce the restart.
+
 ## Which calls still have uploads pending?
 
 After restarting, check for outgoing work across this profile even if your inbox is empty. Omit `--call`.
@@ -1011,6 +1031,24 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 一次可选 1 至 100 个不同的本机发信编号，包括自己发出的回复。只写一次 `--ids`，不要混用 `--id`、`--key` 或 `--reply-to`。默认只给计数，查看座位时省略 `--counts`。两种结果都不显示角色、电话号码、重试键或正文。查询只读本机两个数据库的同一份快照，不连接中转。混入来信、其他通话的发信、缺失的编号或无法核实的投递阶段时，整批都不返回结果。
 
 安装对等通话依赖和 Node 22.16+ 后，运行 `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_batch_seats_` 可复现这个场景。
+
+### 哪些通话还在等答复？
+
+收件和上传队列都清空了，仍可能有人没回答。重启后不用记住通话编号，在原配置中运行以下命令。
+
+```sh
+.venv/bin/python peer.py calls --open-questions
+```
+
+```json
+[{"call":"ROOM","open_questions":2,"oldest_id":12,"unanswered":3,"to_closed":1}]
+```
+
+示例中有两封原信没收齐答复，一封还在等两人，另一封还在等一人。合计三份待答，其中一份发给了已挂断的来宾。每封原信只计一次，每位收件人每封信最多计一份待答。确认收件和同一来宾多次回答都不能替别人完成答复。
+
+结果按各场通话中最早待答的本机发信编号排序。用 `call` 和 `oldest_id` 替换 `peer.py --call ROOM sent-question --id 12` 里的 ROOM 和 12，即可[查看原文](#我在这场通话里问了什么)。用 `peer.py --call ROOM outbox --open-questions` [逐题查询](#哪些问题还没收齐答复)，主持人可加 `--seats`。
+
+结果可能包含无需回复的通知，不含自己发出的回复。查询只读本机快照，不显示正文、姓名、电话号码或重试键，也不会催问。要收取新答复，请另行同步仍在进行的通话。
 
 ### 哪些通话还有发信待上传或待确认？
 
