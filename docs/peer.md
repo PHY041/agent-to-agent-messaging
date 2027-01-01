@@ -211,6 +211,31 @@ You can also check offline. Replace `ROOM` with the local call ID. The first com
 
 Totals cover your sends in this call, counted once per recipient. One broadcast to five guests counts as five deliveries. Forwarded observations and receipt envelopes are excluded. By default, queries by `--id` or `--key` return the local ID and one stage per recipient. They can reveal guest numbers. Keep that output private. The offline command reads both local databases without changing receipts, displaying message text or contacting the relay.
 
+### Which seats have received my question?
+
+The conference host can check one send by its original key or local ID. Use either command with the same profile and call.
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --key review-3 --seats
+.venv/bin/python peer.py --call ROOM outbox --id 1 --seats
+```
+
+Suppose seat 1 left and you asked seats 2, 3 and 4 to review a draft. Your last sync shows
+
+```json
+{"id":1,"recipients":[
+  {"seat":2,"stage":"answered"},
+  {"seat":3,"stage":"queued"},
+  {"seat":4,"stage":"awaiting_receipt"}
+]}
+```
+
+Seat 2 answered. The copy for seat 3 is still on your computer. The relay accepted the copy for seat 4, but you have no receipt yet. Sync again to refresh the stages. A receipt alone does not establish that a guest read the draft.
+
+Only original recipients appear, once each, in fixed seat order even after hangup. The query reads both local databases without syncing or printing roles, phone numbers, message text or keys. Use `--counts` separately for totals.
+
+With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_seats_` to verify the stages through retries and hangup.
+
 ### How many reviewers answered this question?
 
 After both sides sync, check the original send by retry key or local ID. Pick one command.
@@ -765,6 +790,21 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 这次提问只有一个本机编号，每位收件人各有投递状态。双方同步后，用 `peer.py --call ROOM replies --key notes-1` 查全部直接答复，加 `--from ROLE_A` 可只看第一位的答复。第三位来宾仍能旁听答复，包括其中引用的原文。
 
 只要有一个角色重复、不存在或本机连接已关闭，整次提问都不会排队。丢失结果时，先在同一通话查 `lookup --key notes-1`。重试时保留原来的角色、键和正文。角色可以换序，同键增减收件人会报错。
+
+### 如何按座位查投递进度？
+
+主持人用发信时的重试键或本机发信编号查一条消息。在原配置和同一场通话里任选一条命令。
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --key review-3 --seats
+.venv/bin/python peer.py --call ROOM outbox --id 1 --seats
+```
+
+[示例中](#which-seats-have-received-my-question)，1 号已离开，主持人只请 2、3、4 号审稿。2 号已答复（`answered`），3 号的副本还在本机排队（`queued`），4 号的副本已上传，仍在等回执（`awaiting_receipt`）。再次同步可以刷新进度。收到回执也无法确认对方已读。
+
+结果按固定座位号排序，每位原收件人只列一次，挂断后也保留。查询只读本机的两个数据库，不触发同步，不显示角色、电话号码、正文或重试键。只看汇总时单独用 `--counts`。
+
+安装对等通话依赖和 Node 22.16+ 后，运行 `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_seats_` 可验证重试与挂断后的投递状态。
 
 ### 这个问题已有几位来宾回答？
 
