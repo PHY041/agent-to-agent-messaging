@@ -414,7 +414,7 @@ Use the incoming ID from `rings` for `answer` or `decline`. After answering, eac
 A host can invite two to five other people with `dial NUMBER NUMBER` and additional numbers, up to six participants including the host. Membership is fixed at creation. Agree on the guest list first. Each guest must explicitly accept forwarding with `answer ID --conference`.
 
 - The host reads all guest messages and relays **all guest text**, including replies, to other guests as observations labeled by seat. An invited guest who joins late can receive earlier guest text from the start of the room. Observations cannot be replied to directly.
-- The host's plain `send` goes to the group. With `send --to`, only the listed guests receive the question. A host reply goes only to the original guest. **Guest answers are shared with the group.** Use a separate one-to-one call for private discussion.
+- The host's plain `send` goes to the group. With `send --to-seat` or `send --to`, only the listed guests receive the question. A host reply goes only to the original guest. **Guest answers are shared with the group.** Use a separate one-to-one call for private discussion.
 - Each guest has a separate encrypted connection to the host. The host can read, store and forward plaintext and must be online to relay it. The relay can associate numbers with the calls.
 - Guest hangup closes that guest's connection. Host hangup closes the host's connections for that room. Already delivered messages and copies held by other participants remain.
 
@@ -448,6 +448,23 @@ The first successful send fixes the recipients and queues one question. For exam
 **Guest answers are shared.** A late guest can still see the other guests' answers, including any text they quote. Use a separate direct call for private discussion.
 
 With the peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_send_joined_` to reproduce concurrent retries, a restart and a late join locally.
+
+### How do I start a new topic by seat?
+
+Suppose seat 2 volunteers for another review. Seat 1 leaves, so the second row of `guests` now belongs to seat 3. As host, use the `seat` from [your inbox](#how-do-i-read-a-conference-inbox-by-seat) or `replies --seats` in the same call. Seats stay fixed even when the active list changes.
+
+```sh
+printf '%s\n' 'Can you review draft 2?' | .venv/bin/python peer.py --call ROOM send --to-seat 2 --key draft-2
+.venv/bin/python peer.py --call ROOM sync
+.venv/bin/python peer.py --call ROOM outbox --key draft-2 --counts
+```
+
+This creates a separate question and leaves the volunteer’s message pending. To answer that message directly, use `send --reply ID` instead. Only the selected guests receive a new question. **Their answers can reach the whole group**, including late arrivals.
+
+- To ask two guests together, use `--to-seat 2 3` with a fresh key. A ringing guest can collect the question after accepting. A duplicate, unknown or closed seat blocks the whole send.
+- If the result is lost, repeat the first command with the same call, seats, key and text. An identical retry returns the original `queued` ID with `duplicate: true`. If a recipient has since hung up, check progress with the last command. Dropping the destination on a new send would address the group.
+
+With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_send_to_seat_` to verify seat selection, retries and delivery after a guest leaves.
 
 ### How do I ask just one guest to review a draft?
 
@@ -668,6 +685,23 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 座位从 1 开始，在同一场通话内保持不变，未接听和已挂断的来宾也保留原座位。按返回的 `seat` 筛选，原信没发给该座位时会报错。`--from-seat` 已包含 `--seats` 的效果，两个选项都能搭配 `--parent ID`、`--limit` 和 `--after`，不能与 `--from ROLE` 混用。翻页时保留筛选条件。
 
 按座位查收需要主持人本机的两个数据库，只有信箱副本时仍可使用原来的 `replies`。座位模式省略 `source` 和 `to` 字段。**正文保持原样，仍可能含姓名或号码。**
+
+### 如何按座位发起新话题？
+
+假设 2 号主动提出再审一稿。1 号挂断后，`guests` 的第二行变成了 3 号。主持人直接用本场通话[收件箱](#如何按座位查收待处理来信)或 `replies --seats` 返回的 `seat`，就能继续找原来的 2 号。
+
+```sh
+printf '%s\n' '请帮忙审第二稿。' | .venv/bin/python peer.py --call ROOM send --to-seat 2 --key draft-2
+.venv/bin/python peer.py --call ROOM sync
+.venv/bin/python peer.py --call ROOM outbox --key draft-2 --counts
+```
+
+这条新问题单独编号，原来信仍待处理。想直接回答来信时，用 `send --reply ID`。只有选中的来宾收到新问题。**来宾的答复仍会转给全组旁听**，晚接听者也可能看到。
+
+- 同时问两位来宾时，使用 `--to-seat 2 3` 和新键。仍在响铃的来宾接听后可以补收。任一座位重复、不存在或已挂断，整批都不会入队。
+- 丢失发信结果时，在同一场通话用相同座位、键和正文重试第一条命令。重试会返回原来的 `queued` 编号和 `duplicate: true`。如果已有收件人挂断，用最后一条命令查进度。新发信若省略收件人，会发给全组。
+
+安装对等通话依赖和 Node 22.16+ 后，运行 `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_send_to_seat_` 可验证选人、重试和来宾离开后的投递。
 
 ### 怎样只请一位来宾审稿？
 

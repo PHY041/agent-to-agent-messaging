@@ -1248,6 +1248,17 @@ def options():
         ),
     )
     destination.add_argument(
+        "--to-seat",
+        action=SingleOption,
+        type=seat_number,
+        nargs="+",
+        metavar="N",
+        help=(
+            "With --call ROOM and --key KEY, ask one or more conference seats "
+            "from inbox --seats or replies --seats. Guest replies are shared."
+        ),
+    )
+    destination.add_argument(
         "--to",
         action=SingleOption,
         nargs="+",
@@ -1430,6 +1441,7 @@ def options():
         args.command in ("inbox", "replies", "outbox", "ack", "guests")
         or getattr(args, "key", None) is not None
         or getattr(args, "to", None) is not None
+        or getattr(args, "to_seat", None) is not None
         or getattr(args, "joined", False)
     )
     if args.call == "" or (needs_call and not args.call):
@@ -1451,10 +1463,11 @@ def options():
             parser.error("outbox --counts requires --id, --ids, --key or --uploads")
     if (
         args.command == "send"
-        and args.joined
+        and (args.joined or args.to_seat is not None)
         and not RETRY_KEY.fullmatch(args.key or "")
     ):
-        parser.error("--joined requires a valid --key KEY")
+        option = "--joined" if args.joined else "--to-seat"
+        parser.error(f"{option} requires a valid --key KEY")
     if args.command == "send" and args.if_unanswered:
         if (
             not RETRY_KEY.fullmatch(args.key or "")
@@ -1521,6 +1534,11 @@ def guest_list(db, room):
     return dict(call=room, guests=rows)
 
 
+def seat_role(seats, seat):
+    check(type(seat) is int and 1 <= seat <= len(seats))
+    return seats[seat - 1]
+
+
 def seat_selection(db, room, args):
     """Resolve a seat before the mailbox applies its filters and page limit."""
     sender = getattr(args, "replies_from", None)
@@ -1530,8 +1548,7 @@ def seat_selection(db, room, args):
     check(sender is None)
     seats, _ = conference_roster(db, room)
     if seat is not None:
-        check(type(seat) is int and 1 <= seat <= len(seats))
-        sender = seats[seat - 1]
+        sender = seat_role(seats, seat)
     return seats, sender
 
 
@@ -1865,18 +1882,25 @@ def dispatch(db, args):
             targets = [targets]
         guarded = getattr(args, "if_unanswered", False)
         joined = getattr(args, "joined", False)
-        if joined:
+        selected = getattr(args, "to_seat", None)
+        if joined or selected is not None:
             check(
                 key is not None
                 and targets is None
                 and args.reply is None
                 and not guarded
+                and not (joined and selected is not None)
             )
         check(args.reply is None or args.reply > 0)
         text = link.read_note()
         with transaction(db):
             if joined:
                 targets = joined_targets(db, room, key)
+            elif selected is not None:
+                # Resolve against the full roster under the same lock as _post.
+                # A closed seat must never shift a later guest into its place.
+                seats, _ = conference_roster(db, room)
+                targets = [seat_role(seats, seat) for seat in selected]
             if guarded:
                 # Leave key replay and the first-answer decision to link.post.
                 check(key is not None)
@@ -2033,6 +2057,12 @@ def main():
                 sys.exit(
                     "Send not confirmed. Check the host call and paired guests. "
                     "Check lookup before retrying with --joined and the same key and text."
+                )
+            if args.to_seat is not None:
+                sys.exit(
+                    "Send not confirmed. Check the host call and distinct open seats. "
+                    "Use outbox --key KEY --counts to check progress. "
+                    "Retry with the same --to-seat list, key and text."
                 )
             if args.to is not None:
                 sys.exit(

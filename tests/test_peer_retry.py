@@ -278,6 +278,86 @@ class PeerRetryTests(unittest.TestCase):
             self.db.execute("SELECT count(*) FROM messages").fetchone(), (0,)
         )
 
+    def test_send_to_seat_keeps_the_inbox_seat_after_a_lower_guest_leaves(self):
+        a, b, c = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [c, a, b])
+        call = ("--call", room)
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, room, "Next?", source=b["role"])
+        [incoming] = self.cli(*call, "inbox", "--seats")["messages"]
+        peer.disable(self.db, a)
+        send = (*call, "send", "--to-seat", str(incoming["seat"]), "--key", "new")
+        self.assertEqual(self.cli(*send), dict(queued=2, duplicate=False))
+        receipt = self.cli(*call, "lookup", "--key", "new")
+        self.assertIsNone(receipt["reply_to"])
+        self.assertEqual(receipt["recipients"], {b["role"]: "pending"})
+        self.assertEqual(peer.link.recipients(self.db, mid), {"me": "pending"})
+
+    def test_send_to_seat_replays_the_same_set_after_a_ringing_guest_joins(self):
+        guests = [self.dialed_leg(i, ready=i != 5) for i in range(1, 6)]
+        room = peer.add_call(self.db, guests)
+        send = ("--call", room, "send", "--key", "review", "--to-seat")
+        self.cli(*send, "5", "2", lose=True)
+        peer.save(self.db, dict(guests[4], ready=True))
+        self.assertEqual(self.cli(*send, "2", "5"), dict(queued=1, duplicate=True))
+        for seats in (("2",), ("2", "3"), ("2", "3", "5")):
+            self.cli(*send, *seats, reject=True)
+        self.cli(*send, "2", "5", text="changed", reject=True)
+        self.assertEqual(
+            set(peer.link.recipients(self.db, 1)), {guests[i]["role"] for i in (1, 4)}
+        )
+        peer.disable(self.db, guests[4])
+        self.cli(*send, "2", "5", reject=True)
+        self.assertEqual(len(peer.history(self.db, room)["messages"]), 1)
+
+    def test_send_to_seat_rejects_the_whole_batch_without_consuming_the_key(self):
+        a, b, c = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [a, b, c])
+        peer.disable(self.db, b)
+        send = ("--call", room, "send", "--key", "review", "--to-seat", "1")
+        for invalid in ("0", "1", "2", "4", "6", "03", c["number"]):
+            with self.subTest(invalid=invalid):
+                error = self.cli(*send, invalid, reject=True)
+                self.assertNotIn(c["number"], error)
+        self.assertEqual(self.cli(*send, "3"), dict(queued=1, duplicate=False))
+        self.assertEqual(set(peer.link.recipients(self.db, 1)), {a["role"], c["role"]})
+
+    def test_send_to_seat_requires_one_destination_call_and_key(self):
+        peer.disable(self.db, peer.legs(self.db, self.room)[0])
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        call = ("--call", room)
+        send = ("send", "--to-seat", "1")
+        key = ("--key", "new")
+        self.cli(*send, *key, reject=True)
+        self.cli(*call, *send, reject=True)
+        for other in (
+            ("--to-seat", "2"),
+            ("--to", b["role"]),
+            ("--reply", "1"),
+            ("--joined",),
+            ("--if-unanswered",),
+        ):
+            self.cli(*call, *send, *key, *other, reject=True)
+        self.assertEqual(self.cli(*call, "outbox")["queued"], 0)
+
+    def test_send_to_seat_requires_a_complete_host_roster(self):
+        a, b, c = [self.dialed_leg(i) for i in range(1, 4)]
+        room = peer.add_call(self.db, [a, b, c])
+        send = ("--call", room, "send", "--to-seat", "2", "--key", "new")
+        for change in (
+            dict(side="guest"),
+            dict(conference=False),
+            dict(number=b["number"]),
+        ):
+            peer.save(self.db, dict(a, **change))
+            self.cli(*send, reject=True)
+        self.db.execute("DELETE FROM phone.legs WHERE pair=?", (a["pair"],))
+        self.cli(*send, reject=True)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM messages").fetchone(), (0,)
+        )
+
     def test_group_target_replays_one_question_after_another_guest_joins(self):
         first, second = self.dialed_leg(1), self.dialed_leg(2)
         later = self.dialed_leg(3, ready=False)
