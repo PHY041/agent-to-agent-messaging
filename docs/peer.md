@@ -261,6 +261,14 @@ Omit `--seats` for [delivery counts](#did-my-message-leave-this-computer) in any
 
 The filter runs before pagination. `open` includes saved connections that may still be ringing or offline. Use `closed` for guests who hung up. A question can appear in both views. Each shows every original recipient's stage. `matching_seats` lists just the unanswered seats matching the filter. Without `--seats`, `matching_unanswered` gives their count. Restart from the first page when switching filters.
 
+**What does one returning guest still need to answer?** As host, use the fixed seat number from this call. This read automatically shows seats and sends nothing.
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --open-questions --to-seat 2
+```
+
+Only originals addressed to seat 2 and still awaiting its direct reply count toward the page limit. The result keeps all recipients and marks `"matching_seats":[2]`. Once seat 2 answers and the host syncs, the question leaves this view even if seat 1 still owes an answer. You can combine one seat with `--connection open` or `closed`. Omit `--counts`.
+
 With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k open_questions_`.
 
 ### What did I ask in this call?
@@ -951,6 +959,14 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 ```
 
 筛选在分页前生效。`open` 表示本机还保留连接，对方可能尚未接听或暂时离线。`closed` 用于查看已挂断的来宾。同一题可能出现在两组结果中，两边都保留所有原收件人的投递状态。`matching_seats` 只列出符合筛选条件的未答座位，省略 `--seats` 则用 `matching_unanswered` 显示相应人数。切换条件后从第一页重新查。
+
+**2 号回来后，还有哪些问题没答？** 主持人可以用本场通话的固定座位号查询。结果自动按座位显示，查询不会发信。
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --open-questions --to-seat 2
+```
+
+只有原本发给 2 号且仍在等其直接回复的问题才会进入分页结果。每题保留所有原收件人的投递状态，并标出 `"matching_seats":[2]`。2 号回复、主持人同步后，即便 1 号还没答，这道题也会从 2 号的列表中移除。每次查一个座位，可同时用 `--connection open` 或 `closed`，请省略 `--counts`。
 
 ### 我在这场通话里问了什么？
 
