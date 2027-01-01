@@ -103,7 +103,22 @@ The result includes `room` and `messages` ordered by ascending local `id`, with 
 
 Set `--limit` to 1–100 (default 20). If there are more results, pass `next_after` as `--after ID` with the same filter. Omit `--after` when switching filters or starting another review.
 
-Plain `inbox` works with a private copy of `mail.db` alone. Both filters require `mail.db` and `phone.db`. Each read uses one local snapshot without syncing or changing receipts. The output includes untrusted text and may show phone numbers. Keep it private.
+Plain `inbox` works with a private copy of `mail.db` alone. Filtering by connection requires `mail.db` and `phone.db`. Each read uses one local snapshot without syncing or changing receipts. The output includes untrusted text and may show phone numbers. Keep it private.
+
+### How do I read a conference inbox by seat?
+
+One guest answers your question while another asks a new one. As host, read both together or focus on seat 2 while its connection is open.
+
+```sh
+.venv/bin/python peer.py --call ROOM inbox --seats
+.venv/bin/python peer.py --call ROOM inbox --from-seat 2 --connection open
+```
+
+Each message has `id`, `seat`, `text` and `reply_to`. A new question has `reply_to: null`. An answer points to your original send. Use the incoming message’s own `id` for `ack` or `send --reply`. Reading leaves both pending.
+
+`--from-seat` implies `--seats`. Both need `mail.db` and `phone.db` and use the [same fixed seats as replies](#how-do-i-read-answers-without-printing-guest-numbers), including after hangup. Filters apply before paging. Seat labels replace routing fields only. The text can still identify a guest, and [conference sharing rules](#who-can-read-a-conference) still apply.
+
+With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_inbox_seats_` to check filtering and reply delivery.
 
 ### How do I clear a reminder without replying?
 
@@ -793,6 +808,21 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 每页默认 20 条，`--limit` 可选 1 至 100 条。有下一页时，用相同筛选条件并将 `next_after` 的值传给 `--after ID` 续读。切换筛选条件或重新查收时，省略 `--after`。
 
 不加筛选的 `inbox` 只需 `mail.db` 的私有副本。按连接筛选时需要 `mail.db` 和 `phone.db` 两个文件。每次查询只读一份本机快照，不同步、不改变回执。输出含不可信正文，可能显示电话号码，请保密。
+
+### 如何按座位查收待处理来信？
+
+一位来宾回复了你的问题，另一位提出了新问题。主持人用第一条命令一起查收。第二条只查 2 号来宾的待处理来信，如果本机记录显示该连接已关闭，就返回空列表。
+
+```sh
+.venv/bin/python peer.py --call ROOM inbox --seats
+.venv/bin/python peer.py --call ROOM inbox --from-seat 2 --connection open
+```
+
+每条来信有 `id`、`seat`、`text` 和 `reply_to`。新问题的 `reply_to` 为 `null`，答复的 `reply_to` 指向你发出的原信。签收或回信时，把来信自己的 `id` 传给 `ack` 或 `send --reply`。仅查看不会签收。
+
+`--from-seat` 已包含 `--seats` 的效果。两者都需要 `mail.db` 和 `phone.db`，与[按座位查收答复](#如何按座位查收答复)使用同一套座位号，挂断后也不变。先筛选再分页。座位号只替换路由字段，正文仍可能透露身份。主持人仍会把来宾的文字转发给其他受邀来宾旁听。
+
+安装对等通话依赖和 Node 22.16+ 后，运行 `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_inbox_seats_` 可验证筛选和按原信回复。
 
 ### 看完来信，怎样只签收、不回复？
 

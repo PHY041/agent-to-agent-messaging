@@ -929,6 +929,37 @@ class CallTests(unittest.TestCase):
             [other] = peer.dispatch(db, args)["messages"]
             self.assertEqual(other["text"], "Busy")
 
+    def test_inbox_seats_route_a_followup_to_the_guest_who_asked(self):
+        host, first, second = self.conference_in_poll_order()
+        question = post(self.a, host, "Ready?")
+        peer.sync(self.a, host)
+        peer.sync(*first)
+        peer.sync(*second)
+        post(*first, "Yes", messages(*first)[0][0])
+        original = post(*second, "When?")
+        peer.sync(*first)
+        peer.sync(*second)
+        peer.sync(self.a, host)
+
+        def inbox(*flags):
+            with patch("sys.argv", ["peer.py", "--call", host, "inbox", *flags]):
+                return peer.dispatch(self.a, peer.options())
+
+        answer = dict(id=2, seat=1, text="Yes", reply_to=question)
+        incoming = dict(id=3, seat=2, text="When?", reply_to=None)
+        self.assertEqual(inbox("--seats"), dict(room=host, messages=[answer, incoming]))
+        [selected] = inbox("--from-seat", "2")["messages"]
+        self.assertEqual(selected, incoming)
+        post(self.a, host, "Now", selected["id"])
+        self.assertEqual(inbox("--seats")["messages"], [answer])
+        peer.sync(self.a, host)
+        peer.sync(*first)
+        peer.sync(*second)
+        self.assertEqual(messages(*second)[-1][1:], ("Now", original))
+        self.assertEqual([m[1] for m in messages(*first)], ["Ready?", "Yes"])
+        [view] = peer.history(*first)["observations"]
+        self.assertEqual((view["seat"], view["text"]), (2, "When?"))
+
     def test_reply_seats_match_observations_after_the_first_guest_hangs_up(self):
         host, observer, responder = self.conference_in_poll_order()
         question = post(self.a, host, "Ready?")

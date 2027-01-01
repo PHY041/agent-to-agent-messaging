@@ -14,7 +14,7 @@
 
 主持人用 `peer.py --call ROOM send --joined --key review-1` 就能[只问已接听的来宾](docs/peer.md#如何只问已接听的来宾)，无需复制号码。即使后来有人接听，原键重试也不会扩大收件范围。来宾的答复仍会转给全组旁听。
 
-用 `peer.py --call ROOM replies --key review-1 --seats` 查收答复。即使两个人都回复“同意”，主持人也能[按座位区分来宾](docs/peer.md#如何按座位查收答复)，无需显示被叫号码。只看 2 号来宾时用 `--from-seat 2`。正文保持原样。
+主持人用 `peer.py --call ROOM replies --key review-1 --seats` [查收某一问的答复](docs/peer.md#如何按座位查收答复)。想[连同新问题一起查收](docs/peer.md#如何按座位查收待处理来信)，用 `peer.py --call ROOM inbox --seats`。两种查法都用座位号代替来宾号码，正文保持原样。只看 2 号来宾时用 `--from-seat 2`。
 
 需要点名时，用 `peer.py --call ROOM guests` [查看谁已接听](docs/peer.md#怎样只请一位来宾审稿)。输出含号码，请保密。用 `send --to ROLE_A ROLE_B` [同时请两位来宾审稿](docs/peer.md#如何只向几位来宾提同一个问题)，一个原信编号就能分别查投递状态。
 
