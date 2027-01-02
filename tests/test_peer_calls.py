@@ -2166,6 +2166,61 @@ class CallTests(unittest.TestCase):
         self.assertEqual(self.reminder_inbox(guest)["messages"], [row])
         self.assertEqual([file.read_bytes() for file in files], before)
 
+    def test_peer_received_question_reopens_an_acknowledged_reminder_target(self):
+        host, _, _, guest, _ = self.conference()
+        peer.sync(self.a, host)
+        other = peer.add_call(self.b, [dict(pair=wire.new_id(), role="other")])
+        post(self.b, other, "Unrelated")
+
+        def cli(*args):
+            argv = ["peer.py", "--home", str(self.root / "b"), "--call", guest]
+            with (
+                patch("sys.argv", [*argv, *args]),
+                patch.object(peer, "request", side_effect=AssertionError),
+                patch.object(link, "read_note", return_value="Approved"),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                peer.main()
+            return json.loads(output.getvalue())
+
+        with peer.transaction(self.a):
+            original = peer.post(self.a, host, "Draft?", key="peer:first")
+        peer.sync(self.a, host)
+        peer.sync(self.b, guest)
+        [(local, _, _)] = messages(self.b, guest)
+        self.assertNotEqual(local, original)
+        cli("ack", str(local))
+        self.assertEqual(link.recipients(self.b, local), {"me": "acknowledged"})
+        peer.sync(self.a, host)
+        with peer.transaction(self.a):
+            peer.remind(self.a, host, "peer:first", "peer:nudge", "Please check")
+        peer.sync(self.a, host)
+        peer.sync(self.b, guest)
+        [notice] = self.reminder_inbox(guest)["messages"]
+        self.assertEqual(notice["reminder_for"], local)
+        self.b.close()
+        question = cli("received-question", "--id", str(notice["reminder_for"]))
+        self.assertEqual(question, dict(id=local, text="Draft?"))
+        self.b = self.phone("b")
+        self.assertEqual(link.recipients(self.b, local), {"me": "acknowledged"})
+        reply = (
+            "send",
+            "--reply",
+            str(question["id"]),
+            "--if-unanswered",
+            "--key",
+            "done",
+        )
+        sent = cli(*reply)
+        self.assertEqual(peer.sync(self.b, guest)["uploaded_messages"], 1)
+        self.assertEqual(cli(*reply), dict(sent, duplicate=True))
+        self.assertEqual(peer.sync(self.b, guest)["uploaded_messages"], 0)
+        peer.sync(self.a, host)
+        [_, _, (_, text, parent)] = messages(self.a, host)
+        self.assertEqual((text, parent), ("Approved", original))
+        status = peer.outbox(self.a, host, mid=original, counts=True)
+        self.assertEqual(status["counts"]["answered"], 1)
+
     def test_reminder_context_preserves_a_full_length_message_for_older_guests(self):
         host, _, _, guest, _ = self.conference()
         peer.sync(self.a, host)

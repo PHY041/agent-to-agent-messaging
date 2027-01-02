@@ -2646,6 +2646,126 @@ class PeerRetryTests(unittest.TestCase):
         self.assertEqual(peer.link.recipients(self.db, last), {"me": "pending"})
         self.assertEqual(peer.legs(self.db, self.room), [])
 
+    def test_peer_received_question_reads_all_receipt_states_in_request_order(self):
+        with peer.transaction(self.db):
+            rows = [
+                dict(
+                    id=peer.post(self.db, self.room, f"第 {i} 题？", source="friend"),
+                    text=f"第 {i} 题？",
+                )
+                for i in range(21)
+            ]
+            peer.post(self.db, self.room, "Done", rows[1]["id"])
+        self.cli(*self.call, "ack", str(rows[2]["id"]))
+        files = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [f.read_bytes() for f in files]
+        read = (*self.call, "received-question")
+        ids = [str(row["id"]) for row in reversed(rows)]
+        self.assertEqual(
+            self.cli(*read, "--ids", *ids[1:]), dict(messages=rows[-2::-1])
+        )
+        self.assertEqual(self.cli(*read, "--ids", ids[-1]), dict(messages=[rows[0]]))
+        self.assertEqual(self.cli(*read, "--id", ids[-2]), rows[1])
+        self.cli(*read, "--ids", *ids, reject=True)
+        self.assertEqual([f.read_bytes() for f in files], before)
+
+    def test_peer_received_question_requires_exact_ids_and_a_call(self):
+        with peer.transaction(self.db):
+            mid = str(peer.post(self.db, self.room, "Original", source="friend"))
+        read = ("received-question", "--id", mid)
+        self.cli(*read, reject=True)
+        for flags in (
+            (),
+            ("--ids",),
+            ("--ids", mid, mid),
+            ("--id", mid, "--ids", mid),
+            ("--id", mid, "--id", mid),
+            ("--ids", mid, "--ids", mid),
+            ("--i", mid),
+            *(("--id", value) for value in ("0", "-1", "999", str(2**63), "Original")),
+        ):
+            with self.subTest(flags=flags):
+                self.cli(
+                    *self.call,
+                    "received-question",
+                    *flags,
+                    text="Original",
+                    reject=True,
+                )
+        self.assertEqual(
+            self.cli(*self.call, *read), dict(id=int(mid), text="Original")
+        )
+
+    def test_peer_received_question_uses_only_the_committed_mailbox(self):
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "Saved", source="friend")
+        read = (*self.call, "received-question", "--id", str(mid))
+        with peer.transaction(self.db):
+            self.db.execute("UPDATE messages SET body='New' WHERE id=?", (mid,))
+            self.assertEqual(self.cli(*read), dict(id=mid, text="Saved"))
+        copy = self.home / "copy"
+        self.cli(*read, profile=copy, reject=True)
+        self.assertFalse(copy.exists())
+        copy.mkdir(mode=0o700)
+        raw = (self.home / "mail.db").read_bytes()
+        (copy / "mail.db").write_bytes(raw)
+        self.assertEqual(self.cli(*read, profile=copy), dict(id=mid, text="New"))
+        self.assertEqual((copy / "mail.db").read_bytes(), raw)
+        self.assertFalse((copy / "phone.db").exists())
+
+    def test_peer_received_question_rejects_mixed_selections_without_partial_text(self):
+        other = self.new_call()
+        with peer.transaction(self.db):
+            first = peer.post(self.db, self.room, "Private", source="friend")
+            sent = peer.post(self.db, self.room, "Outgoing")
+            reply = peer.post(self.db, self.room, "Response", sent, "friend")
+            foreign = peer.post(self.db, other, "Elsewhere", source="friend")
+            broken = peer.post(self.db, self.room, "Invalid", source="friend")
+            self.db.execute(
+                "UPDATE messages SET body=CAST(x'80' AS TEXT) WHERE id=?", (broken,)
+            )
+        read = (*self.call, "received-question", "--ids", str(first))
+        self.assertEqual(
+            self.cli(*read), dict(messages=[dict(id=first, text="Private")])
+        )
+        for invalid in (sent, reply, foreign, broken):
+            error = self.cli(*read, str(invalid), text="Private", reject=True)
+            for word in ("Outgoing", "Response", "Elsewhere", self.room):
+                self.assertNotIn(word, error)
+
+    def test_peer_received_question_verifies_the_sender_and_delivery_before_reading(
+        self,
+    ):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, room, "Review", source=a["role"])
+            hidden = peer.link.handle(
+                self.db,
+                Namespace(
+                    action="send",
+                    room=room,
+                    role=a["role"],
+                    key="other",
+                    text="For another recipient",
+                    to=[b["role"]],
+                ),
+            )["id"]
+        read = ("--call", room, "received-question", "--ids", str(mid))
+        self.assertEqual(self.cli(*read), dict(messages=[dict(id=mid, text="Review")]))
+        self.cli(*read, str(hidden), text="Review", reject=True)
+        for update, value, old in (
+            ("UPDATE messages SET source=? WHERE id=?", "unknown", a["role"]),
+            ("UPDATE messages SET source=? WHERE id=?", "me", a["role"]),
+            ("UPDATE deliveries SET status=? WHERE message=?", "answered", "pending"),
+            ("UPDATE deliveries SET status=? WHERE message=?", "bad", "pending"),
+        ):
+            with self.subTest(value=value):
+                self.db.execute(update, (value, mid))
+                error = self.cli(*read, text="Review", reject=True)
+                self.assertNotIn(a["number"], error)
+                self.db.execute(update, (old, mid))
+
     def test_peer_sent_question_reopens_an_outbox_id_without_changing_receipts(self):
         text = "请审第二稿？"
         mid = self.cli(*self.call, "send", "--key", "review", text=text)["queued"]
