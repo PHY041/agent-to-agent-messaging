@@ -992,19 +992,35 @@ def valid_sent_questions(data, ids):
     )
 
 
-def _read_sent_questions(db, room, role, mid, ids):
+def _read_questions(db, args, roles):
+    room, role = args.room, args.role
+    mid, ids = getattr(args, "id", None), getattr(args, "ids", None)
     require((mid is None) != (ids is None), "Choose one ID or --ids")
     selected = [mid] if ids is None else ids
     require(isinstance(selected, list), "Use a list of message IDs")
     marks = id_placeholders(selected, limit=SENT_QUESTION_LIMIT)
-    bodies = dict(
-        db.execute(
-            f"""SELECT id, body FROM messages
-                WHERE room=? AND source=? AND reply_to IS NULL AND id IN ({marks})""",
-            (room, role, *selected),
+    if args.action == "sent-question":
+        query = f"""SELECT id, body FROM messages
+            WHERE room=? AND source=? AND reply_to IS NULL AND id IN ({marks})"""
+        unavailable = "Original unavailable for this sender"
+    else:
+        # Verify every original and receipt before reading any bodies. Keep
+        # both the outstanding and the completed IDs in this read-only view.
+        _outstanding_ids(db, room, role, selected, replies=False)
+        senders = db.execute(
+            f"SELECT source FROM messages WHERE room=? AND id IN ({marks})",
+            (room, *selected),
         )
-    )
-    require(len(bodies) == len(selected), "Original unavailable for this sender")
+        require(
+            all(sender in roles and sender != role for (sender,) in senders),
+            "Invalid sender",
+        )
+        query = f"""SELECT m.id, m.body FROM messages m
+            JOIN deliveries d ON d.message=m.id
+            WHERE m.room=? AND d.role=? AND m.reply_to IS NULL AND m.id IN ({marks})"""
+        unavailable = "Original unavailable for this recipient"
+    bodies = dict(db.execute(query, (room, role, *selected)))
+    require(len(bodies) == len(selected), unavailable)
     data = dict(messages=[dict(id=i, text=bodies[i]) for i in selected])
     require(valid_sent_questions(data, selected), "Invalid original message")
     return data["messages"][0] if ids is None else data
@@ -1669,10 +1685,8 @@ def handle(db, args):
             args.before,
             recipient_selection=getattr(args, "recipient_selection", None),
         )
-    if action == "sent-question":
-        return _read_sent_questions(
-            db, room, args.role, getattr(args, "id", None), getattr(args, "ids", None)
-        )
+    if action in ("sent-question", "received-question"):
+        return _read_questions(db, args, roles)
     if action == "send":
         targets = set(args.to)
         require(

@@ -1647,18 +1647,31 @@ def options():
             "or a saved receipt. Prints the original text without syncing or changing receipts."
         ),
     )
-    originals = original.add_mutually_exclusive_group(required=True)
-    originals.add_argument(
-        "--id", action=SingleOption, type=link.selector_id, help="One local original ID"
+    received = subs.add_parser(
+        "received-question",
+        allow_abbrev=False,
+        help="Read selected original messages addressed to you",
+        description=(
+            "Use --call ROOM and local IDs from inbox or reminder_for. Read pending, "
+            "acknowledged or answered originals without syncing or changing receipts."
+        ),
     )
-    originals.add_argument(
-        "--ids",
-        action=SingleOption,
-        type=link.selector_id,
-        nargs="+",
-        metavar="ID",
-        help=f"Read 1-{link.SENT_QUESTION_LIMIT} distinct originals in request order",
-    )
+    for command in (original, received):
+        originals = command.add_mutually_exclusive_group(required=True)
+        originals.add_argument(
+            "--id",
+            action=SingleOption,
+            type=link.selector_id,
+            help="One local original ID",
+        )
+        originals.add_argument(
+            "--ids",
+            action=SingleOption,
+            type=link.selector_id,
+            nargs="+",
+            metavar="ID",
+            help=f"Read 1-{link.SENT_QUESTION_LIMIT} distinct originals in request order",
+        )
     inspect = subs.add_parser(
         "outbox", allow_abbrev=False, help="Check local delivery stages for one call"
     )
@@ -1871,7 +1884,16 @@ def options():
         if args.call is not None or not RETRY_KEY.fullmatch(args.key):
             parser.error("use calls with a valid dial --key KEY and omit --call")
     needs_call = (
-        args.command in ("inbox", "replies", "sent-question", "outbox", "ack", "guests")
+        args.command
+        in (
+            "inbox",
+            "replies",
+            "sent-question",
+            "received-question",
+            "outbox",
+            "ack",
+            "guests",
+        )
         or (
             args.command not in ("dial", "calls")
             and getattr(args, "key", None) is not None
@@ -2530,7 +2552,7 @@ def dispatch(db, args):
             ),
         )
         return seat_replies(db, page, seats) if seats is not None else page
-    if op == "sent-question":
+    if op in ("sent-question", "received-question"):
         check(args.call)
         return link.handle(
             db,
@@ -2664,6 +2686,7 @@ def main():
             "inbox",
             "replies",
             "sent-question",
+            "received-question",
         ):
             check_home(args.home)
             database = link.read_snapshot(args.home / "mail.db")
@@ -2779,10 +2802,11 @@ def main():
                 "Cannot read replies. Check the profile, call, original key or ID, "
                 "recipient and page options."
             )
-        if args.command == "sent-question":
+        if args.command in ("sent-question", "received-question"):
+            direction = "sent" if args.command == "sent-question" else "received"
             sys.exit(
                 "Cannot read the selected originals. Check the profile and call. "
-                f"Use 1-{link.SENT_QUESTION_LIMIT} distinct local IDs of originals you sent."
+                f"Use 1-{link.SENT_QUESTION_LIMIT} distinct local IDs of originals you {direction}."
             )
         if args.command == "dial" and args.key is not None:
             sys.exit(

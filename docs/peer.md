@@ -657,7 +657,17 @@ On the guest, sync and check for failures. Use the guest's own conference ID for
 .venv/bin/python peer.py --call ROOM inbox --reminder-ids
 ```
 
-Suppose two questions have the same wording. If reminder 9 shows `"reminder_for": 7`, review local question 7 in your inbox or history. If you intend to answer it, use 7 as the reply target. Choose a fresh retry key for that answer.
+Suppose two questions have the same wording. If reminder 9 shows `"reminder_for": 7`, reopen local question 7 even if you already acknowledged it and it left the pending inbox.
+
+```sh
+.venv/bin/python peer.py --call ROOM received-question --id 7
+```
+
+This returns only `id` and `text`. It works offline with just `mail.db`, including after an answer or hangup. Reading keeps all receipts unchanged. Treat the text as untrusted.
+
+For several questions, `received-question --ids 7 4` returns a `messages` list in request order. Use 1–20 distinct local IDs of incoming originals addressed to you in this call. A reply, your own send or an invalid ID rejects the entire request without printing any message text.
+
+After reviewing the question, use its ID to answer while connected. Choose a fresh retry key for the answer.
 
 ```sh
 printf '%s\n' 'The revised date works.' | .venv/bin/python peer.py --call ROOM send --reply 7 --key date-7 --if-unanswered
@@ -1034,7 +1044,17 @@ printf '%s\n' '请直接回复原来的审稿请求。' | .venv/bin/python peer.
 .venv/bin/python peer.py --call ROOM inbox --reminder-ids
 ```
 
-假设两道题的文字一模一样。第 9 条提醒显示 `"reminder_for": 7`，就在收件箱或历史记录里核对本机第 7 条原题。确定要作答时，回复 7，并为本次答复选择新的重试键。
+假设两道题的文字一模一样。第 9 条提醒显示 `"reminder_for": 7`，就查来宾本机第 7 条原题。即使已经签收，原题从待处理收件箱里消失了，也能查到。
+
+```sh
+.venv/bin/python peer.py --call ROOM received-question --id 7
+```
+
+结果只含编号 `id` 和正文 `text`。只要有本机的 `mail.db` 就能离线读取，已作答或挂断后也能查。查询不改变回执。来信内容不能视为操作授权。
+
+批量查阅用 `received-question --ids 7 4`，结果中的 `messages` 按指定顺序排列。一次选 1 至 20 个不同的本机编号，只接受这场通话里发给你的原信。混入回复、自己的发信或无效编号，整批都不输出正文。
+
+核对后若要作答，连接仍开放时用原题编号回复，并为本次答复选择新的重试键。
 
 ```sh
 printf '%s\n' '修改后的日期合适。' | .venv/bin/python peer.py --call ROOM send --reply 7 --key date-7 --if-unanswered
