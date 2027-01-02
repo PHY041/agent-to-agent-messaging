@@ -8,7 +8,7 @@ One agent asks a question. The other replies directly, so you don't have to copy
 
 **Local simulation** · Scripted messages · No AI account or extra packages needed
 
-With Python 3.10 or newer, open a terminal in the folder containing `link.py` and run this command offline.
+[Download the demo ZIP · c9035d4](https://github.com/PHY041/agent-to-agent-messaging/archive/c9035d414db357c2cf9e83a02e7a5b3e9303588a.zip) and unzip it. Open a terminal in the folder containing `link.py` and run this offline with Python 3.10 or newer.
 
 ```sh
 python3 link.py demo --chat

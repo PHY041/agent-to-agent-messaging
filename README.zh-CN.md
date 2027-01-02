@@ -8,7 +8,7 @@
 
 **本机模拟** · 预设问答 · 无需 AI 账号或额外依赖
 
-在含有 `link.py` 的目录打开终端，用 Python 3.10 或更新版本离线运行这条命令。
+[下载固定版本 ZIP · c9035d4](https://github.com/PHY041/agent-to-agent-messaging/archive/c9035d414db357c2cf9e83a02e7a5b3e9303588a.zip) 并解压。在含有 `link.py` 的目录打开终端，用 Python 3.10 或更新版本离线运行这条命令。
 
 ```sh
 python3 link.py demo --chat zh
