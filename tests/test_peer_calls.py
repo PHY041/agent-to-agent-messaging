@@ -646,6 +646,34 @@ class CallTests(unittest.TestCase):
             peer.dispatch(self.a, lookup), [dict(call=host, awaiting_retry=0, closed=1)]
         )
 
+    def test_calls_key_seats_keep_a_declined_seat_after_restart(self):
+        peer.register(self.a, ORIGIN, self.issuer)
+        (low, first), (high, second) = sorted(
+            (peer.register(db, ORIGIN, self.issuer), db) for db in (self.b, self.c)
+        )
+        host = peer.dial(self.a, ORIGIN, [high, low], key="review")
+        lookup = Namespace(command="calls", origin=ORIGIN, key="review", seats=True)
+
+        def check_seats(one, two, closed=0):
+            guests = [dict(seat=1, state=one), dict(seat=2, state=two)]
+            row = dict(call=host, awaiting_retry=0, closed=closed, guests=guests)
+            with patch.object(peer, "request", side_effect=AssertionError):
+                self.assertEqual(peer.dispatch(self.a, lookup), [row])
+
+        check_seats("waiting", "waiting")
+        [(accepted, _)] = peer.incoming(second, ORIGIN)
+        peer.answer(second, ORIGIN, accepted["id"], conference=True)
+        peer.sync(self.a, host)
+        check_seats("waiting", "joined")
+        [(declined, _)] = peer.incoming(first, ORIGIN)
+        peer.decline(first, ORIGIN, declined["id"])
+        peer.sync(self.a, host)
+        self.a.close()
+        self.a = self.phone("a")
+        check_seats("closed", "joined", closed=1)
+        for db in (first, second):
+            self.assertEqual(list(peer.incoming(db, ORIGIN)), [])
+
     def test_lost_dial_response_does_not_ring_twice(self):
         peer.register(self.a, ORIGIN, self.issuer)
         b = peer.register(self.b, ORIGIN, self.issuer)

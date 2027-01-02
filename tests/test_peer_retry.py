@@ -272,6 +272,77 @@ class PeerRetryTests(unittest.TestCase):
         self.assertEqual(self.cli(*read), [])
         self.assertEqual(phone.read_bytes(), previous)
 
+    def test_calls_key_seats_show_all_original_positions_in_one_snapshot(self):
+        joined = self.dialed_leg(2)
+        waiting = self.dialed_leg(3, ready=False)
+        retry = dict(self.dialed_leg(4, ready=False), dial={"box": "private"})
+        first = self.dialed_leg(1)
+        room = peer.add_call(self.db, [waiting, first, retry, joined])
+        self.db.execute("INSERT INTO phone.dial_keys VALUES ('review',?)", (room,))
+        peer.disable(self.db, first)
+        read = ("calls", "--key", "review")
+        original = dict(call=room, awaiting_retry=1, closed=1)
+        guests = [
+            dict(seat=1, state="closed"),
+            dict(seat=2, state="joined"),
+            dict(seat=3, state="waiting"),
+            dict(seat=4, state="unconfirmed"),
+        ]
+        self.assertEqual(self.cli(*read), [original])
+        files = [self.home / name for name in ("phone.db", "mail.db")]
+        before = [f.read_bytes() for f in files]
+        self.assertEqual(self.cli(*read, "--seats"), [dict(original, guests=guests)])
+        self.assertEqual([f.read_bytes() for f in files], before)
+        with peer.transaction(self.db):
+            for state in (joined, waiting, retry):
+                peer.disable(self.db, state)
+            self.assertEqual(
+                self.cli(*read, "--seats"), [dict(original, guests=guests)]
+            )
+        closed = [dict(seat=i, state="closed") for i in range(1, 5)]
+        self.assertEqual(
+            self.cli(*read, "--seats"),
+            [dict(call=room, awaiting_retry=0, closed=4, guests=closed)],
+        )
+        self.db.execute("DELETE FROM phone.legs WHERE pair=?", (first["pair"],))
+        self.cli(*read, "--seats", reject=True)
+
+    def test_calls_key_seats_require_a_conference_and_never_guess_a_key(self):
+        fresh = self.home / "unused"
+        read = ("calls", "--seats", "--key", "review")
+        self.assertEqual(self.cli(*read, profile=fresh), [])
+        for invalid in (
+            ("calls", "--seats"),
+            ("calls", "--seats", "--pending"),
+            ("calls", "--seats", "--uploads"),
+            ("calls", "--seats", "--open-questions"),
+            (*self.call, *read),
+        ):
+            self.cli(*invalid, profile=fresh, reject=True)
+        self.assertFalse(fresh.exists())
+        self.assertEqual(self.cli(*read), [])
+        room = peer.add_call(self.db, [self.dialed_leg(1, conference=False)])
+        self.db.execute("INSERT INTO phone.dial_keys VALUES ('review',?)", (room,))
+        error = self.cli(*read, reject=True)
+        self.assertIn("conference", error)
+        self.assertNotIn(room, error)
+        self.assertNotIn("review", error)
+        self.db.execute("DROP TABLE phone.dial_keys")
+        self.assertEqual(self.cli(*read), [])
+
+    def test_calls_key_seats_reject_malformed_guest_states_as_a_unit(self):
+        first, last = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [first, last])
+        self.db.execute("INSERT INTO phone.dial_keys VALUES ('review',?)", (room,))
+        read = ("calls", "--key", "review", "--seats")
+        self.assertEqual(len(self.cli(*read)[0]["guests"]), 2)
+        for change in (dict(ready=1), dict(side="guest"), dict(pending={})):
+            peer.save(self.db, dict(last, **change))
+            error = self.cli(*read, reject=True)
+            self.assertNotIn(first["number"], error)
+            self.assertNotIn(last["number"], error)
+            self.assertNotIn(room, error)
+
     def test_peer_rate_limit_counts_only_dials_still_pending_on_this_call(self):
         a, b = [dict(self.dialed_leg(i, ready=False), dial={}) for i in (1, 2)]
         room = peer.add_call(self.db, [a, b])
