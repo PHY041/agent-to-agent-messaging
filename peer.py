@@ -151,6 +151,10 @@ def store(home):
         # and expected size here so an older broadcast cannot pass as --joined.
         db.execute("""CREATE TABLE IF NOT EXISTS phone.joined_sends (
             mid INTEGER PRIMARY KEY, room TEXT NOT NULL, total INTEGER NOT NULL)""")
+        # A reminder's original audience can shrink before its receipt is retried.
+        db.execute("""CREATE TABLE IF NOT EXISTS phone.reminders (
+            mid INTEGER PRIMARY KEY, room TEXT NOT NULL,
+            question INTEGER NOT NULL, total INTEGER NOT NULL)""")
     return db
 
 
@@ -1553,6 +1557,15 @@ def options():
         ),
     )
     destination.add_argument(
+        "--remind",
+        action=SingleOption,
+        metavar="QUESTION_KEY",
+        help=(
+            "With --call ROOM and a new --key KEY, remind only original guests "
+            "without a locally recorded answer. Sync first. Guest replies are shared."
+        ),
+    )
+    destination.add_argument(
         "--same-recipients",
         action=SingleOption,
         metavar="QUESTION_KEY",
@@ -1828,6 +1841,7 @@ def options():
         or getattr(args, "joined", False)
         or getattr(args, "joined_from", None) is not None
         or getattr(args, "same_recipients", None) is not None
+        or getattr(args, "remind", None) is not None
     )
     if args.call == "" or (needs_call and not args.call):
         parser.error("specify --call ROOM before the command, using the ID from calls")
@@ -1870,15 +1884,19 @@ def options():
             parser.error(
                 "outbox --counts requires --id, --ids, --key, --uploads or --open-questions"
             )
-    if args.command == "send" and args.same_recipients is not None:
-        if (
-            not RETRY_KEY.fullmatch(args.same_recipients)
-            or not RETRY_KEY.fullmatch(args.key or "")
-            or args.same_recipients == args.key
+    if args.command == "send":
+        for option, source in (
+            ("--remind", args.remind),
+            ("--same-recipients", args.same_recipients),
         ):
-            parser.error(
-                "--same-recipients requires a question key and a different --key KEY"
-            )
+            if source is not None and (
+                not RETRY_KEY.fullmatch(source)
+                or not RETRY_KEY.fullmatch(args.key or "")
+                or source == args.key
+            ):
+                parser.error(
+                    f"{option} requires a question key and a different --key KEY"
+                )
     if args.command == "send" and not RETRY_KEY.fullmatch(args.key or ""):
         if args.joined_from is not None:
             parser.error("--joined-from requires a valid --key KEY")
@@ -2049,6 +2067,60 @@ def snapshot_targets(db, room, raw):
     return targets
 
 
+def keyed_question(db, room, key):
+    """Read a local host selection without loading the original text."""
+    row = db.execute(
+        """SELECT m.id, m.reply_to, j.total, r.total FROM messages m
+           LEFT JOIN phone.joined_sends j ON j.room=m.room AND j.mid=m.id
+           LEFT JOIN phone.reminders r ON r.room=m.room AND r.mid=m.id
+           WHERE m.room=? AND m.source='me' AND m.token=?""",
+        (room, key),
+    ).fetchone()
+    if row is None:
+        return None
+    mid, parent, joined, reminder = row
+    check(parent is None)
+    return mid, joined, reminder
+
+
+def remind(db, room, question_key, key, text):
+    """Select and queue under one write lock. Recover a prior send before filtering."""
+    seats, active = conference_roster(db, room)
+    original = keyed_question(db, room, question_key)
+    check(original is not None)
+    question, joined, reminder = original
+    [receipt] = link.question_receipts(db, room, [question], set(seats))
+    recipients = receipt["recipients"]
+    check(all(n is None or n == len(recipients) for n in (joined, reminder)))
+    check(set(recipients.values()) <= {"pending", "acknowledged", "answered"})
+    outstanding = [role for role, state in recipients.items() if state != "answered"]
+    previous = db.execute(
+        """SELECT m.id, m.body=?, r.question, r.total FROM messages m
+           LEFT JOIN phone.reminders r ON r.room=m.room AND r.mid=m.id
+           WHERE m.room=? AND m.source='me' AND m.token=?""",
+        (text, room, key),
+    ).fetchone()
+    if previous is not None:
+        mid, same_text, source, total = previous
+        check(same_text and source == question)
+        sent = _outbox_recipients(db, room, mid=mid)[mid]
+        check(
+            len(sent) == total and set(outstanding) <= sent.keys() <= recipients.keys()
+        )
+        return dict(queued=mid, duplicate=True, total=total)
+    if not outstanding:
+        return dict(queued=None, duplicate=False, total=0)
+    paired = {g["role"] for g in active if g["state"] == "joined"}
+    check(set(outstanding) <= paired)
+    result = _post(db, room, text, None, "me", key, False, targets=outstanding)
+    mid = result["id"]
+    db.execute(
+        "INSERT INTO phone.reminders(mid,room,question,total) VALUES(?,?,?,?)",
+        (mid, room, question, len(outstanding)),
+    )
+    return dict(queued=mid, duplicate=False, total=len(outstanding))
+
+
 def joined_targets(db, room, key, *, reuse=False):
     """Only a first --joined send may select the current group."""
     joined = [
@@ -2057,21 +2129,17 @@ def joined_targets(db, room, key, *, reuse=False):
         if guest["state"] == "joined"
     ]
     check(joined)
-    previous = db.execute(
-        """SELECT m.id, m.reply_to, j.total FROM messages m
-           LEFT JOIN phone.joined_sends j ON j.room=m.room AND j.mid=m.id
-           WHERE m.room=? AND m.source='me' AND m.token=?""",
-        (room, key),
-    ).fetchone()
+    previous = keyed_question(db, room, key)
     if previous is None:
         check(not reuse)
         return joined
-    mid, parent, total = previous
-    check(parent is None)
+    mid, total, reminder = previous
     original = list(_outbox_recipients(db, room, mid=mid)[mid])
     # Explicit seat selections and broadcasts have no --joined count.
     if not reuse or total is not None:
         check(len(original) == total)
+    if reminder is not None:
+        check(len(original) == reminder)
     check(set(original) <= set(joined))
     return original
 
@@ -2417,8 +2485,15 @@ def dispatch(db, args):
         snapshot = getattr(args, "joined_from", None)
         selected = getattr(args, "to_seat", None)
         previous = getattr(args, "same_recipients", None)
+        reminder = getattr(args, "remind", None)
         selectors = sum(
-            (joined, selected is not None, snapshot is not None, previous is not None)
+            (
+                joined,
+                selected is not None,
+                snapshot is not None,
+                previous is not None,
+                reminder is not None,
+            )
         )
         if selectors:
             check(
@@ -2428,11 +2503,13 @@ def dispatch(db, args):
                 and not guarded
                 and selectors == 1
             )
-        if previous is not None:
-            check(previous != args.key)
+        if previous is not None or reminder is not None:
+            check(args.key not in (previous, reminder))
         check(args.reply is None or args.reply > 0)
         text = link.read_note()
         with transaction(db):
+            if reminder is not None:
+                return remind(db, room, message_token(reminder), key, text)
             if joined:
                 targets = joined_targets(db, room, key)
             elif previous is not None:
@@ -2464,7 +2541,9 @@ def dispatch(db, args):
             elif not joined and result["duplicate"]:
                 check(
                     not db.execute(
-                        "SELECT 1 FROM phone.joined_sends WHERE mid=?", (result["id"],)
+                        """SELECT 1 FROM phone.joined_sends WHERE mid=?
+                           UNION ALL SELECT 1 FROM phone.reminders WHERE mid=?""",
+                        (result["id"], result["id"]),
                     ).fetchone()
                 )
             return receipt
@@ -2632,6 +2711,12 @@ def main():
                 "No receipt verified. Check the profile, call and original retry key."
             )
         if args.command == "send":
+            if args.remind is not None:
+                sys.exit(
+                    "Reminder not confirmed. Check the host question and pairing "
+                    "with outbox --key QUESTION_KEY --seats. Check outbox --key KEY --seats "
+                    "before retrying with both keys and the same text."
+                )
             if args.same_recipients is not None:
                 sys.exit(
                     "Send not confirmed. Check outbox --key QUESTION_KEY --seats "

@@ -630,6 +630,25 @@ Plain `run` can start the next cycle immediately to forward it. For manual sync,
 
 **Can we start before everyone picks up?** Yes. If two guests have joined and a third is still ringing, the host can forward the first two guests’ replies in an early cycle. That cycle counts the third guest in `waiting` without checking their status or sending them text. The host checks new acceptances at the next regular poll. If `--cycles` runs out first, sync again. After accepting, the late guest can receive earlier turns.
 
+### How do I remind only guests who have not answered?
+
+A reviewer may answer while you draft a reminder. On the host, sync the conference and check for failures first. Replace `ROOM` with the local conference ID and `review-1` with the original host question's message key.
+
+```sh
+.venv/bin/python peer.py --call ROOM sync
+```
+
+Use a new key for the reminder. The host checks replies again when queuing it.
+
+```sh
+printf '%s\n' 'Please reply to the original review request.' | .venv/bin/python peer.py --call ROOM send --remind review-1 --key nudge-1
+```
+
+- Only original recipients with no direct answer recorded locally are eligible. An acknowledgment still counts as unanswered. If any eligible guest is unpaired, the whole send fails. Unsynced answers cannot prevent a reminder. Later answers do not cancel a queued message.
+- If everyone answered, `queued: null` and `total: 0` mean nothing was queued and the new key is unused. Otherwise, check `outbox --key nudge-1 --seats` in the same call. Sync or run the worker for delivery.
+- After lost output, repeat both keys and the same text. A queued reminder keeps its original ID and recipient count even after more replies arrive. A new key requests another reminder.
+- The reminder is a separate message. Replying to it leaves the original question open. **Guests' replies and quotes are shared with the conference.**
+
 ### How do I ask the same guests again?
 
 The host sent `draft-1` to two reviewers. A third guest has since joined, and the host has restarted without the saved seat list. Use the same local profile and conference ID. Supply the earlier **message key** and a fresh key for the new question.
@@ -967,6 +986,25 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 `rate_limited` 已计入拨号结果的 `awaiting_retry` 或多人同步结果的 `failed`，请勿重复相加。其他已接听的来宾可以继续对话。普通超时和其他 HTTP 错误不会增加这个数字。值为零时省略该字段。
 
 后台每轮以最后一次同步为准。只剩一条活动连接时，遇到 429 的 `sync` 仍会报错退出，后台程序会在标准错误中提示。待接来电数和消息队列也有[上限](#relay-limits-and-privacy)，仅凭 429 无法确定具体原因或恢复时间。
+
+### 如何只提醒还没答复的来宾？
+
+写提醒时，可能又有人交了答复。主持人先同步并检查是否有失败。用本机会议编号替换 `ROOM`，用主持人原问题的消息键替换 `review-1`。
+
+```sh
+.venv/bin/python peer.py --call ROOM sync
+```
+
+给提醒取一个新键。客户端会在入队时再次核对原题的回复。
+
+```sh
+printf '%s\n' '请直接回复原来的审稿请求。' | .venv/bin/python peer.py --call ROOM send --remind review-1 --key nudge-1
+```
+
+- 只提醒主持人本机尚未收到原题直接答复的原收件人。仅签收仍算未答。任何一位待提醒者尚未配对或已退出，整批都不会入队。尚未同步的答复无法阻止提醒，入队后的答复也不会自动撤回提醒。
+- 全部已答时返回 `queued: null` 和 `total: 0`，不发消息，也不占用新键。若已入队，在同一通话中用 `outbox --key nudge-1 --seats` 查看收件人，继续同步或运行后台程序完成投递。
+- 如果丢了结果，保留两个键和正文重试。即使有人后来补答，也会返回第一次入队的编号和人数。换新键会重新发起一次提醒。
+- 提醒是独立消息。只回复提醒，原题仍算未答。**来宾的答复及其中的引文仍会转给全组旁听。**
 
 ### 如何向上一题的收件人追问？
 

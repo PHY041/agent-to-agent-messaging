@@ -633,6 +633,155 @@ class PeerRetryTests(unittest.TestCase):
             self.cli(*send, "--key", "ask"), dict(queued=1, duplicate=False, total=2)
         )
 
+    def test_send_remind_rechecks_after_input_and_skips_a_completed_question(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        call = ("--call", room)
+        self.cli(*call, "send", "--to-seat", "2", "--key", "first")
+        args = Namespace(
+            command="send",
+            origin=peer.DEFAULT,
+            call=room,
+            reply=None,
+            remind="first",
+            key="notice",
+        )
+
+        def finish_while_typing():
+            with closing(peer.store(self.home)) as other, peer.transaction(other):
+                peer.post(other, room, "Done", 1, source=b["role"])
+            return "Any news?"
+
+        with patch.object(peer.link, "read_note", side_effect=finish_while_typing):
+            result = peer.dispatch(self.db, args)
+        self.assertEqual(result, dict(queued=None, duplicate=False, total=0))
+        self.cli(*call, "lookup", "--key", "notice", reject=True)
+        self.assertEqual(len(peer.history(self.db, room)["messages"]), 2)
+
+    def test_send_remind_replays_after_concurrent_retries_answers_and_hangup(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        call = ("--call", room)
+        self.cli(*call, "send", "--joined", "--key", "first")
+        self.cli(*call, "send", "--key", "other")
+        send = (*call, "send", "--remind", "first", "--key", "notice")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(self.cli, *send) for _ in range(2)]
+        self.assertCountEqual(
+            [a.result() for a in attempts],
+            [dict(queued=3, total=2, duplicate=d) for d in (True, False)],
+        )
+        self.cli(*call, "send", "--remind", "other", "--key", "notice", reject=True)
+        self.cli(*call, "send", "--remind", "first", "--key", "other", reject=True)
+        self.cli(
+            *call, "send", "--same-recipients", "first", "--key", "notice", reject=True
+        )
+        with peer.transaction(self.db):
+            for leg in (a, b):
+                peer.post(self.db, room, "Done", 1, source=leg["role"])
+                peer.disable(self.db, leg)
+        self.cli(*send, text="changed", reject=True)
+        self.assertEqual(self.cli(*send), dict(queued=3, total=2, duplicate=True))
+        self.assertEqual(len(peer.history(self.db, room)["messages"]), 5)
+
+    def test_send_remind_requires_all_outstanding_seats_including_acknowledged(self):
+        a, b, c = (
+            self.dialed_leg(1),
+            self.dialed_leg(2),
+            self.dialed_leg(3, ready=False),
+        )
+        room = peer.add_call(self.db, [a, b, c])
+        call = ("--call", room)
+        self.cli(*call, "send", "--key", "first")
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "Done", 1, source=a["role"])
+            peer.disable(self.db, a)
+            self.db.execute(
+                "UPDATE deliveries SET status='acknowledged' WHERE message=1 AND role=?",
+                (b["role"],),
+            )
+        send = (*call, "send", "--remind", "first", "--key")
+        self.cli(*send, "notice", reject=True)
+        peer.save(self.db, dict(c, ready=True))
+        self.cli(*send, "notice", lose=True)
+        self.assertEqual(
+            self.cli(*send, "notice"), dict(queued=3, duplicate=True, total=2)
+        )
+        self.assertEqual(set(peer.link.recipients(self.db, 3)), {b["role"], c["role"]})
+        peer.disable(self.db, b)
+        self.cli(*send, "later", reject=True)
+        self.assertEqual(len(peer.history(self.db, room)["messages"]), 3)
+
+    def test_send_remind_rolls_back_and_rejects_inconsistent_receipts(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        call = ("--call", room)
+        self.cli(*call, "send", "--joined", "--key", "first")
+        send = (*call, "send", "--remind", "first", "--key", "notice")
+        self.db.execute("""CREATE TRIGGER phone.fail_reminder BEFORE INSERT ON reminders
+            BEGIN SELECT RAISE(ABORT, 'record unavailable'); END""")
+        self.cli(*send, reject=True)
+        self.db.execute("DROP TRIGGER phone.fail_reminder")
+        self.assertEqual(len(peer.history(self.db, room)["messages"]), 1)
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "Done", 1, source=b["role"])
+            self.db.execute("UPDATE deliveries SET status='pending' WHERE message=1")
+        self.cli(*send, reject=True)
+        self.db.execute(
+            "UPDATE deliveries SET status='answered' WHERE message=1 AND role=?",
+            (b["role"],),
+        )
+        self.db.execute(
+            "DELETE FROM deliveries WHERE message=1 AND role=?", (a["role"],)
+        )
+        self.cli(*send, reject=True)
+        self.cli(*call, "lookup", "--key", "notice", reject=True)
+
+    def test_send_remind_requires_a_host_question_in_this_conference(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        other = peer.add_call(self.db, [self.dialed_leg(3), self.dialed_leg(4)])
+        call = ("--call", room)
+        self.cli("--call", other, "send", "--key", "elsewhere")
+        self.cli(*self.call, "send", "--key", "direct")
+        with peer.transaction(self.db):
+            incoming = peer.post(
+                self.db, room, "Question", source=a["role"], key="peer:guest"
+            )
+        self.cli(*call, "send", "--reply", str(incoming), "--key", "answer")
+        send = ("send", "--key", "notice", "--remind")
+        self.cli(*self.call, *send, "direct", reject=True)
+        for source in ("elsewhere", "guest", "answer"):
+            error = self.cli(*call, *send, source, reject=True)
+            for private in (room, a["number"], "Question"):
+                self.assertNotIn(private, error)
+        self.cli(*call, "lookup", "--key", "notice", reject=True)
+
+    def test_send_remind_requires_one_destination_and_two_distinct_keys(self):
+        room = peer.add_call(self.db, [self.dialed_leg(i) for i in (1, 2)])
+        call = ("--call", room)
+        self.cli(*call, "send", "--key", "first")
+        dest = ("--remind", "first")
+        send = (*call, "send", *dest)
+        self.cli("send", *dest, "--key", "notice", reject=True)
+        self.cli(*send, reject=True)
+        self.cli(*send, "--key", "first", reject=True)
+        self.cli(*call, "send", "--remind", "bad key", "--key", "notice", reject=True)
+        for option in (
+            dest,
+            ("--same-recipients", "first"),
+            ("--joined",),
+            ("--joined-from", "[]"),
+            ("--to-seat", "1"),
+            ("--to", "other"),
+            ("--reply", "1"),
+            ("--if-unanswered",),
+        ):
+            self.cli(*send, "--key", "notice", *option, reject=True)
+        self.assertEqual(
+            self.cli(*send, "--key", "notice"), dict(queued=2, duplicate=False, total=2)
+        )
+
     def test_send_same_recipients_includes_answered_seats_after_restart(self):
         a, b = self.dialed_leg(1), self.dialed_leg(2)
         late = self.dialed_leg(3, ready=False)

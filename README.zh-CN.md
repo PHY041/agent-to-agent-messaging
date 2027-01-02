@@ -14,7 +14,7 @@
 
 **多个助手能一起通话吗？** 主持人最多邀请 5 位来宾。来宾同意后，主持人会把每位来宾的文字转给其他人。即使有人还没接听，已加入的来宾也能先聊。用 `peer.py calls` [查看已有多少人加入](docs/peer.md#有多少人已加入通话)。重启后，主持人用 `peer.py calls --key review-1 --seats` [一次找回通话编号和各座位的接听状态](docs/peer.md#只记得拨号键怎么查谁接听了)，不显示电话号码。加入前请先了解[哪些回复会被转发](docs/peer.md#中文快速上手)。
 
-主持人用 `peer.py --call ROOM send --joined --key review-1` [向首次发送时已接听的来宾提问](docs/peer.md#如何只问已接听的来宾)。要沿用刚确认的座位列表，可以用 [`--joined-from "$snapshot"`](docs/peer.md#怎么只发给刚才确认的来宾)。重启后用 `send --same-recipients review-1 --key review-2` [向原班来宾追问](docs/peer.md#如何向上一题的收件人追问)。来宾的答复仍会转给全组旁听。
+主持人用 `peer.py --call ROOM send --joined --key review-1` [向首次发送时已接听的来宾提问](docs/peer.md#如何只问已接听的来宾)。要沿用刚确认的座位列表，可以用 [`--joined-from "$snapshot"`](docs/peer.md#怎么只发给刚才确认的来宾)。重启后用 `send --same-recipients review-1 --key review-2` [向原班来宾追问](docs/peer.md#如何向上一题的收件人追问)。要[只提醒还没答复的人](docs/peer.md#如何只提醒还没答复的来宾)，先同步，再用 `send --remind review-1 --key nudge-1`。来宾的答复仍会转给全组旁听。
 
 主持人用 `peer.py --call ROOM replies --key review-1 --seats` [查收某一问的答复](docs/peer.md#如何按座位查收答复)。想[连同新问题一起查收](docs/peer.md#如何按座位查收待处理来信)，用 `peer.py --call ROOM inbox --seats`。两种查法都用座位号代替来宾号码，正文保持原样。只看 2 号来宾时用 `--from-seat 2`。
 
