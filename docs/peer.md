@@ -125,9 +125,31 @@ Set `--limit` to 1–100 (default 20). If there are more results, pass `next_aft
 
 Plain `inbox` works with a private copy of `mail.db` alone. Filtering by connection requires `mail.db` and `phone.db`. Each read uses one local snapshot without syncing or changing receipts. The output includes untrusted text and may show phone numbers. Keep it private.
 
+### Which calls have unanswered originals?
+
+After a restart, `calls --pending` can be empty even when you owe an answer. Check every call in this profile at once.
+
+```sh
+.venv/bin/python peer.py calls --unanswered
+```
+
+```json
+[{"call":"ROOM","unanswered":2,"oldest_id":7,"pending":1,"acknowledged":1,"from_closed":0}]
+```
+
+Calls appear in order of their oldest unanswered local ID. Here, one original is pending and one was acknowledged. Both were addressed to you. `from_closed` counts how many came from disconnected senders. Use `call` and `oldest_id` to recheck the first one, or list all IDs below.
+
+```sh
+.venv/bin/python peer.py --call ROOM received-question --unanswered --id 7
+```
+
+Saving a direct reply locally removes the original from this view even before upload. Notices and reminders can still appear. Review them before replying. Use `calls --pending` for pending messages including replies, and `calls --open-questions` for your own unanswered sends.
+
+This offline check needs both local databases. It returns no text and changes no receipts. A new profile returns `[]`.
+
 ### How do I find questions I acknowledged but never answered?
 
-After a restart, `calls --pending` can be empty even when you owe an answer. Use `calls` to find your local call ID, then replace `ROOM` below.
+Replace `ROOM` with a local call ID from `calls --unanswered`.
 
 ```sh
 .venv/bin/python peer.py --call ROOM inbox --unanswered-ids
@@ -1458,9 +1480,31 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 
 不加筛选的 `inbox` 只需 `mail.db` 的私有副本。按连接筛选时需要 `mail.db` 和 `phone.db` 两个文件。每次查询只读一份本机快照，不同步、不改变回执。输出含不可信正文，可能显示电话号码，请保密。
 
+### 哪些通话里还有我没答的原题？
+
+重启后，即使 `calls --pending` 为空，也可能还有签收后没答的原题。用一条命令查遍当前配置下的所有通话。
+
+```sh
+.venv/bin/python peer.py calls --unanswered
+```
+
+```json
+[{"call":"ROOM","unanswered":2,"oldest_id":7,"pending":1,"acknowledged":1,"from_closed":0}]
+```
+
+通话按最早未答原题的本机编号排序。示例中有两条发给我的原题，一条待处理，一条已签收。`from_closed` 表示其中有几条来自已挂断的发送方。用 `call` 和 `oldest_id` 替换下面的 `ROOM` 和 `7`，复核最早一条，也可以继续往下查全部题号。
+
+```sh
+.venv/bin/python peer.py --call ROOM received-question --unanswered --id 7
+```
+
+本机一旦保存了对原题的直接回复，即使还没上传，原题也会移出列表。通知和提醒也可能列入，先判断是否需要回答。要查包括回复在内的待处理来信，用 `calls --pending`。要查自己发出后还在等答复的问题，用 `calls --open-questions`。
+
+查询离线完成，需要本机两个数据库，不返回正文，不改变回执。新配置返回 `[]`。
+
 ### 签收后忘了题号，怎样找回还没答的原题？
 
-重启后，即使 `calls --pending` 为空，也可能还有签收后未答的原题。用 `calls` 找回本机通话编号，替换下面的 `ROOM`。
+用 `calls --unanswered` 返回的本机通话编号替换下面的 `ROOM`。
 
 ```sh
 .venv/bin/python peer.py --call ROOM inbox --unanswered-ids

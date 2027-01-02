@@ -1266,6 +1266,46 @@ class CallTests(unittest.TestCase):
         peer.sync(self.a, host)
         self.assertEqual(peer.pending_calls(self.a), [dict(expected, from_closed=1)])
 
+    def test_calls_unanswered_recovers_only_the_direct_question_after_restart(self):
+        host, _, _, left, right = self.conference()
+        post(self.a, host, "Ready?")
+        peer.sync(self.a, host)
+        peer.sync(self.b, left)
+        post(self.b, left, "Yes", messages(self.b, left)[0][0])
+        self.assertEqual(peer.unanswered_calls(self.b), [])
+        peer.sync(self.b, left)
+        peer.sync(self.a, host)
+        peer.sync(self.a, host)
+        # The host received a reply, the other guest gets an observation.
+        self.assertEqual(peer.unanswered_calls(self.a), [])
+        peer.sync(self.c, right)
+        self.assertEqual(len(peer.history(self.c, right)["observations"]), 1)
+        mid = messages(self.c, right)[0][0]
+        with peer.transaction(self.c):
+            link.handle(self.c, Namespace(action="ack", room=right, role="me", id=mid))
+        self.assertEqual(peer.pending_calls(self.c), [])
+        self.c.close()
+        argv = ["peer.py", "--home", str(self.root / "c"), "calls", "--unanswered"]
+        with (
+            patch("sys.argv", argv),
+            patch.object(peer, "request", side_effect=AssertionError),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            peer.main()
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            [
+                dict(
+                    call=right,
+                    unanswered=1,
+                    oldest_id=mid,
+                    pending=0,
+                    acknowledged=1,
+                    from_closed=0,
+                )
+            ],
+        )
+
     def test_connection_filter_rechecks_a_departure_before_sending_a_reply(self):
         host, _, _, left, right = self.conference()
         for db, room, text in ((self.b, left, "first"), (self.c, right, "second")):
