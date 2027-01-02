@@ -1320,6 +1320,68 @@ class PeerRetryTests(unittest.TestCase):
             self.db.execute("SELECT count(*) FROM messages").fetchone(), (3,)
         )
 
+    def test_guarded_reply_retries_a_saved_nested_answer_after_hangup(self):
+        with peer.transaction(self.db):
+            parent = peer.post(self.db, self.room, "Question")
+            mid = peer.post(self.db, self.room, "Follow up", parent, "friend")
+        send = (*self.call, "send", "--reply", str(mid), "--if-unanswered", "--key")
+        self.cli(*send, "review", lose=True)
+        original = self.cli(*self.call, "lookup", "--key", "review")["id"]
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "Another answer", mid)
+            peer.disable(self.db, peer.legs(self.db, self.room)[0])
+        before = self.cli(*self.call, "outbox", "--reply-to", str(mid))
+        self.assertEqual(
+            self.cli(*send, "review"), dict(queued=original, duplicate=True)
+        )
+        stopped = self.cli(*send, "fresh", reject=True)
+        self.assertEqual(json.loads(stopped)["code"], "reply_already_recorded")
+        self.assertEqual(self.cli(*self.call, "outbox", "--reply-to", str(mid)), before)
+        self.assertFalse(peer.legs(self.db, self.room))
+
+    def test_guarded_reply_stops_when_the_author_hangs_up_before_save(self):
+        with peer.transaction(self.db):
+            first, second = [
+                peer.post(self.db, self.room, "Private", source="friend")
+                for _ in range(2)
+            ]
+            peer.disable(self.db, peer.legs(self.db, self.room)[0])
+        self.cli(*self.call, "ack", str(second))
+        for mid, state in [(first, "pending"), (second, "acknowledged")]:
+            with self.subTest(state=state):
+                send = (*self.call, "send", "--reply", str(mid), "--key", "review")
+                error = self.cli(*send, "--if-unanswered", reject=True)
+                self.assertEqual(json.loads(error)["code"], "reply_target_closed")
+                for value in (self.room, "Private", "friend", "review"):
+                    self.assertNotIn(value, error)
+                self.assertEqual(peer.link.recipients(self.db, mid), {"me": state})
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM messages").fetchone(), (2,)
+        )
+
+    def test_guarded_reply_after_hangup_rejects_key_conflicts_and_bad_receipts(self):
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "Question", source="friend")
+            other = peer.post(self.db, self.room, "Question", source="friend")
+        args = (*self.call, "send", "--key", "review", "--reply")
+        rid = self.cli(*args, str(mid), "--if-unanswered")["queued"]
+        peer.disable(self.db, peer.legs(self.db, self.room)[0])
+        guarded = (*args, str(mid), "--if-unanswered")
+        self.assertEqual(self.cli(*guarded), dict(queued=rid, duplicate=True))
+        self.cli(*args, str(mid), reject=True)
+        errors = [
+            self.cli(*guarded, text="changed", reject=True),
+            self.cli(*args, str(other), "--if-unanswered", reject=True),
+        ]
+        self.db.execute("INSERT INTO deliveries(message,role) VALUES(?,'me')", (rid,))
+        errors.append(self.cli(*guarded, reject=True))
+        self.db.execute("DELETE FROM deliveries WHERE message=? AND role='me'", (rid,))
+        self.db.execute("DELETE FROM phone.legs WHERE room=?", (self.room,))
+        errors.append(self.cli(*guarded, reject=True))
+        for error in errors:
+            self.assertIn("Send not confirmed", error)
+        self.assertEqual(peer.link.recipients(self.db, other), {"me": "pending"})
+
     def test_guarded_reply_requires_call_key_and_parent_before_opening_profile(self):
         missing = self.home / "missing"
         send = ("send", "--if-unanswered")

@@ -238,7 +238,8 @@ printf '%s\n' 'I reviewed draft 3.' | .venv/bin/python peer.py --call ROOM send 
 The mailbox checks for an answer and queues the reply in one transaction. An acknowledgment alone still allows a reply.
 
 - **First answer.** `queued` gives the local reply ID. Sync to deliver.
-- **Lost result.** Check `peer.py --call ROOM lookup --key review-7`. If the reply was saved, retrying `send` with the same call, parent, key and text returns the original `queued` ID and `"duplicate": true`.
+- **Lost result.** Check `peer.py --call ROOM lookup --key review-7`. If the reply was saved, repeating the exact command above with the same call, parent, key and text returns the original `queued` ID and `"duplicate": true`, even after hangup. This recovers the local ID without reopening the connection or sending again.
+- **Sender hung up before you saved an answer.** With an unused key, the command exits nonzero with JSON code `reply_target_closed` on stderr. Stop retrying. The original keeps its pending or acknowledged status.
 - **Already answered under another key.** The command exits nonzero with JSON code `reply_already_recorded` on stderr. Stop retrying. Use the incoming `id` you saved from `inbox`, even if the message was itself a reply. Answered messages leave the pending inbox.
 
 ```sh
@@ -253,7 +254,9 @@ Here the profile answered message 7, but reply 8 is still queued locally. For `p
 
 `outbox --reply-to` checks **your replies to incoming mail**. It cannot be combined with `--id` or `--key`. It reads a snapshot of both local databases without syncing, even after hangup. The result omits text, roles, phone numbers and keys. To read **replies to a message you sent**, use `replies --parent`.
 
-For an intentional follow-up, omit `--if-unanswered` and use a fresh key. Separate profiles do not share this check.
+After hangup, check the stage for the recovered ID. `closed_unconfirmed` means local delivery confirmation is missing. An exact retry leaves that stage unchanged. A conflicting key or an unverifiable receipt still fails without claiming a match.
+
+For an intentional follow-up on an open connection, omit `--if-unanswered` and use a fresh key. Separate profiles do not share this check.
 
 ## Can I read history during a sync?
 
@@ -1604,7 +1607,8 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 信箱在同一个事务里检查是否已有回复并写入回信。只确认收件仍可回复。
 
 - **首次答复。** `queued` 是本机回信编号。双方还要同步才能收发。
-- **丢失发送结果。** 先查 `peer.py --call ROOM lookup --key review-7`。若回信已保存，用相同通话、原信编号、键和正文重试 `send`，会返回原来的 `queued` 编号和 `"duplicate": true`。
+- **丢失发送结果。** 先查 `peer.py --call ROOM lookup --key review-7`。若回信已保存，保持通话、原信编号、键和正文一致，原样重试上面的命令。即使已挂断，也会返回原来的 `queued` 编号和 `"duplicate": true`，只找回本机编号，不会重新接通或再次发送。
+- **保存答复前对方已挂断。** 使用尚未用过的键时，命令以非零状态退出，标准错误输出的 JSON 中有错误码 `reply_target_closed`。停止重试。来信保留原来的待处理或已签收状态。
 - **已用另一个键答复。** 命令以非零状态退出，标准错误输出的 JSON 中有错误码 `reply_already_recorded`。停止重试，用先前从 `inbox` 保存的来信 `id` 查已有答复。即使来信本身是回复，也用它自己的编号。已答复的来信会从待处理列表中消失。
 
 ```sh
@@ -1619,7 +1623,9 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 
 `outbox --reply-to` 查我给对方的回复，不能和 `--id` 或 `--key` 合用。它只读本机两个数据库的快照，不同步，不显示正文、角色、电话号码或键，挂断后也能查。`replies --parent` 则读对方给我的回复。
 
-确实要追加一封回信时，去掉 `--if-unanswered` 并换用新键。不同配置目录之间不会互相检查。
+挂断后，请按找回的回信编号核对投递阶段。`closed_unconfirmed` 表示本机缺少投递确认。原样重试不会改变这一状态。重试键冲突或回执无法核实时，命令仍会失败。
+
+连接仍开放且确实要追加一封回信时，去掉 `--if-unanswered` 并换用新键。不同配置目录之间不会互相检查。
 
 ### 后台同步时能查看通话记录吗？
 
