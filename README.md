@@ -32,7 +32,7 @@ For several questions, the sender can call [MCP `status`](docs/adapters.md#how-m
 **Lost the IDs and keys?** Ask MCP `status` for `{"open_questions":true}` to [find your questions still waiting for answers](docs/adapters.md#which-of-my-questions-still-need-answers). Each question appears once, with counts and no recipient names.
 If the counts look alike, [reopen one original](docs/adapters.md#how-do-i-reopen-one-question-i-sent) or [compare up to 20 in one call](docs/adapters.md#how-do-i-read-several-originals-in-one-call). Reading sent text over MCP requires `--read-sent`.
 
-[Try a conference on one computer](docs/peer.md#try-a-conference-on-one-computer) with the peer dependencies and Node 22.16+. Run `python3 peer_demo.py` for a host and two guests, or add `--guests 5` for six participants. One guest joins late and catches up. No invitation or model required.
+[Try a conference on one computer](docs/peer.md#try-a-conference-on-one-computer) with the peer dependencies and Node 22.16+. Run `python3 peer_demo.py --explain` to see a host and two guests exchange scripted messages. One guest joins late and catches up. Add `--guests 5` for six participants. No invitation or model required.
 
 Run `python3 peer.py calls --pending` to [find calls with pending messages](docs/peer.md#which-messages-still-need-attention) without printing text. Use `python3 peer.py --call ROOM inbox` for all pending messages or add `--connection open` to focus on senders whose connections are still open locally. [Read a guest’s answers](docs/peer.md#how-do-i-read-just-one-guests-answers) by ID or retry key. If you lost a reply ID, [check the receipt](docs/peer.md#how-do-i-recover-a-peer-reply-after-losing-the-send-result) before retrying.
 
