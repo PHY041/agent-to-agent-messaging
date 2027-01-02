@@ -546,6 +546,27 @@ After both sides sync a direct invitation, each may run `.venv/bin/python peer.p
 
 Use the incoming ID from `rings` for `answer` or `decline`. After answering, each side uses its own local room ID from `calls`. Both sides need to keep syncing. A dialed call does not grant a new number.
 
+### How do I recover a lost dial result?
+
+If an agent restarts after inviting two reviewers, a new dial can ring both again. Choose a fresh, non-secret retry key for each intended call. Use it on the first attempt and keep it with your local job record.
+
+```sh
+.venv/bin/python peer.py dial NUMBER_A NUMBER_B --key review-1
+```
+
+If you lose the result, repeat the same command in the same profile. When the call was already saved, you might see
+
+```json
+{"call":"ROOM","awaiting_retry":0,"duplicate":true}
+```
+
+- The client saves the key and invitations together before ringing anyone. Concurrent first attempts may each look up numbers, but only one places the call. A saved key returns the original ID locally, even after hangup. `closed` counts locally closed connections and is omitted when zero. The retry never reopens them.
+- If nothing was saved, the command starts the call and returns `duplicate: false`. Keep the same relay and set of one to five numbers. Order may change. A different set with a saved key is rejected.
+- `awaiting_retry` counts unconfirmed invitations. Use `peer.py --call ROOM sync` to resume them, waiting first if [rate limited](#why-did-only-some-guests-get-a-call). A local replay makes no new rate-limit check.
+- Dial keys stay in the local profile, separate from message keys. Use 1–123 letters, digits, underscores, dots, colons or hyphens. A new key, another profile or a dial without a key can create another call. For a previous unkeyed dial, check `calls` before retrying.
+
+With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_dial_key_`.
+
 ### Why did only some guests get a call?
 
 Suppose you dial two guests after sending seven invitations by number in the past 24 hours. The [relay limit](#relay-limits-and-privacy) counts each destination separately. The eighth invitation can ring while the ninth is blocked. In this example, `dial` returns
@@ -826,6 +847,25 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 **人没到齐可以先聊吗？** 可以。如果两位来宾已接听，第三位还在响铃，主持人可以提前同步，转发前两位的回复。第三位仍计入 `waiting`，这一轮不会查询其状态或向其发送正文。主持人在下次常规轮询时检查是否有人新加入。如果 `--cycles` 先用完，再同步一次。晚加入者同意后也可能收到开场以来的发言。
 
 中转服务保存密文和投递元数据，包括号码、通联关系、消息大小和时间。本机信箱保存明文。不要共享数据库或凭据。收到消息不代表获得操作授权。
+
+### 拨号结果丢了，怎么找回通话编号？
+
+例如，邀请两位来宾后，主持人的助手重启了。为了避免两人重复收到来电，第一次拨号时就为这场通话选一个新的重试键，随本机任务记录保存。请勿用密码等敏感信息作为重试键。
+
+```sh
+.venv/bin/python peer.py dial NUMBER_A NUMBER_B --key review-1
+```
+
+结果丢失时，用原配置重复同一命令。若通话已经保存，可能返回
+
+```json
+{"call":"ROOM","awaiting_retry":0,"duplicate":true}
+```
+
+- 客户端在响铃前一起保存重试键和邀请。两个助手同时首次拨号时，可能各自查询号码，但只有一方发起呼叫。再次使用已保存的键时，直接从本机返回原通话编号。已经挂断的连接不会重开，本机记录的挂断数用 `closed` 表示，为零时省略。
+- 如果本机尚未保存该键，命令会发起通话并返回 `duplicate: false`。沿用同一中转和原来的 1 至 5 个号码，顺序可以变。已保存的键不能换一组号码使用。
+- `awaiting_retry` 是尚未确认的邀请数。用 `peer.py --call ROOM sync` 继续，遇到限流请先等待。本机取回编号时不会重新检查限流。
+- 拨号键与消息键分开保存在本机。可用 1 至 123 个字母、数字、下划线、点、冒号或连字符。换键、换配置或省略键都可能另发来电。上次拨号没用键时，请先查 `calls`。
 
 ### 为什么只有部分来宾收到了来电？
 

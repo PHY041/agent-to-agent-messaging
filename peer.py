@@ -136,6 +136,8 @@ def store(home):
         )
         db.execute("""CREATE TABLE IF NOT EXISTS phone.legs (
             pair TEXT PRIMARY KEY, room TEXT, role TEXT, state TEXT, UNIQUE(room,role))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS phone.dial_keys (
+            key TEXT PRIMARY KEY NOT NULL, room TEXT UNIQUE NOT NULL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS phone.contacts (
             origin TEXT, number TEXT, key TEXT, PRIMARY KEY(origin, number))""")
         db.execute("""CREATE TABLE IF NOT EXISTS phone.quarantine (
@@ -186,15 +188,19 @@ def legs(db, room):
 
 
 def add_call(db, states, room=None):
-    room = room or identifier()
     with transaction(db):
-        roles = ["me"] + [s["role"] for s in states]
-        link.handle(db, argparse.Namespace(action="create", room=room, roles=roles))
-        for s in states:
-            db.execute(
-                "INSERT INTO phone.legs VALUES (?,?,?,?)",
-                (s["pair"], room, s["role"], json.dumps(s)),
-            )
+        return _insert_call(db, states, room)
+
+
+def _insert_call(db, states, room=None):
+    room = room or identifier()
+    roles = ["me"] + [s["role"] for s in states]
+    link.handle(db, argparse.Namespace(action="create", room=room, roles=roles))
+    for s in states:
+        db.execute(
+            "INSERT INTO phone.legs VALUES (?,?,?,?)",
+            (s["pair"], room, s["role"], json.dumps(s)),
+        )
     return room
 
 
@@ -345,18 +351,46 @@ def remember(db, origin, number, key):
     )
 
 
-def dial(db, origin, numbers):
-    room, _ = _dial(db, origin, numbers)
+def dial(db, origin, numbers, *, key=None):
+    room, _, _ = _dial(db, origin, numbers, key)
     return room
 
 
-def _dial(db, origin, numbers):
+def _saved_dial(db, key, numbers):
+    # Hangup erases connection state, but keeps each original role. Check both
+    # stores so a missing leg cannot turn a retry into a different audience.
+    row = db.execute(
+        """SELECT k.room, r.roles FROM phone.dial_keys k
+           LEFT JOIN rooms r ON r.name=k.room WHERE k.key=?""",
+        (key,),
+    ).fetchone()
+    if row is None:
+        return None
+    room, raw = row
+    check(raw is not None)
+    roles = sorted("n" + n for n in numbers)
+    members = json.loads(raw)
+    check(isinstance(members, list) and sorted(members) == ["me", *roles])
+    saved = db.execute(
+        "SELECT role FROM phone.legs WHERE room=? ORDER BY role", (room,)
+    )
+    check([role for (role,) in saved] == roles)
+    return room
+
+
+def _dial(db, origin, numbers, dial_key=None):
     line = get_line(db, origin)
     check(1 <= len(numbers) <= 5 and len(numbers) == len(set(numbers)))
+    for number in numbers:
+        check(re.fullmatch(r"[0-9]{24}", number) and number != line["number"])
+    if dial_key is not None:
+        check(RETRY_KEY.fullmatch(dial_key))
+        saved = _saved_dial(db, dial_key, numbers)
+        if saved is not None:
+            return saved, set(), True
     conference = len(numbers) > 1
     states = []
     for number in numbers:
-        check(re.fullmatch(r"[0-9]{24}", number) and number != line["number"])
         key = request(origin, "resolve", line["token"], {"number": number})["key"]
         state, url, body = wire.make_invite(origin)
         remember(db, origin, number, key)
@@ -368,7 +402,16 @@ def _dial(db, origin, numbers):
             dial=dict(body, number=number, box=box),
         )
         states.append(state)
-    room = add_call(db, states)
+    # Resolve outside the write lock. Only the winner commits the key, room
+    # and invitations together and then contacts the relay to ring guests.
+    with transaction(db):
+        if dial_key is not None:
+            saved = _saved_dial(db, dial_key, numbers)
+            if saved is not None:
+                return saved, set(), True
+        room = _insert_call(db, states)
+        if dial_key is not None:
+            db.execute("INSERT INTO phone.dial_keys VALUES (?,?)", (dial_key, room))
     limited = set()
     for state in states:
         try:
@@ -377,7 +420,7 @@ def _dial(db, origin, numbers):
             # Sync retries the saved call with exactly the same keys and ID.
             if rate_limited(exc):
                 limited.add(state["pair"])
-    return room, limited
+    return room, limited, False
 
 
 def incoming(db, origin):
@@ -1328,14 +1371,24 @@ def options():
     issue.add_argument("--out", type=Path, required=True)
     subs.add_parser("accept", help="Paste the private invitation at the hidden prompt")
     subs.add_parser("register").add_argument("--issuer-file", type=Path)
-    subs.add_parser(
+    dial_cmd = subs.add_parser(
         "dial",
+        allow_abbrev=False,
         help="Call one to five numbers",
         description=(
             "Each number counts separately. If rate_limited appears, wait and "
             "use --call ROOM sync with the saved call ID instead of dialing again."
         ),
-    ).add_argument("numbers", nargs="+")
+    )
+    dial_cmd.add_argument("numbers", nargs="+")
+    dial_cmd.add_argument(
+        "--key",
+        action=SingleOption,
+        help=(
+            "Save a local retry key for this number set. Repeat it to recover "
+            "the original call ID without ringing again. Use sync to resume."
+        ),
+    )
     subs.add_parser("rings")
     answer_cmd = subs.add_parser("answer")
     answer_cmd.add_argument("id")
@@ -1672,9 +1725,12 @@ def options():
         args.max_batches = MAX_BATCHES
     if args.home is None:
         args.home = Path.home() / ".agent-mail" / "peer"
+    if args.command == "dial" and args.key is not None:
+        if args.call is not None or not RETRY_KEY.fullmatch(args.key):
+            parser.error("use dial with a valid --key KEY and omit --call")
     needs_call = (
         args.command in ("inbox", "replies", "sent-question", "outbox", "ack", "guests")
-        or getattr(args, "key", None) is not None
+        or (args.command != "dial" and getattr(args, "key", None) is not None)
         or getattr(args, "to", None) is not None
         or getattr(args, "to_seat", None) is not None
         or getattr(args, "joined", False)
@@ -2083,10 +2139,16 @@ def dispatch(db, args):
     if op == "rings":
         return [info for info, _ in incoming(db, origin)]
     if op == "dial":
-        room, limited = _dial(db, origin, args.numbers)
+        key = getattr(args, "key", None)
+        room, limited, duplicate = _dial(db, origin, args.numbers, key)
         # Another process may have confirmed or closed a dial before this read.
-        pending = {s["pair"] for s in legs(db, room) if "dial" in s}
+        active = legs(db, room)
+        pending = {s["pair"] for s in active if "dial" in s}
         receipt = dict(call=room, awaiting_retry=len(pending))
+        if key is not None:
+            receipt["duplicate"] = duplicate
+            if closed := len(args.numbers) - len(active):
+                receipt["closed"] = closed
         if blocked := limited & pending:
             receipt["rate_limited"] = len(blocked)
         return receipt
@@ -2388,6 +2450,11 @@ def main():
             sys.exit(
                 "Cannot read the selected originals. Check the profile and call. "
                 f"Use 1-{link.SENT_QUESTION_LIMIT} distinct local IDs of originals you sent."
+            )
+        if args.command == "dial" and args.key is not None:
+            sys.exit(
+                "Dial not confirmed. Check calls, the registered relay and profile. "
+                "Retry with the original key and the same set of 1-5 distinct numbers."
             )
         if args.command == "lookup":
             sys.exit(
