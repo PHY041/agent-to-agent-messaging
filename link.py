@@ -1059,6 +1059,15 @@ def open_questions(db, room, role, roles, limit, before, *, recipient_selection=
     if not rows:
         return dict(statuses=[])
     ids = [mid for (mid,) in rows[:limit]]
+    receipts = question_receipts(db, room, ids, peers)
+    result = dict(statuses=[recipient_counts(row) for row in receipts])
+    if len(rows) > limit:
+        result["next_before"] = ids[-1]
+    return result
+
+
+def question_receipts(db, room, ids, peers):
+    """Cross-check direct replies for original IDs already scoped to this sender."""
     marks = id_placeholders(ids)
     receipts = _status_rows(db, room, ids, marks, False)
     answered = set()
@@ -1077,10 +1086,7 @@ def open_questions(db, room, role, roles, limit, before, *, recipient_selection=
             (row["id"], peer) for peer, state in targets.items() if state == "answered"
         )
     require(expected == answered, "Inconsistent reply receipt")
-    result = dict(statuses=[recipient_counts(row) for row in receipts])
-    if len(rows) > limit:
-        result["next_before"] = ids[-1]
-    return result
+    return receipts
 
 
 def sent_replies(db, room, role, roles, limit, before):
