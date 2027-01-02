@@ -1306,6 +1306,36 @@ class CallTests(unittest.TestCase):
             ],
         )
 
+    def test_calls_unanswered_filters_a_departed_guest_after_host_sync(self):
+        host, _, _, left, right = self.conference()
+        for guest in ((self.b, left), (self.c, right)):
+            post(*guest, "Ready?")
+            peer.sync(*guest)
+            peer.sync(self.a, host)
+        (first, _, _), (second, _, _) = messages(self.a, host)
+        with peer.transaction(self.a):
+            link.handle(self.a, Namespace(action="ack", room=host, role="me", id=first))
+        both = dict(
+            call=host,
+            unanswered=2,
+            oldest_id=first,
+            pending=1,
+            acknowledged=1,
+            from_closed=0,
+        )
+        peer.hangup(self.b, left)
+        self.assertEqual(peer.unanswered_calls(self.a, connection="open"), [both])
+        peer.sync(self.a, host)
+        self.assertEqual(
+            peer.unanswered_calls(self.a, connection="open"),
+            [dict(both, unanswered=1, oldest_id=second, acknowledged=0)],
+        )
+        self.assertEqual(
+            peer.unanswered_calls(self.a, connection="closed"),
+            [dict(both, unanswered=1, pending=0, from_closed=1)],
+        )
+        self.assertEqual(peer.unanswered_calls(self.a), [dict(both, from_closed=1)])
+
     def test_connection_filter_rechecks_a_departure_before_sending_a_reply(self):
         host, _, _, left, right = self.conference()
         for db, room, text in ((self.b, left, "first"), (self.c, right, "second")):

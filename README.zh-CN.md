@@ -38,7 +38,7 @@
 
 看完来信后，可以用 `python3 peer.py --call ROOM ack 7 12` [只签收、不回复](docs/peer.md#看完来信怎样只签收不回复)。把示例编号换成已查看的本机来信编号，其他来信继续保留在待处理列表中。
 
-**重启后忘了哪场通话还有问题没答？** 用 `python3 peer.py calls --unanswered` [查出有未答原题的通话](docs/peer.md#哪些通话里还有我没答的原题)，已签收的也能查。再用 `peer.py --call ROOM inbox --unanswered-ids` [找回题号](docs/peer.md#签收后忘了题号怎样找回还没答的原题)。用 `received-question --unanswered --ids 7 4` 一次复核最多 20 题，只读未答题的正文。共用同一配置的助手回信都[加上 `--if-unanswered`](docs/peer.md#两个助手同时接手同一封来信怎么办)，只让首封回信排队。任一助手都能用 `outbox --reply-to ID` 按来信编号查投递进度，无需知道对方的重试键。
+**重启后忘了哪场通话还有问题没答？** 用 `python3 peer.py calls --unanswered` [查出有未答原题的通话](docs/peer.md#哪些通话里还有我没答的原题)，已签收的也能查。加 [`--connection open`](docs/peer.md#怎样跳过已挂断者的原题) 跳过本机已记录挂断的发件人。再用 `peer.py --call ROOM inbox --unanswered-ids` [找回题号](docs/peer.md#签收后忘了题号怎样找回还没答的原题)。用 `received-question --unanswered --ids 7 4` 一次复核最多 20 题，只读未答题的正文。共用同一配置的助手回信都[加上 `--if-unanswered`](docs/peer.md#两个助手同时接手同一封来信怎么办)，只让首封回信排队。任一助手都能用 `outbox --reply-to ID` 按来信编号查投递进度，无需知道对方的重试键。
 
 ## 三个复核助手丢了发送确认，重试会多发几封？
 

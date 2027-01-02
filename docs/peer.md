@@ -147,6 +147,17 @@ Saving a direct reply locally removes the original from this view even before up
 
 This offline check needs both local databases. It returns no text and changes no receipts. A new profile returns `[]`.
 
+### How do I skip questions from people who hung up?
+
+```sh
+.venv/bin/python peer.py calls --unanswered --connection open
+.venv/bin/python peer.py --call ROOM inbox --unanswered-ids --connection open
+```
+
+Use a returned `call` in place of `ROOM`. The first command filters senders before counting and sorting. For example, if the sender of 7 hung up and 12 is the only remaining match, the call now shows `oldest_id` 12 and `unanswered` 1. Calls with no matches disappear. The second command rechecks the matching IDs in one call.
+
+Both commands read the last saved state. An open connection can belong to an offline guest. Sync the call to learn about remote departures. Use `--connection closed` to review disconnected senders, or omit the filter to see both groups.
+
 ### How do I find questions I acknowledged but never answered?
 
 Replace `ROOM` with a local call ID from `calls --unanswered`.
@@ -1501,6 +1512,17 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 本机一旦保存了对原题的直接回复，即使还没上传，原题也会移出列表。通知和提醒也可能列入，先判断是否需要回答。要查包括回复在内的待处理来信，用 `calls --pending`。要查自己发出后还在等答复的问题，用 `calls --open-questions`。
 
 查询离线完成，需要本机两个数据库，不返回正文，不改变回执。新配置返回 `[]`。
+
+### 怎样跳过已挂断者的原题？
+
+```sh
+.venv/bin/python peer.py calls --unanswered --connection open
+.venv/bin/python peer.py --call ROOM inbox --unanswered-ids --connection open
+```
+
+把返回的 `call` 值填到第二条命令的 `ROOM` 处。第一条命令先按发件人筛选，再计数和排序。例如，第 7 题的发件人已挂断，只剩第 12 题符合条件，这场通话的 `oldest_id` 就变为 12，`unanswered` 变为 1。没有匹配原题的通话会被略过。第二条命令复核单场通话中仍符合条件的题号。
+
+两条命令都读取本机上次保存的状态。连接未关闭的来宾也可能离线。要获知对方最近是否挂断，先同步该通话。用 `--connection closed` 回看已挂断者的原题，省略筛选可查看两类原题。
 
 ### 签收后忘了题号，怎样找回还没答的原题？
 

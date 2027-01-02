@@ -3916,6 +3916,67 @@ class PeerRetryTests(unittest.TestCase):
         self.assertEqual(self.cli("calls", "--unanswered"), [row])
         self.assertEqual([path.read_bytes() for path in files], before)
 
+    def test_unanswered_calls_filter_before_counting_and_ordering(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            old = peer.post(self.db, room, "First?", source=a["role"])
+            middle = peer.post(self.db, self.room, "Next?", source="friend")
+            live = peer.post(self.db, room, "Third?", source=b["role"])
+            peer.post(self.db, room, "Last?", source=a["role"])
+            peer.disable(self.db, a)
+        self.cli("--call", room, "ack", str(old), str(live))
+        read = ("calls", "--unanswered", "--connection")
+        other = dict(
+            call=self.room,
+            unanswered=1,
+            oldest_id=middle,
+            pending=1,
+            acknowledged=0,
+            from_closed=0,
+        )
+        active = dict(other, call=room, oldest_id=live, pending=0, acknowledged=1)
+        closed = dict(active, oldest_id=old, unanswered=2, pending=1, from_closed=2)
+        self.assertEqual(self.cli(*read, "open"), [other, active])
+        self.assertEqual(self.cli(*read, "closed"), [closed])
+        self.assertEqual(
+            self.cli("calls", "--unanswered"),
+            [dict(closed, unanswered=3, acknowledged=2), other],
+        )
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "Done", live)
+        self.assertEqual(self.cli(*read, "open"), [other])
+        self.assertEqual(self.cli(*read, "closed"), [closed])
+
+    def test_calls_connection_rejects_a_missing_silent_guest(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "Private", source=a["role"])
+        read = ("calls", "--unanswered", "--connection")
+        self.assertEqual(len(self.cli(*read, "open")), 1)
+        with peer.transaction(self.db):
+            self.db.execute("DELETE FROM phone.legs WHERE pair=?", (b["pair"],))
+        for mode in ("open", "closed"):
+            self.cli(*read, mode, text="Private", reject=True)
+
+    def test_calls_connection_requires_one_filter_and_unanswered(self):
+        read = ("calls", "--connection", "open")
+        for flags in (
+            (),
+            ("--pending",),
+            ("--uploads",),
+            ("--open-questions",),
+            ("--key", "review"),
+            ("--unanswered", "--connection", "closed"),
+        ):
+            with self.subTest(flags=flags):
+                self.cli(*read, *flags, reject=True)
+        self.cli("calls", "--unanswered", "--connection", "online", reject=True)
+        profile = self.home / "new"
+        self.assertEqual(self.cli(*read, "--unanswered", profile=profile), [])
+        self.assertFalse(profile.exists())
+
     def test_unanswered_calls_count_all_pages_without_reading_content_or_keys(self):
         with peer.transaction(self.db):
             ids = [
@@ -3933,6 +3994,12 @@ class PeerRetryTests(unittest.TestCase):
         self.assertEqual(
             self.read_counts_without_message_text(peer.unanswered_calls), [row]
         )
+        self.assertEqual(
+            self.read_counts_without_message_text(
+                lambda db: peer.unanswered_calls(db, "open")
+            ),
+            [row],
+        )
 
     def test_unanswered_calls_withhold_every_call_on_inconsistent_receipts(self):
         other = self.new_call()
@@ -3944,6 +4011,7 @@ class PeerRetryTests(unittest.TestCase):
         update = "UPDATE deliveries SET status=? WHERE message=? AND role='me'"
         self.db.execute(update, ("answered", mid))
         self.cli(*read, text="Private", reject=True)
+        self.cli(*read, "--connection", "closed", text="Private", reject=True)
         with peer.transaction(self.db):
             self.db.execute(update, ("pending", mid))
             peer.post(self.db, other, "Done", mid)
@@ -3956,6 +4024,7 @@ class PeerRetryTests(unittest.TestCase):
             peer.post(self.db, other, "Follow up", source="friend")
             self.db.execute("DELETE FROM phone.legs WHERE room=?", (other,))
         self.cli(*read, text="Private", reject=True)
+        self.cli(*read, "--connection", "open", text="Private", reject=True)
 
     def test_unanswered_calls_require_profile_scope_and_leave_new_profiles_alone(self):
         read = ("calls", "--unanswered")
