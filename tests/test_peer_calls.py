@@ -626,7 +626,12 @@ class CallTests(unittest.TestCase):
             first, dict(call=host, awaiting_retry=1, duplicate=False, rate_limited=1)
         )
         [(ring, _)] = peer.incoming(self.b, ORIGIN)
+        lookup = Namespace(command="calls", origin=ORIGIN, key=args.key)
         with patch.object(peer, "request", side_effect=AssertionError):
+            self.assertEqual(
+                peer.dispatch(self.a, lookup),
+                [dict(call=host, awaiting_retry=1, closed=0)],
+            )
             self.assertEqual(
                 peer.dispatch(self.a, args),
                 dict(call=host, awaiting_retry=1, duplicate=True),
@@ -635,6 +640,11 @@ class CallTests(unittest.TestCase):
         self.assertEqual(peer.sync(self.a, host)["waiting"], 2)
         self.assertEqual([r for r, _ in peer.incoming(self.b, ORIGIN)], [ring])
         self.assertEqual(len(list(peer.incoming(self.c, ORIGIN))), 1)
+        peer.decline(self.b, ORIGIN, ring["id"])
+        peer.sync(self.a, host)
+        self.assertEqual(
+            peer.dispatch(self.a, lookup), [dict(call=host, awaiting_retry=0, closed=1)]
+        )
 
     def test_lost_dial_response_does_not_ring_twice(self):
         peer.register(self.a, ORIGIN, self.issuer)

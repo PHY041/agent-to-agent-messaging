@@ -356,7 +356,7 @@ def dial(db, origin, numbers, *, key=None):
     return room
 
 
-def _saved_dial(db, key, numbers):
+def _dial_binding(db, key):
     # Hangup erases connection state, but keeps each original role. Check both
     # stores so a missing leg cannot turn a retry into a different audience.
     row = db.execute(
@@ -367,15 +367,53 @@ def _saved_dial(db, key, numbers):
     if row is None:
         return None
     room, raw = row
-    check(raw is not None)
-    roles = sorted("n" + n for n in numbers)
-    members = json.loads(raw)
-    check(isinstance(members, list) and sorted(members) == ["me", *roles])
+    check(raw is not None and re.fullmatch(r"c[A-Za-z0-9_-]{22}", room))
     saved = db.execute(
         "SELECT role FROM phone.legs WHERE room=? ORDER BY role", (room,)
     )
-    check([role for (role,) in saved] == roles)
+    roles = [role for (role,) in saved]
+    check(1 <= len(roles) <= 5 and all(re.fullmatch(r"n[0-9]{24}", r) for r in roles))
+    members = json.loads(raw)
+    check(isinstance(members, list) and sorted(members) == ["me", *roles])
+    return room, roles
+
+
+def _saved_dial(db, key, numbers):
+    binding = _dial_binding(db, key)
+    if binding is None:
+        return None
+    room, roles = binding
+    check(roles == sorted("n" + n for n in numbers))
     return room
+
+
+def lookup_dial(db, key):
+    """Inspect one saved call without resolving numbers or retrying invitations."""
+    check(RETRY_KEY.fullmatch(key))
+    # A profile created before keyed dials cannot have a matching binding.
+    if not db.execute(
+        "SELECT 1 FROM phone.sqlite_master WHERE type='table' AND name='dial_keys'"
+    ).fetchone():
+        db.execute("SELECT room, role FROM phone.legs LIMIT 0")
+        return []
+    binding = _dial_binding(db, key)
+    if binding is None:
+        return []
+    room, roles = binding
+    active = legs(db, room)
+    for state in active:
+        check(
+            state["side"] == "owner"
+            and state["number"] == state["role"][1:]
+            and state["conference"] is (len(roles) > 1)
+        )
+    return [
+        dict(
+            call=room,
+            awaiting_retry=sum("dial" in state for state in active),
+            closed=len(roles) - len(active),
+        )
+    ]
 
 
 def _dial(db, origin, numbers, dial_key=None):
@@ -1386,7 +1424,8 @@ def options():
         action=SingleOption,
         help=(
             "Save a local retry key for this number set. Repeat it to recover "
-            "the original call ID without ringing again. Use sync to resume."
+            "the original call ID without ringing again. To check a key without "
+            "dialing, use calls --key KEY. Use sync to resume."
         ),
     )
     subs.add_parser("rings")
@@ -1408,6 +1447,11 @@ def options():
         ),
     )
     view = calls.add_mutually_exclusive_group()
+    view.add_argument(
+        "--key",
+        action=SingleOption,
+        help="Look up a saved dial locally. An unknown key returns [] without placing a call.",
+    )
     view.add_argument(
         "--open-questions",
         action="store_true",
@@ -1728,9 +1772,15 @@ def options():
     if args.command == "dial" and args.key is not None:
         if args.call is not None or not RETRY_KEY.fullmatch(args.key):
             parser.error("use dial with a valid --key KEY and omit --call")
+    if args.command == "calls" and args.key is not None:
+        if args.call is not None or not RETRY_KEY.fullmatch(args.key):
+            parser.error("use calls with a valid dial --key KEY and omit --call")
     needs_call = (
         args.command in ("inbox", "replies", "sent-question", "outbox", "ack", "guests")
-        or (args.command != "dial" and getattr(args, "key", None) is not None)
+        or (
+            args.command not in ("dial", "calls")
+            and getattr(args, "key", None) is not None
+        )
         or getattr(args, "to", None) is not None
         or getattr(args, "to_seat", None) is not None
         or getattr(args, "joined", False)
@@ -2100,6 +2150,8 @@ def dispatch(db, args):
         check(db.in_transaction)
         return link.handle(db, ack_command(args))
     if op == "calls":
+        if getattr(args, "key", None) is not None:
+            return lookup_dial(db, args.key)
         if getattr(args, "open_questions", False):
             return open_question_calls(db)
         if getattr(args, "uploads", False):
