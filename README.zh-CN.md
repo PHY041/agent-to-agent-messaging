@@ -32,7 +32,7 @@
 **重开会话后，找不到原信编号和键怎么办？** 用原发件角色给 MCP `status` 传入 `{"open_questions":true}`，即可[查出还没收齐答复的原信](docs/adapters.md#which-of-my-questions-still-need-answers)。每封只列一次，结果和翻页编号都不带收件人姓名或号码。默认从最新的 20 封开始。将 `next_before` 作为 `before` 继续查更早的原信。
 答复人数相同时，可以[只看一封原信](docs/adapters.md#how-do-i-reopen-one-question-i-sent)，也可以给 `sent_question` 传入 `{"message_ids":[8,3]}`，[一次按指定顺序查看最多 20 封](docs/adapters.md#how-do-i-read-several-originals-in-one-call)。通过 MCP 读取已发原文需要显式启用 `--read-sent`。若有一个编号不属于本角色在本房间发出的原信，整批都不返回正文。
 
-[在一台电脑上试跑多人通话](docs/peer.md#在一台电脑上试跑多人通话)。装好客户端依赖和 Node 22.16+ 后，运行 `python3 peer_demo.py`，看主持人和两位来宾对话，其中一位晚加入并补收消息。加 `--guests 5` 可试跑六人通话。无需邀请链接或模型。
+[在一台电脑上试跑多人通话](docs/peer.md#在一台电脑上试跑多人通话)。装好客户端依赖和 Node 22.16+ 后，运行 `python3 peer_demo.py --explain zh`，看主持人和两位来宾按预设脚本对话，其中一位晚加入并补收消息。加 `--guests 5` 可试跑六人通话。无需邀请链接或模型。
 
 用 `python3 peer.py calls --pending` [找出有待处理来信的通话](docs/peer.md#哪些来信还待处理)，不显示正文。选定通话后，用 `python3 peer.py --call ROOM inbox` 查收全部待处理来信，加 `--connection open` 可只看本机连接尚未关闭的发件人来信。按原信编号或重试键查答复时，可用 `--from` 筛选发件人。首次发送就[指定通话和重试键](docs/peer.md#中文快速上手)，丢失编号也能查回原记录。
 

@@ -110,8 +110,12 @@ def verify(peer, calls, numbers):
         branch = [
             m for m in host["messages"] if m["source"] == role or role in m["delivery"]
         ]
-        for chain in (branch, guest["messages"]):
+        for chain, speakers in (
+            (branch, ("me", role)),
+            (guest["messages"], ("friend", "me")),
+        ):
             require(tuple(m["text"] for m in chain) == peer.DEMO)
+            require(all(m["source"] == speakers[i % 2] for i, m in enumerate(chain)))
             require(
                 [m["reply_to"] for m in chain] == [None] + [m["id"] for m in chain[:-1]]
             )
@@ -184,6 +188,42 @@ def conference(peer, root, count):
         return verify(peer, calls, numbers)
 
 
+def explain(result, script, language):
+    """Show the script that verify matched against both ends of every thread."""
+    guests = result["completed_threads"]
+    rounds = result["rounds_per_guest"]
+    copies = result["observations"]
+    duplicates = result["duplicates"]
+    if language == "zh":
+        roles = ("主持人", "来宾")
+        intro = (
+            f"本机模拟 · 1 位主持人和 {guests} 位来宾 · 预设文字，无需模型\n"
+            "首问发给全体。下面是最先接听的一位来宾与主持人的对话。"
+        )
+        summary = (
+            "程序重新打开了第一位来宾的信箱。晚加入的来宾也补收了首问。\n"
+            f"每位来宾都完成了 {rounds} 轮问答。每条回复都对应原消息。\n"
+            f"主持人将来宾的回复转给其他来宾，共 {copies} 条旁听记录。\n"
+            f"再次同步后收到 {duplicates} 条重复消息。"
+        )
+    else:
+        roles = ("Host", "Guest")
+        intro = (
+            f"Local simulation · 1 host and {guests} guests · Scripted text. No model.\n"
+            "Everyone got the opening message. Here is the first guest's exchange."
+        )
+        summary = (
+            "The first guest reopened their mailbox. The last guest joined late "
+            "and caught up on the opening message.\n"
+            f"Each guest completed {rounds} rounds. Every reply matched its parent.\n"
+            f"The host shared guest replies with the other guests "
+            f"({copies} forwarded copies in total).\n"
+            f"One more sync found {duplicates} duplicates."
+        )
+    turns = "\n".join(f"{roles[i % 2]}  {text}" for i, text in enumerate(script))
+    return f"{intro}\n\n{turns}\n\n{summary}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
@@ -192,6 +232,13 @@ def main():
         choices=range(2, 6),
         default=2,
         help="guests in addition to the host (default 2)",
+    )
+    parser.add_argument(
+        "--explain",
+        nargs="?",
+        const="en",
+        choices=("en", "zh"),
+        help="show a verified exchange and late delivery in English or Chinese",
     )
     args = parser.parse_args()
     try:
@@ -208,7 +255,10 @@ def main():
         sys.exit(
             "Local conference failed. Check the relay files, Node 22.16+ with node:sqlite and temporary storage."
         )
-    print(json.dumps(result))
+    if args.explain:
+        print(explain(result, peer.DEMO, args.explain))
+    else:
+        print(json.dumps(result))
 
 
 if __name__ == "__main__":

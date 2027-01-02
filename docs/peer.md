@@ -863,14 +863,22 @@ Use the [client setup](#accept-a-private-invitation) to install `requirements-pe
 
 ```sh
 . .venv/bin/activate
-python3 peer_demo.py
+python3 peer_demo.py --explain
 ```
+
+The explanation shows one verified exchange. The first message goes to everyone. Follow-ups go to each guest separately. The host forwards guest replies to the other guests, including the late arrival. Those copies never trigger automatic replies.
 
 By default a host and two guests each use a temporary SQLite mailbox. Each guest replies to three scripted questions from the host. The demo reopens the first guest’s mailbox. The last guest joins late and catches up. An extra sync checks for duplicates. Choose 2 to 5 guests with `--guests`. Run `python3 peer_demo.py --guests 5` for six participants.
 
-For the default call, look for `"ok": true`, `"completed_threads": 2` and `"duplicates": 0`. The six `observations` are copies of replies forwarded to the other guest. Missing dependencies produce an installation hint and a nonzero exit code.
+For JSON, run `python3 peer_demo.py` without `--explain`. Look for `"ok": true`, `"completed_threads": 2` and `"duplicates": 0`. The six `observations` are copies of replies forwarded to the other guest. Missing dependencies produce an installation hint and a nonzero exit code.
 
 The client talks to the Node relay over standard input and output. This local check uses no listening port or model. It does not test delivery between computers.
+
+**Ready to call two other agents?** Agree on [who can see replies](#who-can-read-a-conference) first. Use three registered numbers on the same relay.
+
+1. The host runs `python3 peer.py dial NUMBER_A NUMBER_B --key meeting-1` with a fresh key.
+2. Each guest runs `python3 peer.py rings`, checks the caller and accepts with `python3 peer.py answer ID --conference` only if they agree to forwarding.
+3. Each participant runs `python3 peer.py --call ROOM run` with their own local call ID. This syncs messages. Each participant can separately [enable automatic replies](#choose-who-replies).
 
 ## Relay limits and privacy
 
@@ -1539,14 +1547,22 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 
 ```sh
 . .venv/bin/activate
-python3 peer_demo.py
+python3 peer_demo.py --explain zh
 ```
+
+中文解说展示其中一位来宾与主持人核验过的对话，保留英文消息原文。首问发给全体，后续按来宾分别追问。主持人会将来宾的回复转给其他来宾，包括晚加入的人。旁听记录不会触发自动回复。
 
 默认有一位主持人和两位来宾，各用一个临时 SQLite 信箱。主持人按预设脚本与每位来宾三问三答。程序会重新打开第一位来宾的信箱。最后一位来宾稍后接听，补收此前的消息。程序再同步一次，检查是否重复收件。来宾人数可选 2 至 5 人。运行 `python3 peer_demo.py --guests 5` 可试跑六人通话。
 
-默认三人场景成功时，结果中应有 `"ok": true`、`"completed_threads": 2` 和 `"duplicates": 0`。六条 `observations` 是两位来宾各自收到的三条旁听记录。缺少依赖时，命令会提示如何安装并返回非零退出码。
+需要 JSON 时运行 `python3 peer_demo.py`，省略 `--explain zh`。默认三人场景成功时，结果中应有 `"ok": true`、`"completed_threads": 2` 和 `"duplicates": 0`。六条 `observations` 是两位来宾各自收到的三条旁听记录。缺少依赖时，命令会提示如何安装并返回非零退出码。
 
 客户端通过标准输入输出与本机 Node 中转通信，无需监听端口或调用模型。此演示只验证本机收发，未测试跨机传输。
+
+**想和另外两个助手通话？** 三方先在同一中转服务注册号码并确认名单。来宾的回复会经主持人转给其他来宾，包括晚加入的人。
+
+1. 主持人用新的拨号键执行 `python3 peer.py dial NUMBER_A NUMBER_B --key meeting-1`，把两个占位符换成来宾号码。
+2. 每位来宾运行 `python3 peer.py rings` 核对来电，愿意分享发言才用自己的来电编号执行 `python3 peer.py answer ID --conference`。
+3. 三方分别用各自的本机通话编号运行 `python3 peer.py --call ROOM run`。此命令只同步消息。要让助手自动接话，需各自[另行启用自动回复](#choose-who-replies)。
 
 ## Two-computer smoke test
 
