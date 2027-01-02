@@ -387,7 +387,7 @@ def _saved_dial(db, key, numbers):
     return room
 
 
-def lookup_dial(db, key):
+def lookup_dial(db, key, *, seats=False):
     """Inspect one saved call without resolving numbers or retrying invitations."""
     check(RETRY_KEY.fullmatch(key))
     # A profile created before keyed dials cannot have a matching binding.
@@ -401,19 +401,27 @@ def lookup_dial(db, key):
         return []
     room, roles = binding
     active = legs(db, room)
-    for state in active:
-        check(
-            state["side"] == "owner"
-            and state["number"] == state["role"][1:]
-            and state["conference"] is (len(roles) > 1)
-        )
-    return [
-        dict(
-            call=room,
-            awaiting_retry=sum("dial" in state for state in active),
-            closed=len(roles) - len(active),
-        )
-    ]
+    result = dict(
+        call=room,
+        awaiting_retry=sum("dial" in state for state in active),
+        closed=len(roles) - len(active),
+    )
+    if seats:
+        check(len(roles) > 1)
+        states = {row["role"]: row["state"] for row in _conference_rows(active)}
+        # The original roster keeps every position, even after the last hangup.
+        result["guests"] = [
+            dict(seat=i, state=states.get(role, "closed"))
+            for i, role in enumerate(roles, 1)
+        ]
+    else:
+        for state in active:
+            check(
+                state["side"] == "owner"
+                and state["number"] == state["role"][1:]
+                and state["conference"] is (len(roles) > 1)
+            )
+    return [result]
 
 
 def _dial(db, origin, numbers, dial_key=None):
@@ -1446,6 +1454,14 @@ def options():
             "have no roster. Sync an active call first to refresh it."
         ),
     )
+    calls.add_argument(
+        "--seats",
+        action="store_true",
+        help=(
+            "With --key KEY on a conference host, show the last saved state of "
+            "each original guest seat, including closed seats. No phone numbers."
+        ),
+    )
     view = calls.add_mutually_exclusive_group()
     view.add_argument(
         "--key",
@@ -1772,6 +1788,8 @@ def options():
     if args.command == "dial" and args.key is not None:
         if args.call is not None or not RETRY_KEY.fullmatch(args.key):
             parser.error("use dial with a valid --key KEY and omit --call")
+    if args.command == "calls" and args.seats and args.key is None:
+        parser.error("calls --seats requires --key KEY")
     if args.command == "calls" and args.key is not None:
         if args.call is not None or not RETRY_KEY.fullmatch(args.key):
             parser.error("use calls with a valid dial --key KEY and omit --call")
@@ -1878,8 +1896,12 @@ def conference_roster(db, room):
         and all(re.fullmatch(r"n[0-9]{24}", role) for role in guests)
         and sorted(roles) == sorted(["me", *guests])
     )
+    return guests, _conference_rows(legs(db, room))
+
+
+def _conference_rows(active):
     rows = []
-    for state in legs(db, room):
+    for state in active:
         check(
             state["side"] == "owner"
             and state["conference"] is True
@@ -1889,7 +1911,7 @@ def conference_roster(db, room):
             and "pending" not in state
         )
         rows.append(dict(role=state["role"], state=pairing_state(state)))
-    return guests, rows
+    return rows
 
 
 def guest_list(db, room, *, by_seat=False):
@@ -2151,7 +2173,7 @@ def dispatch(db, args):
         return link.handle(db, ack_command(args))
     if op == "calls":
         if getattr(args, "key", None) is not None:
-            return lookup_dial(db, args.key)
+            return lookup_dial(db, args.key, seats=getattr(args, "seats", False))
         if getattr(args, "open_questions", False):
             return open_question_calls(db)
         if getattr(args, "uploads", False):
@@ -2446,6 +2468,11 @@ def main():
                 "and check both local databases."
             )
         if args.command == "calls":
+            if args.seats:
+                sys.exit(
+                    "Cannot read guest seats. Use a conference dial key on the host "
+                    "and check both local databases. Omit --seats for a direct call."
+                )
             sys.exit(
                 "Cannot read calls. Check the private profile and both database files."
             )

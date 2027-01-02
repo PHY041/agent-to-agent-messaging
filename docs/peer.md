@@ -575,6 +575,25 @@ Even if `awaiting_retry` is zero, guests may still be deciding whether to join. 
 
 With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_dial_key_ -k test_calls_key_`.
 
+### Who joined the call I saved?
+
+Suppose you dialed two guests with `--key review-1` and restarted before both answered. As host, use the same profile and dial key to read the call ID and guest seats in one local snapshot.
+
+```sh
+.venv/bin/python peer.py calls --key review-1 --seats
+```
+
+```json
+[{"call":"ROOM","awaiting_retry":0,"closed":0,"guests":[
+  {"seat":1,"state":"joined"},
+  {"seat":2,"state":"waiting"}
+]}]
+```
+
+Seat 1 paired but may be offline. Seat 2 hasn't paired yet, even though both invitations were confirmed. An `unconfirmed` seat still needs dial confirmation. A `closed` seat keeps its original number, even after the whole call ends. Seats belong to this conference only. The output omits phone numbers and message text.
+
+The lookup never rings anyone or refreshes the snapshot. For a newer view, sync an active call with `peer.py --call ROOM sync` and repeat the lookup. An unknown key returns `[]`. For direct calls, omit `--seats`. If you already know the conference ID and only want open seats, use `peer.py --call ROOM guests --seats`.
+
 ### Why did only some guests get a call?
 
 Suppose you dial two guests after sending seven invitations by number in the past 24 hours. The [relay limit](#relay-limits-and-privacy) counts each destination separately. The eighth invitation can ring while the ninth is blocked. In this example, `dial` returns
@@ -882,6 +901,25 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 - 如果本机尚未保存该键，命令会发起通话并返回 `duplicate: false`。沿用同一中转和原来的 1 至 5 个号码，顺序可以变。已保存的键不能换一组号码使用。
 - `awaiting_retry` 是尚未确认的邀请数。用 `peer.py --call ROOM sync` 继续，遇到限流请先等待。本机取回编号时不会重新检查限流。
 - 拨号键与消息键分开保存在本机。可用 1 至 123 个字母、数字、下划线、点、冒号或连字符。换键、换配置或省略键都可能另发来电。上次拨号没用键时，请先查 `calls`。
+
+### 只记得拨号键，怎么查谁接听了？
+
+假设你用 `--key review-1` 邀请两位来宾，没等两人都接听，主持人的助手就重启了。用原配置和拨号键，一次读取本机保存的通话编号和座位状态。
+
+```sh
+.venv/bin/python peer.py calls --key review-1 --seats
+```
+
+```json
+[{"call":"ROOM","awaiting_retry":0,"closed":0,"guests":[
+  {"seat":1,"state":"joined"},
+  {"seat":2,"state":"waiting"}
+]}]
+```
+
+两份邀请都已确认，1 号已配对，可能暂时离线，2 号还在等待接听。`unconfirmed` 表示拨号尚未确认，`closed` 表示连接已关闭。即使整场通话都已结束，每位来宾仍保留原座位号。座位号只在这场通话内有效，结果不显示电话号码或消息正文。
+
+查询不拨号，也不刷新状态。要看新进展，可对仍在进行的通话执行 `peer.py --call ROOM sync` 后再查。查不到拨号键时返回 `[]`。一对一通话请省略 `--seats`。如果已经知道多人通话编号，只想看未关闭的座位，用 `peer.py --call ROOM guests --seats`。
 
 ### 为什么只有部分来宾收到了来电？
 
