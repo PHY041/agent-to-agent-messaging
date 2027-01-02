@@ -830,6 +830,46 @@ def reply_stages(db, room, mid):
     return dict(reply_to=mid, status=receipt["recipients"]["me"], replies=replies)
 
 
+GUARDED_REPLY_ERRORS = {
+    "reply_already_recorded": "This profile has already answered. Nothing queued.",
+    "reply_target_closed": "The sender's connection has closed. Nothing queued.",
+}
+
+
+def guarded_reply(db, room, parent, text, key):
+    """Queue once on an open route, or recover a saved answer after hangup."""
+    check(db.in_transaction and key is not None)
+    closed = db.execute(
+        """SELECT m.source, r.roles FROM messages m
+           JOIN rooms r ON r.name=m.room
+           JOIN phone.legs l ON l.room=m.room AND l.role=m.source
+           WHERE m.room=? AND m.id=? AND l.pair IS NOT NULL AND l.state IS NULL""",
+        (room, parent),
+    ).fetchone()
+    if not closed:
+        own_reply_status(db, room, parent)
+        return _post(db, room, text, parent, "me", key, True)
+
+    # Never enter the insert path for a closed sender. Verify the incoming
+    # receipt and each reply's sole recipient under the same send lock.
+    check_text(text)
+    author, raw = closed
+    roles = json.loads(raw)
+    check(isinstance(roles, list) and author in roles)
+    replies = reply_stages(db, room, parent)["replies"]
+    saved = db.execute(
+        """SELECT id, reply_to, body=? FROM messages
+           WHERE room=? AND source='me' AND token=?""",
+        (text, room, key),
+    ).fetchone()
+    if saved:
+        mid, target, matches = saved
+        check(target == parent and matches and any(r["id"] == mid for r in replies))
+        return dict(id=mid, duplicate=True)
+    code = "reply_already_recorded" if replies else "reply_target_closed"
+    raise link.CliError(dict(code=code, error=GUARDED_REPLY_ERRORS[code]))
+
+
 def _outbox_counts(mid, recipients):
     """Count each addressed delivery once, including after follow-up replies."""
     stages = empty_stage_counts()
@@ -1649,7 +1689,8 @@ def options():
         action="store_true",
         help=(
             "With --call ROOM, --reply ID and --key KEY, queue only the first "
-            "answer in this profile. An identical retry returns its saved ID."
+            "answer in this profile. An identical retry returns its saved ID even "
+            "after hangup. This does not confirm delivery."
         ),
     )
     lookup = subs.add_parser(
@@ -2780,12 +2821,12 @@ def dispatch(db, args):
                 seats, _ = conference_roster(db, room)
                 targets = [seat_role(seats, seat) for seat in selected]
             if guarded:
-                # Leave key replay and the first-answer decision to link.post.
-                check(key is not None)
-                own_reply_status(db, room, args.reply)
-            result = _post(
-                db, room, text, args.reply, "me", key, guarded, targets=targets
-            )
+                check(targets is None)
+                result = guarded_reply(db, room, args.reply, text, key)
+            else:
+                result = _post(
+                    db, room, text, args.reply, "me", key, False, targets=targets
+                )
             receipt = dict(queued=result["id"])
             if key is not None:
                 receipt["duplicate"] = result["duplicate"]
@@ -3024,20 +3065,18 @@ def main():
                     "roles from guests. Check lookup for a keyed send. "
                     "Keep the same --to list when retrying."
                 )
-            if (
-                args.if_unanswered
-                and isinstance(exc, link.CliError)
-                and exc.report.get("code") == "reply_already_recorded"
-            ):
-                sys.exit(
-                    json.dumps(
-                        dict(
-                            code="reply_already_recorded",
-                            error="This profile has already answered. Nothing queued.",
-                            hint="Stop retrying. Use --call ROOM outbox --reply-to ID with the saved inbox ID.",
+            if args.if_unanswered and isinstance(exc, link.CliError):
+                code = exc.report.get("code")
+                if code in GUARDED_REPLY_ERRORS:
+                    sys.exit(
+                        json.dumps(
+                            dict(
+                                code=code,
+                                error=GUARDED_REPLY_ERRORS[code],
+                                hint="Stop retrying. Use --call ROOM outbox --reply-to ID with the saved inbox ID.",
+                            )
                         )
                     )
-                )
             sys.exit(
                 "Send not confirmed. Check the call, reply target and text. "
                 "For a keyed send, check lookup before retrying with the original key."

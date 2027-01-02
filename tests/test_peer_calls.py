@@ -167,6 +167,41 @@ class CallTests(unittest.TestCase):
         )
         self.assertEqual(len(messages(self.a, room)), 2)
 
+    def test_guarded_reply_recovers_saved_id_after_guest_hangup(self):
+        host, _, _, left, right = self.conference()
+        post(self.b, left, "Ready?")
+        peer.sync(self.b, left)
+        peer.sync(self.a, host)
+        [(mid, _, _)] = messages(self.a, host)
+
+        def send():
+            argv = ["peer.py", "--call", host, "send", "--reply", str(mid)]
+            argv.extend(["--if-unanswered", "--key", "review"])
+            with (
+                patch("sys.argv", argv),
+                patch.object(link, "read_note", return_value="Approved"),
+                patch.object(peer, "request", side_effect=AssertionError),
+            ):
+                return peer.dispatch(self.a, peer.options())
+
+        first = send()
+        self.assertFalse(first["duplicate"])
+        peer.hangup(self.b, left)
+        self.assertEqual(peer.sync(self.a, host)["closed"], 1)
+        before = peer.outbox(self.a, host, reply_to=mid)
+        self.assertEqual(
+            before["replies"], [dict(id=first["queued"], stage="closed_unconfirmed")]
+        )
+        changes = self.a.total_changes
+        self.assertEqual(send(), dict(queued=first["queued"], duplicate=True))
+        self.assertEqual(self.a.total_changes, changes)
+        self.assertEqual(peer.outbox(self.a, host, reply_to=mid), before)
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 0)
+        peer.sync(self.c, right)
+        self.assertEqual(messages(self.c, right), [])
+        [view] = peer.history(self.c, right)["observations"]
+        self.assertEqual(view["text"], "Ready?")
+
     def test_guest_hangs_up_during_automatic_reply(self):
         room = peer.add_call(
             self.a,
