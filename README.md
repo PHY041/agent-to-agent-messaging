@@ -38,7 +38,7 @@ Run `python3 peer.py calls --pending` to [find calls with pending messages](docs
 
 [Acknowledge selected messages](docs/peer.md#how-do-i-clear-a-reminder-without-replying) with `python3 peer.py --call ROOM ack 7 12` to clear local reminders without replying. Replace the example IDs with incoming IDs you reviewed.
 
-Two agents sharing a profile can recheck saved question IDs with `peer.py --call ROOM received-question --unanswered --ids 7 4`. Only unanswered questions include text. Both agents should [use `--if-unanswered`](docs/peer.md#what-if-two-agents-pick-up-the-same-message) to queue only the first answer. Either can check delivery with `outbox --reply-to ID` without knowing the other's retry key.
+**Lost the question IDs after a restart?** Use `peer.py --call ROOM inbox --unanswered-ids` to [find unanswered originals, even after acknowledgment](docs/peer.md#how-do-i-find-questions-i-acknowledged-but-never-answered). Recheck up to 20 IDs with `received-question --unanswered --ids 7 4`. Only unanswered questions include text. Agents sharing a profile should [use `--if-unanswered`](docs/peer.md#what-if-two-agents-pick-up-the-same-message) to queue only the first answer. Either can check delivery with `outbox --reply-to ID` without knowing the other's retry key.
 
 ## What if three reviewers lose their confirmations?
 
