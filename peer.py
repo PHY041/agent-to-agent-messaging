@@ -1518,6 +1518,14 @@ def options():
         ),
     )
     view.add_argument(
+        "--unanswered",
+        action="store_true",
+        help=(
+            "Find incoming originals you have not answered, including acknowledged "
+            "ones. Show counts and the oldest local ID per call without text."
+        ),
+    )
+    view.add_argument(
         "--pending",
         action="store_true",
         help=(
@@ -1933,6 +1941,8 @@ def options():
         parser.error("specify --call ROOM before the command, using the ID from calls")
     if args.command == "calls" and args.pending and args.call:
         parser.error("omit --call for calls --pending or use --call ROOM inbox")
+    if args.command == "calls" and args.unanswered and args.call:
+        parser.error("omit --call or use --call ROOM inbox --unanswered-ids")
     if args.command == "calls" and args.uploads and args.call:
         parser.error("omit --call for calls --uploads or use --call ROOM outbox")
     if args.command == "calls" and args.open_questions and args.call:
@@ -2421,6 +2431,56 @@ def open_question_calls(db):
     return list(calls.values())
 
 
+def unanswered_calls(db):
+    """Find incoming originals still unanswered locally, even after acknowledgment."""
+    # Check receipts in both directions. Only the first local reply matters,
+    # so several answers to one original cannot multiply the counts.
+    rows = db.execute(
+        """WITH answers AS (
+               SELECT room, reply_to, min(id) AS first_id FROM messages
+               WHERE source='me' AND reply_to IS NOT NULL GROUP BY room, reply_to
+           )
+           SELECT m.room, r.roles, l.role, l.state IS NULL,
+                  min(CASE WHEN d.status!='answered' THEN m.id END) AS oldest,
+                  sum(d.status='pending'), sum(d.status='acknowledged'),
+                  min(CASE
+                      WHEN m.id<=0 THEN 0
+                      WHEN d.status='answered' AND a.first_id>m.id THEN 1
+                      WHEN d.status IN ('pending','acknowledged')
+                           AND a.first_id IS NULL THEN 1
+                      ELSE 0 END)
+           FROM deliveries d JOIN messages m ON m.id=d.message
+           LEFT JOIN rooms r ON r.name=m.room
+           LEFT JOIN phone.legs l ON l.room=m.room AND l.role=m.source
+           LEFT JOIN answers a ON a.room=m.room AND a.reply_to=m.id
+           WHERE d.role='me' AND m.source!='me' AND m.reply_to IS NULL
+           GROUP BY m.room, m.source ORDER BY oldest"""
+    )
+    calls = {}
+    for room, raw, author, closed, oldest, pending, acknowledged, valid in rows:
+        roles = json.loads(raw)
+        check(isinstance(roles, list) and "me" in roles and author and author in roles)
+        check(valid)
+        if oldest is None:
+            continue
+        if room not in calls:
+            calls[room] = dict(
+                call=room,
+                unanswered=0,
+                oldest_id=oldest,
+                pending=0,
+                acknowledged=0,
+                from_closed=0,
+            )
+        entry = calls[room]
+        entry["unanswered"] += pending + acknowledged
+        entry["pending"] += pending
+        entry["acknowledged"] += acknowledged
+        if closed:
+            entry["from_closed"] += pending + acknowledged
+    return list(calls.values())
+
+
 def pending_calls(db):
     """Count pending inbox items per sender without fetching text or leg state."""
     rows = db.execute(
@@ -2482,6 +2542,8 @@ def dispatch(db, args):
             return open_question_calls(db)
         if getattr(args, "uploads", False):
             return upload_calls(db)
+        if getattr(args, "unanswered", False):
+            return unanswered_calls(db)
         if getattr(args, "pending", False):
             return pending_calls(db)
         rows = db.execute("SELECT room,state FROM phone.legs ORDER BY room,role")

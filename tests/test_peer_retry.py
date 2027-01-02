@@ -3856,6 +3856,123 @@ class PeerRetryTests(unittest.TestCase):
         self.cli(*read, profile=profile, reject=True)
         self.assertFalse((profile / "phone.db").exists())
 
+    def test_unanswered_calls_reorder_only_after_a_local_answer(self):
+        other = self.new_call()
+        with peer.transaction(self.db):
+            first = peer.post(self.db, self.room, "First?", source="friend")
+            second = peer.post(self.db, other, "Second?", source="friend")
+            last = peer.post(self.db, self.room, "Last?", source="friend")
+            sent = peer.post(self.db, other, "Mine")
+            peer.post(self.db, other, "Reply", sent, "friend")
+        self.cli(*self.call, "ack", str(first))
+        read = ("calls", "--unanswered")
+        a = dict(
+            call=self.room,
+            unanswered=2,
+            oldest_id=first,
+            pending=1,
+            acknowledged=1,
+            from_closed=0,
+        )
+        b = dict(
+            call=other,
+            unanswered=1,
+            oldest_id=second,
+            pending=1,
+            acknowledged=0,
+            from_closed=0,
+        )
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "Done", first)
+            peer.post(self.db, self.room, "More", first)
+            self.assertEqual(self.cli(*read), [a, b])
+        self.assertEqual(
+            self.cli(*read), [b, dict(a, unanswered=1, oldest_id=last, acknowledged=0)]
+        )
+        with peer.transaction(self.db):
+            peer.post(self.db, other, "Done", second)
+            peer.post(self.db, self.room, "Done", last)
+        self.assertEqual(self.cli(*read), [])
+
+    def test_unanswered_calls_count_closed_senders_without_writes(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            first = peer.post(self.db, room, "First?", source=a["role"])
+            peer.post(self.db, room, "Next?", source=b["role"])
+            peer.post(self.db, room, "Last?", source=a["role"])
+            peer.disable(self.db, a)
+        self.cli("--call", room, "ack", str(first))
+        files = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [path.read_bytes() for path in files]
+        row = dict(
+            call=room,
+            unanswered=3,
+            oldest_id=first,
+            pending=2,
+            acknowledged=1,
+            from_closed=2,
+        )
+        self.assertEqual(self.cli("calls", "--unanswered"), [row])
+        self.assertEqual([path.read_bytes() for path in files], before)
+
+    def test_unanswered_calls_count_all_pages_without_reading_content_or_keys(self):
+        with peer.transaction(self.db):
+            ids = [
+                peer.post(self.db, self.room, str(i), source="friend")
+                for i in range(105)
+            ]
+        row = dict(
+            call=self.room,
+            unanswered=105,
+            oldest_id=ids[0],
+            pending=105,
+            acknowledged=0,
+            from_closed=0,
+        )
+        self.assertEqual(
+            self.read_counts_without_message_text(peer.unanswered_calls), [row]
+        )
+
+    def test_unanswered_calls_withhold_every_call_on_inconsistent_receipts(self):
+        other = self.new_call()
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "First?", source="friend")
+            mid = peer.post(self.db, other, "Private", source="friend")
+        read = ("calls", "--unanswered")
+        self.assertEqual(len(self.cli(*read)), 2)
+        update = "UPDATE deliveries SET status=? WHERE message=? AND role='me'"
+        self.db.execute(update, ("answered", mid))
+        self.cli(*read, text="Private", reject=True)
+        with peer.transaction(self.db):
+            self.db.execute(update, ("pending", mid))
+            peer.post(self.db, other, "Done", mid)
+        for state in ("pending", "acknowledged"):
+            with self.subTest(state=state):
+                self.db.execute(update, (state, mid))
+                self.cli(*read, text="Private", reject=True)
+        with peer.transaction(self.db):
+            self.db.execute(update, ("answered", mid))
+            peer.post(self.db, other, "Follow up", source="friend")
+            self.db.execute("DELETE FROM phone.legs WHERE room=?", (other,))
+        self.cli(*read, text="Private", reject=True)
+
+    def test_unanswered_calls_require_profile_scope_and_leave_new_profiles_alone(self):
+        read = ("calls", "--unanswered")
+        profile = self.home / "new"
+        self.assertEqual(self.cli(*read, profile=profile), [])
+        self.assertFalse(profile.exists())
+        self.cli(*self.call, *read, reject=True)
+        for flags in (
+            ("--seats",),
+            ("--key", "review"),
+            ("--pending",),
+            ("--uploads",),
+            ("--open-questions",),
+        ):
+            with self.subTest(flags=flags):
+                self.cli(*read, *flags, reject=True)
+
     def test_pending_calls_order_changes_when_the_oldest_message_is_handled(self):
         other = self.new_call()
         with peer.transaction(self.db):
