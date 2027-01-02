@@ -1538,6 +1538,16 @@ def options():
         ),
     )
     destination.add_argument(
+        "--joined-from",
+        action=SingleOption,
+        metavar="JSON",
+        help=(
+            "With --call ROOM and --key KEY, pass the saved JSON from calls "
+            "--key DIAL_KEY --seats. Ask only guests paired in that snapshot. "
+            "All selected seats must still be paired. Guest replies are shared."
+        ),
+    )
+    destination.add_argument(
         "--to-seat",
         action=SingleOption,
         type=seat_number,
@@ -1802,6 +1812,7 @@ def options():
         or getattr(args, "to", None) is not None
         or getattr(args, "to_seat", None) is not None
         or getattr(args, "joined", False)
+        or getattr(args, "joined_from", None) is not None
     )
     if args.call == "" or (needs_call and not args.call):
         parser.error("specify --call ROOM before the command, using the ID from calls")
@@ -1844,13 +1855,12 @@ def options():
             parser.error(
                 "outbox --counts requires --id, --ids, --key, --uploads or --open-questions"
             )
-    if (
-        args.command == "send"
-        and (args.joined or args.to_seat is not None)
-        and not RETRY_KEY.fullmatch(args.key or "")
-    ):
-        option = "--joined" if args.joined else "--to-seat"
-        parser.error(f"{option} requires a valid --key KEY")
+    if args.command == "send" and not RETRY_KEY.fullmatch(args.key or ""):
+        if args.joined_from is not None:
+            parser.error("--joined-from requires a valid --key KEY")
+        if args.joined or args.to_seat is not None:
+            option = "--joined" if args.joined else "--to-seat"
+            parser.error(f"{option} requires a valid --key KEY")
     if args.command == "send" and args.if_unanswered:
         if (
             not RETRY_KEY.fullmatch(args.key or "")
@@ -1971,6 +1981,48 @@ def seat_replies(db, page, seats):
                 and recipients.get(message["source"]) == "answered"
             )
     return seat_messages(page, seats)
+
+
+def snapshot_targets(db, room, raw):
+    """Treat the host's saved seat list as an explicit selection under the send lock."""
+
+    def unique_fields(pairs):
+        obj = dict(pairs)
+        check(len(obj) == len(pairs))
+        return obj
+
+    check(isinstance(raw, str) and 0 < len(raw) <= 1024)
+    data = json.loads(raw, object_pairs_hook=unique_fields)
+    check(isinstance(data, list) and len(data) == 1)
+    row = data[0]
+    check(
+        isinstance(row, dict)
+        and set(row) == {"call", "guests", "closed", "awaiting_retry"}
+    )
+    check(row["call"] == room)
+    seats, open_guests = conference_roster(db, room)
+    current = {g["role"]: g["state"] for g in open_guests}
+    guests = row["guests"]
+    check(isinstance(guests, list) and len(guests) == len(seats))
+    targets = []
+    for i, guest in enumerate(guests, 1):
+        check(isinstance(guest, dict) and set(guest) == {"seat", "state"})
+        check(type(guest["seat"]) is int and guest["seat"] == i)
+        state = guest["state"]
+        check(state in ("joined", "unconfirmed", "waiting", "closed"))
+        role = seats[i - 1]
+        if state == "joined":
+            check(current.get(role) == "joined")
+            targets.append(role)
+        elif state == "closed":
+            check(role not in current)
+    for name, state in (("closed", "closed"), ("awaiting_retry", "unconfirmed")):
+        check(
+            type(row[name]) is int
+            and row[name] == sum(g["state"] == state for g in guests)
+        )
+    check(targets)
+    return targets
 
 
 def joined_targets(db, room, key):
@@ -2333,20 +2385,23 @@ def dispatch(db, args):
             targets = [targets]
         guarded = getattr(args, "if_unanswered", False)
         joined = getattr(args, "joined", False)
+        snapshot = getattr(args, "joined_from", None)
         selected = getattr(args, "to_seat", None)
-        if joined or selected is not None:
+        if joined or selected is not None or snapshot is not None:
             check(
                 key is not None
                 and targets is None
                 and args.reply is None
                 and not guarded
-                and not (joined and selected is not None)
+                and sum((joined, selected is not None, snapshot is not None)) == 1
             )
         check(args.reply is None or args.reply > 0)
         text = link.read_note()
         with transaction(db):
             if joined:
                 targets = joined_targets(db, room, key)
+            elif snapshot is not None:
+                targets = snapshot_targets(db, room, snapshot)
             elif selected is not None:
                 # Resolve against the full roster under the same lock as _post.
                 # A closed seat must never shift a later guest into its place.
@@ -2362,14 +2417,14 @@ def dispatch(db, args):
             receipt = dict(queued=result["id"])
             if key is not None:
                 receipt["duplicate"] = result["duplicate"]
-            if joined:
+            if joined or snapshot is not None:
                 receipt["total"] = len(targets)
-                if not result["duplicate"]:
-                    db.execute(
-                        "INSERT INTO phone.joined_sends(mid,room,total) VALUES(?,?,?)",
-                        (result["id"], room, len(targets)),
-                    )
-            elif result["duplicate"]:
+            if joined and not result["duplicate"]:
+                db.execute(
+                    "INSERT INTO phone.joined_sends(mid,room,total) VALUES(?,?,?)",
+                    (result["id"], room, len(targets)),
+                )
+            elif not joined and result["duplicate"]:
                 check(
                     not db.execute(
                         "SELECT 1 FROM phone.joined_sends WHERE mid=?", (result["id"],)
@@ -2540,6 +2595,12 @@ def main():
                 "No receipt verified. Check the profile, call and original retry key."
             )
         if args.command == "send":
+            if args.joined_from is not None:
+                sys.exit(
+                    "Send not confirmed. Use the original calls --key DIAL_KEY --seats "
+                    "JSON for this host call. All selected guests must still be paired. "
+                    "Check outbox --key KEY --seats before retrying with the same selection, key and text."
+                )
             if args.joined:
                 sys.exit(
                     "Send not confirmed. Check the host call and paired guests. "
