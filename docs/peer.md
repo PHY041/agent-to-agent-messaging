@@ -554,7 +554,15 @@ If an agent restarts after inviting two reviewers, a new dial can ring both agai
 .venv/bin/python peer.py dial NUMBER_A NUMBER_B --key review-1
 ```
 
-If you lose the result, repeat the same command in the same profile. When the call was already saved, you might see
+**To check a key without calling anyone**, run `peer.py calls --key review-1` in the same profile. This reads the last committed local state without numbers or network access. An unknown key returns `[]`. Check the key and profile before deciding whether to dial. A match returns one row, including `closed` even when zero.
+
+```json
+[{"call":"ROOM","awaiting_retry":0,"closed":0}]
+```
+
+Even if `awaiting_retry` is zero, guests may still be deciding whether to join. As conference host, sync the call and run `peer.py --call ROOM guests --seats` to check who has joined by seat.
+
+**To retry the dial**, repeat the original `dial` command in the same profile. If the key was saved, you might see
 
 ```json
 {"call":"ROOM","awaiting_retry":0,"duplicate":true}
@@ -565,7 +573,7 @@ If you lose the result, repeat the same command in the same profile. When the ca
 - `awaiting_retry` counts unconfirmed invitations. Use `peer.py --call ROOM sync` to resume them, waiting first if [rate limited](#why-did-only-some-guests-get-a-call). A local replay makes no new rate-limit check.
 - Dial keys stay in the local profile, separate from message keys. Use 1–123 letters, digits, underscores, dots, colons or hyphens. A new key, another profile or a dial without a key can create another call. For a previous unkeyed dial, check `calls` before retrying.
 
-With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_dial_key_`.
+With peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_dial_key_ -k test_calls_key_`.
 
 ### Why did only some guests get a call?
 
@@ -856,7 +864,15 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 .venv/bin/python peer.py dial NUMBER_A NUMBER_B --key review-1
 ```
 
-结果丢失时，用原配置重复同一命令。若通话已经保存，可能返回
+**只查编号**时，用原配置执行 `peer.py calls --key review-1`。命令读取本机上一次保存的状态，无需输入号码，不联网、不拨号。查不到返回 `[]`，请核对键和配置后再决定是否新拨。找到时返回一条记录，已关闭的连接数 `closed` 为零也会显示。
+
+```json
+[{"call":"ROOM","awaiting_retry":0,"closed":0}]
+```
+
+即使 `awaiting_retry` 为零，来宾也可能还没接听。多人通话的主持人可以先同步原通话，再用 `peer.py --call ROOM guests --seats` 按座位查看谁已加入。
+
+**重试拨号**时，用原配置重复原来的 `dial` 命令。若通话已经保存，可能返回
 
 ```json
 {"call":"ROOM","awaiting_retry":0,"duplicate":true}

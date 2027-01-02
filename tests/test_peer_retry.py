@@ -227,6 +227,51 @@ class PeerRetryTests(unittest.TestCase):
         self.assertNotIn("review", error)
         self.assertNotIn("0" * 24, error)
 
+    def test_calls_key_only_reads_saved_dials_without_numbers_or_retry(self):
+        args, public_key = self.dial_target()
+        with patch.object(
+            peer, "request", side_effect=[dict(key=public_key), TimeoutError()]
+        ):
+            room = peer.dispatch(self.db, args)["call"]
+        read = ("calls", "--key", args.key)
+        expected = [dict(call=room, awaiting_retry=1, closed=0)]
+        files = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [f.read_bytes() for f in files]
+        with patch.object(
+            peer, "request", side_effect=AssertionError("network access")
+        ):
+            self.assertEqual(peer.lookup_dial(self.db, args.key), expected)
+            self.assertEqual(peer.lookup_dial(self.db, "missing"), [])
+        self.assertEqual(self.cli(*read), expected)
+        self.assertEqual(self.cli("calls", "--key", "review-01"), [])
+        self.assertEqual([f.read_bytes() for f in files], before)
+        with peer.transaction(self.db):
+            peer.disable(self.db, peer.legs(self.db, room)[0])
+            self.assertEqual(self.cli(*read), expected)
+        self.assertEqual(self.cli(*read), [dict(call=room, awaiting_retry=0, closed=1)])
+        self.db.execute("DELETE FROM phone.legs WHERE room=?", (room,))
+        self.cli(*read, reject=True)
+
+    def test_calls_key_does_not_create_a_profile_or_upgrade_an_old_one(self):
+        read = ("calls", "--key", "review-1")
+        fresh = self.home / "empty"
+        self.assertEqual(self.cli(*read, profile=fresh), [])
+        for invalid in (
+            (*read, "--key", "other"),
+            (*read, "--pending"),
+            (*read, "--uploads"),
+            (*read, "--open-questions"),
+            (*self.call, *read),
+            ("calls", "--key", "bad key"),
+        ):
+            self.cli(*invalid, reject=True, profile=fresh)
+        self.assertFalse(fresh.exists())
+        self.db.execute("DROP TABLE phone.dial_keys")
+        phone = self.home / "phone.db"
+        previous = phone.read_bytes()
+        self.assertEqual(self.cli(*read), [])
+        self.assertEqual(phone.read_bytes(), previous)
+
     def test_peer_rate_limit_counts_only_dials_still_pending_on_this_call(self):
         a, b = [dict(self.dialed_leg(i, ready=False), dial={}) for i in (1, 2)]
         room = peer.add_call(self.db, [a, b])

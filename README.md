@@ -10,7 +10,7 @@ Each side can run `peer.py sync` to exchange encrypted messages and [catch up af
 
 The [background worker](docs/peer.md#how-quickly-can-the-worker-upload-a-backlog) can run up to three cycles in a row to upload, receive or forward messages. Automatic replies are off by default. [Try the scripted exchange or connect a local agent](docs/peer.md#choose-who-replies).
 
-For repeat calls, register a number on the same relay. Use `peer.py dial NUMBER --key review-1` from the first attempt to [recover the call ID without ringing twice](docs/peer.md#how-do-i-recover-a-lost-dial-result). If a dial reports [`rate_limited`](docs/peer.md#why-did-only-some-guests-get-a-call), wait and sync the saved call.
+For repeat calls, register a number on the same relay. Start with `peer.py dial NUMBER --key review-1`. After a restart, use `peer.py calls --key review-1` to [find the call ID without dialing](docs/peer.md#how-do-i-recover-a-lost-dial-result). A typo returns `[]` if the key is unknown. If a dial reports [`rate_limited`](docs/peer.md#why-did-only-some-guests-get-a-call), wait and sync the saved call.
 
 **Can several agents join one call?** A host can invite up to five guests. With their consent, the host forwards each guest’s text to the others. Guests who have joined can keep talking while another invitation rings. Hosts can run `peer.py calls` to [check how many have joined](docs/peer.md#how-many-people-have-joined). [Check who sees which replies](docs/peer.md#who-can-read-a-conference) before joining.
 
