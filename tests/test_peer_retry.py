@@ -2390,6 +2390,79 @@ class PeerRetryTests(unittest.TestCase):
             self.db.execute("UPDATE messages SET reply_to=? WHERE id=?", (wrong, reply))
         self.cli(*read, reject=True)
 
+    def test_reply_stages_batch_preserves_order_and_committed_answers(self):
+        with peer.transaction(self.db):
+            first = peer.post(self.db, self.room, "First?", source="friend")
+            other = peer.post(self.db, self.room, "Other?", source="friend")
+            rid = peer.post(self.db, self.room, "Yes", first)
+            follow = peer.post(self.db, self.room, "When?", rid, "friend")
+            later = peer.post(self.db, self.room, "Also", first)
+        self.cli(*self.call, "ack", str(other))
+        read = (*self.call, "outbox", "--reply-to")
+        order = [str(follow), str(first), str(other)]
+        before = [self.cli(*read, mid) for mid in order]
+        self.assertEqual(
+            before[1]["replies"],
+            [dict(id=rid, stage="answered"), dict(id=later, stage="queued")],
+        )
+        with peer.transaction(self.db):
+            answer = peer.post(self.db, self.room, "Today", follow)
+            self.assertEqual(self.cli(*read, *order), dict(statuses=before))
+        before[0] = dict(
+            reply_to=follow,
+            status="answered",
+            replies=[dict(id=answer, stage="queued")],
+        )
+        self.assertEqual(self.cli(*read, *order), dict(statuses=before))
+        self.db.execute(
+            "UPDATE deliveries SET status='pending' WHERE message=?", (rid,)
+        )
+        self.cli(*read, *order[::-1], reject=True)
+
+    def test_reply_stages_batch_checks_all_ids_without_fetching_messages(self):
+        with peer.transaction(self.db):
+            ids = [
+                peer.post(self.db, self.room, "Private", source="friend")
+                for _ in range(100)
+            ]
+            for mid in ids:
+                peer.post(self.db, self.room, "Answer", mid)
+        result = self.read_reply_stages_metadata_only(ids[::-1])
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(
+            result["statuses"],
+            [
+                dict(
+                    reply_to=i,
+                    status="answered",
+                    replies=[dict(id=i + 100, stage="queued")],
+                )
+                for i in reversed(ids)
+            ],
+        )
+
+    def test_reply_stages_batch_rejects_mixed_or_incomplete_selections(self):
+        other = self.new_call()
+        with peer.transaction(self.db):
+            one = peer.post(self.db, self.room, "Private", source="friend")
+            two = peer.post(self.db, self.room, "Private", source="friend")
+            rid = peer.post(self.db, self.room, "Answer", two)
+            outside = peer.post(self.db, other, "Other", source="friend")
+            extra = [
+                peer.post(self.db, self.room, "More", source="friend")
+                for _ in range(99)
+            ]
+        read = (*self.call, "outbox", "--reply-to", str(one))
+        self.assertEqual(len(self.cli(*read, str(two))["statuses"]), 2)
+        for invalid in (one, outside, rid, 0, -1, 999, 2**63, "Private"):
+            with self.subTest(invalid=invalid):
+                self.cli(*read, str(invalid), text="Private", reject=True)
+        self.cli(*read, str(two), *map(str, extra), reject=True)
+        self.db.execute("INSERT INTO deliveries(message,role) VALUES(?,'me')", (rid,))
+        self.cli(*read, str(two), text="Private", reject=True)
+        self.db.execute("DELETE FROM deliveries WHERE message=?", (rid,))
+        self.cli(*read, str(two), text="Private", reject=True)
+
     def test_reply_stages_after_another_agent_answered_a_nested_message(self):
         with peer.transaction(self.db):
             original = peer.post(self.db, self.room, "review?")
@@ -2455,6 +2528,10 @@ class PeerRetryTests(unittest.TestCase):
         with peer.transaction(self.db):
             mid = peer.post(self.db, self.room, "private", source="friend")
             ids = [peer.post(self.db, self.room, "answer", mid) for _ in range(105)]
+        result = self.read_reply_stages_metadata_only(mid)
+        self.assertEqual(result["replies"], [dict(id=i, stage="queued") for i in ids])
+
+    def read_reply_stages_metadata_only(self, mid):
         queries = []
 
         def metadata_only(action, table, column, *_):
@@ -2469,8 +2546,8 @@ class PeerRetryTests(unittest.TestCase):
         finally:
             self.db.set_trace_callback(None)
             self.db.set_authorizer(None)
-        self.assertEqual(result["replies"], [dict(id=i, stage="queued") for i in ids])
         self.assertLess(len(queries), 10)
+        return result
 
     def test_reply_stages_reject_wrong_recipient_extra_leg_and_invalid_receipt(self):
         room = peer.add_call(

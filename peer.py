@@ -788,46 +788,73 @@ OUTBOX_STAGES = f"""
         WHERE m.room=? AND m.source='me'"""
 
 
-def own_reply_status(db, room, mid):
-    """Verify the incoming receipt against this profile's direct replies."""
+def own_reply_statuses(db, room, ids):
+    """Verify incoming receipts against this profile's direct replies."""
     return link.handle(
         db,
         argparse.Namespace(
-            action="status",
+            action="statuses",
             room=room,
             role="me",
-            id=mid,
+            ids=ids,
             own_replies=True,
             details=False,
         ),
-    )
+    )["statuses"]
+
+
+def own_reply_status(db, room, mid):
+    return own_reply_statuses(db, room, [mid])[0]
 
 
 def reply_stages(db, room, mid):
-    """Read our answers to one incoming message without exposing its author."""
-    receipt = own_reply_status(db, room, mid)
-    incoming = db.execute(
-        """SELECT m.source FROM messages m
-           JOIN phone.legs l ON l.room=m.room AND l.role=m.source
-           WHERE m.room=? AND m.id=? AND m.source!='me'
-           AND (m.reply_to IS NULL OR EXISTS (
-               SELECT 1 FROM messages p JOIN deliveries d ON d.message=p.id
-               WHERE p.id=m.reply_to AND p.id<m.id AND p.room=m.room
-               AND p.source='me' AND d.role=m.source AND d.status='answered'
-           ))""",
-        (room, mid),
-    ).fetchone()
-    check(incoming)
-    rows = db.execute(OUTBOX_STAGES + " AND m.reply_to=? ORDER BY m.id", (room, mid))
-    replies = []
+    """Read our answers in incoming ID order without exposing their authors."""
+    ids = mid if isinstance(mid, list) else [mid]
+    if db.in_transaction:
+        return _reply_stages(db, room, ids)
+    with db:
+        db.execute("BEGIN")
+        return _reply_stages(db, room, ids)
+
+
+def _reply_stages(db, room, ids):
+    marks = link.id_placeholders(ids)
+    receipts = own_reply_statuses(db, room, ids)
+    incoming = dict(
+        db.execute(
+            f"""SELECT m.id, m.source FROM messages m
+                JOIN phone.legs l ON l.room=m.room AND l.role=m.source
+                WHERE m.room=? AND m.id IN ({marks}) AND m.source!='me'
+                AND (m.reply_to IS NULL OR EXISTS (
+                    SELECT 1 FROM messages p JOIN deliveries d ON d.message=p.id
+                    WHERE p.id=m.reply_to AND p.id<m.id AND p.room=m.room
+                    AND p.source='me' AND d.role=m.source AND d.status='answered'
+                ))""",
+            (room, *ids),
+        )
+    )
+    check(len(incoming) == len(ids))
+    rows = db.execute(
+        f"""SELECT m.reply_to, m.id, d.role, {OUTBOX_STAGE}
+            {OUTBOX_JOINS}
+            WHERE m.room=? AND m.source='me' AND m.reply_to IN ({marks})
+            ORDER BY m.reply_to, m.id""",
+        (room, *ids),
+    )
+    replies = {mid: [] for mid in ids}
     # A direct reply must have exactly one delivery, to the original author.
     # Filtering by that role in SQL would hide unexpected extra recipients.
-    for expected, (rid, role, stage) in zip(
-        receipt["reply_ids"]["me"], rows, strict=True
-    ):
-        check(rid == expected and role == incoming[0] and stage)
-        replies.append(dict(id=rid, stage=stage))
-    return dict(reply_to=mid, status=receipt["recipients"]["me"], replies=replies)
+    for mid, rid, role, stage in rows:
+        check(role == incoming[mid] and stage)
+        replies[mid].append(dict(id=rid, stage=stage))
+    results = []
+    for receipt in receipts:
+        mid = receipt["id"]
+        check([r["id"] for r in replies[mid]] == receipt["reply_ids"]["me"])
+        results.append(
+            dict(reply_to=mid, status=receipt["recipients"]["me"], replies=replies[mid])
+        )
+    return results[0] if len(ids) == 1 else dict(statuses=results)
 
 
 GUARDED_REPLY_ERRORS = {
@@ -1059,7 +1086,7 @@ def outbox(
     after=None,
     limit=None,
 ):
-    """Check a call, selected local sends or our replies to one incoming ID."""
+    """Check a call, selected local sends or our replies to incoming messages."""
     selectors = sum(x is not None for x in (mid, ids, key, reply_to))
     if open_questions:
         check(not selectors and not uploads and not pairing and after is None)
@@ -1811,9 +1838,13 @@ def options():
     selected.add_argument(
         "--reply-to",
         action=SingleOption,
-        type=int,
+        type=link.selector_id,
+        nargs="+",
         metavar="ID",
-        help="Show your reply IDs and delivery stages for a local incoming message",
+        help=(
+            "Show direct reply IDs and delivery stages for 1-100 distinct incoming "
+            "IDs. Multiple IDs return statuses in request order."
+        ),
     )
     replies = subs.add_parser(
         "replies", allow_abbrev=False, help="Read direct replies to one local send"
@@ -2979,7 +3010,7 @@ def main():
                 )
             sys.exit(
                 "Cannot verify the outbox. Check the profile and call. "
-                "Use an incoming ID for --reply-to or your own send for --id or --key."
+                "Use 1-100 distinct incoming IDs for --reply-to or your own send for --id or --key."
             )
         if args.command == "inbox":
             if args.reminder_status:

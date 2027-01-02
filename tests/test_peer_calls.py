@@ -442,6 +442,40 @@ class CallTests(unittest.TestCase):
         peer.sync(self.b, guest)
         self.assertEqual(stages(), [(first, "answered"), (second, "acknowledged")])
 
+    def test_reply_stages_batch_keeps_identical_guest_questions_separate(self):
+        host, _, _, left, right = self.conference()
+        for guest in ((self.b, left), (self.c, right)):
+            post(*guest, "Ready?")
+            peer.sync(*guest)
+            peer.sync(self.a, host)
+        (first, _, _), (second, _, _) = messages(self.a, host)
+        left_reply = post(self.a, host, "Yes", first)
+        peer.hangup(self.b, left)
+        self.assertEqual(peer.sync(self.a, host)["closed"], 1)
+        right_reply = post(self.a, host, "Yes", second)
+        closed = dict(
+            reply_to=first,
+            status="answered",
+            replies=[dict(id=left_reply, stage="closed_unconfirmed")],
+        )
+        active = dict(
+            reply_to=second,
+            status="answered",
+            replies=[dict(id=right_reply, stage="queued")],
+        )
+        self.assertEqual(
+            peer.outbox(self.a, host, reply_to=[second, first]),
+            dict(statuses=[active, closed]),
+        )
+        peer.sync(self.a, host)
+        peer.sync(self.c, right)
+        peer.sync(self.a, host)
+        active["replies"][0]["stage"] = "acknowledged"
+        self.assertEqual(
+            peer.outbox(self.a, host, reply_to=[first, second]),
+            dict(statuses=[closed, active]),
+        )
+
     def test_lost_upload_response_can_be_confirmed_by_a_receipt(self):
         room, guest = self.connect()
         mid = post(self.a, room, "Check")

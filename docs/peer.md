@@ -258,6 +258,25 @@ After hangup, check the stage for the recovered ID. `closed_unconfirmed` means l
 
 For an intentional follow-up on an open connection, omit `--if-unanswered` and use a fresh key. Separate profiles do not share this check.
 
+### How do I check replies to several incoming messages?
+
+After a handoff, use the local incoming IDs from one call. You can pass the `answered_ids` from `received-question --unanswered` directly to `--reply-to`. You don't need the previous agent's reply IDs or retry keys.
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --reply-to 12 7
+```
+
+```json
+{"statuses":[
+  {"reply_to":12,"status":"answered","replies":[{"id":13,"stage":"queued"}]},
+  {"reply_to":7,"status":"answered","replies":[{"id":8,"stage":"closed_unconfirmed"}]}
+]}
+```
+
+Both messages have local answers. Reply 13 is still queued. The connection closed before this profile received confirmation for reply 8.
+
+Pass 1–100 distinct incoming IDs after one `--reply-to`. A single ID returns the original object. Multiple IDs return `statuses` in request order, with each message's direct replies sorted by local ID. A pending or acknowledged message has an empty `replies` list. If any ID or receipt cannot be verified in the same call, the entire read fails without partial results. For outgoing IDs use `outbox --ids`.
+
 ## Can I read history during a sync?
 
 Yes. Replace `ROOM` with the local ID from `calls`. Use that ID after hangup too.
@@ -1626,6 +1645,25 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 挂断后，请按找回的回信编号核对投递阶段。`closed_unconfirmed` 表示本机缺少投递确认。原样重试不会改变这一状态。重试键冲突或回执无法核实时，命令仍会失败。
 
 连接仍开放且确实要追加一封回信时，去掉 `--if-unanswered` 并换用新键。不同配置目录之间不会互相检查。
+
+### 怎样一次查多条来信的回信进度？
+
+接手时只需同一通话里的本机来信编号。可以把 `received-question --unanswered` 返回的 `answered_ids` 中的编号直接传给 `--reply-to`，无需上一位助手的回信编号或重试键。
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --reply-to 12 7
+```
+
+```json
+{"statuses":[
+  {"reply_to":12,"status":"answered","replies":[{"id":13,"stage":"queued"}]},
+  {"reply_to":7,"status":"answered","replies":[{"id":8,"stage":"closed_unconfirmed"}]}
+]}
+```
+
+两条来信在本机都有答复。回信 13 仍在排队。回信 8 在连接关闭时仍未收到投递确认。
+
+一次写一个 `--reply-to`，后面跟 1 至 100 个不同的来信编号。单个编号仍返回原来的对象。多个编号按输入顺序列在 `statuses` 中，每条来信下的直接回复按本机编号升序排列。待处理或已签收的来信返回空的 `replies` 列表。只要有一个编号或回执无法在本通话核实，整批查询就会失败，不返回部分结果。按发信编号查进度时用 `outbox --ids`。
 
 ### 后台同步时能查看通话记录吗？
 
