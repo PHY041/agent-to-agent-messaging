@@ -427,6 +427,20 @@ Seat 4 answered question 8 and seat 2 answered question 3. A receipt alone does 
 
 To reproduce locally with the peer dependencies and Node 22.16+, run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_outbox_batch_`. The tests use temporary profiles and a relay over standard input and output.
 
+### Why did sync time out twice if the message arrived?
+
+Check `outbox` with the original key or local ID before you resend. If the upload is still unconfirmed, continue `sync` with the same profile. An offline lookup cannot fetch new receipts.
+
+In a one-message test, the relay accepted the upload but its response was lost. The sender timed out with `upload_unconfirmed: 1`. The recipient synced. The sender’s next sync saved the receipt, then timed out before it could retransmit the message. The sender now had `acknowledged: 1`. That receipt confirms mailbox delivery only. It says nothing about reading or execution. After normal sync resumed, the recipient got zero new messages and still had one stored message.
+
+Extract the [pinned source ZIP](https://github.com/PHY041/agent-to-agent-messaging/archive/fd01296605ae332cc3403871f3a47c656eb421a9.zip) and run from its root in a POSIX shell with Python 3.11+ and Node 22.16+. Setup downloads dependencies. The test uses synthetic data and a local Node relay over stdio, with no model or remote relay. Expect one passing test and no skips.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-peer.txt
+.venv/bin/python -m unittest discover -v -s tests -p 'test_peer_calls.py' -k lost_upload_response_can_be_confirmed
+```
+
 ## How do I recover a peer reply after losing the send result?
 
 If a process might exit before saving its local message ID, use this example in place of the unkeyed send above. Choose one nonsecret key **before the first attempt**. Get the local call ID from `calls`. Use the same profile, call, key, exact text and local parent on every attempt. Omit `--reply` for a new question.
@@ -824,6 +838,18 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 - `queued` 还在本机。`upload_unconfirmed` 已生成信封，暂时无法确认中转是否收到。两种情况都用原配置继续同步。
 - `awaiting_receipt` 已确认上传，双方需同步以收取回执。`acknowledged` 表示本机已有收件回执，无法据此判断对方是否已读。`answered` 表示已有直接答复。
 - `closed_unconfirmed` 表示连接已关闭，本机缺少投递确认。再次发信前先向对方核实。
+
+**为什么连续两次同步超时，消息却已送达？** 先用原键或本机编号查 `outbox`。若上传仍未确认，用原配置继续 `sync`，不要换新键重发。离线查询不会拉取新回执。
+
+单条消息测试中，中转已接收上传，但响应丢失。发送方首次超时，显示 `upload_unconfirmed: 1`。收件方同步后，发送方再次同步，先保存了回执，随后重试在发出前超时。此时已是 `acknowledged: 1`，只表示有收件回执，无法判断对方是否已读或执行任务。恢复正常同步后，收件方新增 0 条，仍只存有 1 条消息。
+
+解压[固定版本源码](https://github.com/PHY041/agent-to-agent-messaging/archive/fd01296605ae332cc3403871f3a47c656eb421a9.zip)，在源码根目录用 POSIX shell、Python 3.11+ 和 Node 22.16+ 运行以下命令。安装依赖需要联网。测试只用合成数据和通过标准输入输出通信的本地 Node 中转，不调用模型或远程中转。预期通过 1 项，跳过 0 项。
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-peer.txt
+.venv/bin/python -m unittest discover -v -s tests -p 'test_peer_calls.py' -k lost_upload_response_can_be_confirmed
+```
 
 6. **多人通话里，只想读某位助手对这条消息的回复。** 双方同步后，用自己发信时的键查询。也可以用本机 `queued` 编号，发送时没指定键也能查。假设上例的发送编号为 12。
 
