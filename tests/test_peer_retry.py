@@ -2,6 +2,7 @@
 
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from importlib.util import find_spec
 from io import StringIO
 import json
@@ -10,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -99,6 +101,132 @@ class PeerRetryTests(unittest.TestCase):
             ready=ready,
         )
 
+    def dial_target(self):
+        origin = "https://relay.invalid"
+        with patch.object(peer, "request", return_value={"ok": True}):
+            peer.register(self.db, origin, peer.wire.new_token())
+        guest = peer.wire.make_line(origin)
+        args = Namespace(
+            command="dial", origin=origin, numbers=[guest["number"]], key="review-1"
+        )
+        return args, guest["key"]
+
+    def test_dial_key_concurrent_resolution_commits_only_one_invitation(self):
+        args, public_key = self.dial_target()
+        resolving = Barrier(2, timeout=10)
+        rings = []
+
+        def request(origin, op, token, data):
+            if op == "resolve":
+                resolving.wait()
+                return dict(key=public_key)
+            self.assertEqual(op, "dial")
+            rings.append(data["pair"])
+            raise TimeoutError
+
+        def attempt():
+            with closing(peer.store(self.home)) as db:
+                return peer.dispatch(db, args)
+
+        with (
+            patch.object(peer, "request", request),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            attempts = [pool.submit(attempt) for _ in range(2)]
+            results = [task.result() for task in attempts]
+        room = results[0]["call"]
+        self.assertCountEqual(
+            results,
+            [
+                dict(call=room, awaiting_retry=1, duplicate=flag)
+                for flag in (True, False)
+            ],
+        )
+        self.assertEqual(rings, [s["pair"] for s in peer.legs(self.db, room)])
+        self.assertEqual(len(rings), 1)
+
+    def test_dial_key_recovers_closed_call_from_cli_without_reopening_it(self):
+        args, public_key = self.dial_target()
+        with patch.object(
+            peer, "request", side_effect=[dict(key=public_key), TimeoutError()]
+        ):
+            first = peer.dispatch(self.db, args)
+        room = first["call"]
+        command = ("--origin", args.origin, "dial", *args.numbers, "--key", args.key)
+        self.assertEqual(
+            self.cli(*command), dict(call=room, duplicate=True, awaiting_retry=1)
+        )
+        peer.disable(self.db, peer.legs(self.db, room)[0])
+        self.assertEqual(
+            self.cli(*command),
+            dict(call=room, duplicate=True, awaiting_retry=0, closed=1),
+        )
+        self.assertEqual(peer.legs(self.db, room), [])
+        with patch.object(
+            peer, "request", side_effect=[dict(key=public_key), TimeoutError()]
+        ):
+            new_room = peer.dial(self.db, args.origin, args.numbers, key="review-2")
+        self.assertNotEqual(new_room, room)
+
+    def test_dial_key_checks_numbers_relay_and_both_stores_before_network(self):
+        args, public_key = self.dial_target()
+        with patch.object(
+            peer, "request", side_effect=[dict(key=public_key), TimeoutError()]
+        ):
+            room = peer.dispatch(self.db, args)["call"]
+        other = peer.wire.make_line(args.origin)["number"]
+        with patch.object(
+            peer, "request", side_effect=AssertionError("Unexpected relay request")
+        ):
+            for numbers in ([other], [*args.numbers, other], args.numbers * 2):
+                with self.assertRaises(ValueError):
+                    peer.dial(self.db, args.origin, numbers, key=args.key)
+            with self.assertRaises(ValueError):
+                peer.dial(self.db, "https://other.invalid", args.numbers, key=args.key)
+            self.db.execute("DELETE FROM phone.legs WHERE room=?", (room,))
+            with self.assertRaises(ValueError):
+                peer.dispatch(self.db, args)
+
+    def test_dial_key_failure_rolls_back_room_before_ringing(self):
+        args, public_key = self.dial_target()
+        self.db.execute(
+            """CREATE TRIGGER phone.fail_key BEFORE INSERT ON dial_keys
+               BEGIN SELECT RAISE(ABORT, 'unavailable'); END"""
+        )
+        with patch.object(
+            peer, "request", return_value=dict(key=public_key)
+        ) as request:
+            with self.assertRaises(sqlite3.IntegrityError):
+                peer.dispatch(self.db, args)
+        self.assertEqual([c.args[1] for c in request.call_args_list], ["resolve"])
+        self.assertEqual(
+            self.db.execute("SELECT name FROM rooms").fetchall(), [(self.room,)]
+        )
+        self.assertEqual(
+            self.db.execute("SELECT room FROM phone.legs").fetchall(), [(self.room,)]
+        )
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM phone.dial_keys").fetchone(), (0,)
+        )
+
+    def test_dial_key_rejects_ambiguous_options_before_creating_a_profile(self):
+        profile = self.home / "unused"
+        dial = ("dial", "0" * 24)
+        for options in (
+            (*dial, "--key", ""),
+            (*dial, "--key", "bad key"),
+            (*dial, "--key", "a" * 124),
+            (*dial, "--key", "a", "--key", "b"),
+            (*dial, "--ke", "review"),
+            (*self.call, *dial, "--key", "review"),
+        ):
+            self.cli(*options, reject=True, profile=profile)
+            self.assertFalse(profile.exists())
+        error = self.cli(*dial, "--key", "review", reject=True)
+        self.assertIn("Retry with the original key", error)
+        self.assertNotIn("review", error)
+        self.assertNotIn("0" * 24, error)
+
     def test_peer_rate_limit_counts_only_dials_still_pending_on_this_call(self):
         a, b = [dict(self.dialed_leg(i, ready=False), dial={}) for i in (1, 2)]
         room = peer.add_call(self.db, [a, b])
@@ -107,7 +235,7 @@ class PeerRetryTests(unittest.TestCase):
             origin="https://relay.invalid",
             numbers=[a["number"], b["number"]],
         )
-        with patch.object(peer, "_dial", return_value=(room, {a["pair"]})):
+        with patch.object(peer, "_dial", return_value=(room, {a["pair"]}, False)):
             self.assertEqual(
                 peer.dispatch(self.db, args),
                 dict(call=room, awaiting_retry=2, rate_limited=1),

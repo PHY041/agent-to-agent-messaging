@@ -591,6 +591,51 @@ class CallTests(unittest.TestCase):
         self.assertEqual(len(list(peer.incoming(self.b, ORIGIN))), 1)
         self.assertEqual([r for r, _ in peer.incoming(self.c, ORIGIN)], [existing])
 
+    def test_dial_key_recovers_a_lost_result_offline_after_restart(self):
+        peer.register(self.a, ORIGIN, self.issuer)
+        numbers = [peer.register(db, ORIGIN, self.issuer) for db in (self.b, self.c)]
+        args = Namespace(command="dial", origin=ORIGIN, numbers=numbers, key="review")
+        first = peer.dispatch(self.a, args)
+        self.assertEqual(
+            first, dict(call=first["call"], awaiting_retry=0, duplicate=False)
+        )
+        self.a.close()
+        self.a = self.phone("a")
+        args.numbers = numbers[::-1]
+        with patch.object(peer, "request", side_effect=AssertionError):
+            self.assertEqual(peer.dispatch(self.a, args), dict(first, duplicate=True))
+        self.assertEqual([row["call"] for row in self.calls(self.a)], [first["call"]])
+        for db in (self.b, self.c):
+            [(ring, _)] = peer.incoming(db, ORIGIN)
+            self.assertTrue(ring["conference"])
+
+    def test_dial_key_leaves_a_limited_leg_for_explicit_sync(self):
+        peer.register(self.a, ORIGIN, self.issuer)
+        numbers = [peer.register(db, ORIGIN, self.issuer) for db in (self.b, self.c)]
+        args = Namespace(command="dial", origin=ORIGIN, numbers=numbers, key="review")
+
+        def limited(origin, op, token, data):
+            if op == "dial" and data["number"] == numbers[1]:
+                raise peer.Refused(429)
+            return self.request(origin, op, token, data)
+
+        with patch.object(peer, "request", limited):
+            first = peer.dispatch(self.a, args)
+        host = first["call"]
+        self.assertEqual(
+            first, dict(call=host, awaiting_retry=1, duplicate=False, rate_limited=1)
+        )
+        [(ring, _)] = peer.incoming(self.b, ORIGIN)
+        with patch.object(peer, "request", side_effect=AssertionError):
+            self.assertEqual(
+                peer.dispatch(self.a, args),
+                dict(call=host, awaiting_retry=1, duplicate=True),
+            )
+        self.assertEqual(list(peer.incoming(self.c, ORIGIN)), [])
+        self.assertEqual(peer.sync(self.a, host)["waiting"], 2)
+        self.assertEqual([r for r, _ in peer.incoming(self.b, ORIGIN)], [ring])
+        self.assertEqual(len(list(peer.incoming(self.c, ORIGIN))), 1)
+
     def test_lost_dial_response_does_not_ring_twice(self):
         peer.register(self.a, ORIGIN, self.issuer)
         b = peer.register(self.b, ORIGIN, self.issuer)
