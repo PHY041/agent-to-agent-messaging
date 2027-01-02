@@ -27,6 +27,8 @@
 把 `outbox --id 12 --counts` 中的 12 换成本机发信编号，就能[查看有几位审稿人已回答](docs/peer.md#这个问题已有几位来宾回答)。用 `peer.py --call ROOM outbox --key draft-2 --seats` [按座位查投递进度](docs/peer.md#如何按座位查投递进度)。两种查法都不显示电话号码，每位收件人只计一次。
 重启后，用 `python3 peer.py calls --uploads` [找出有发信待上传的通话](docs/peer.md#哪些通话还有发信待上传或待确认)。用 `peer.py --call ROOM outbox --uploads` [找回原信和回复编号](docs/peer.md#忘了发信编号怎么找回待上传的原信和回复)。主持人加 `--seats --pairing` 就能查看[每条发信在等几号来宾接听](docs/peer.md#哪条发信还在等来宾接听)。已有编号时，用 `outbox --ids 8 3 --seats` [一次查清每个问题由哪个座位回答](docs/peer.md#哪些发信还在本机排队)。
 
+**挂断后忘了编号？** 用 `python3 peer.py calls --unconfirmed-replies` [找回挂断时缺少投递确认的回信](docs/peer.md#哪些回信在挂断时还没收到投递确认)。重发前先向对方核实。
+
 交接多个问题时，发件人可用 [MCP `status`](docs/adapters.md#how-many-reviewers-answered-each-question) 传入 `{"message_ids":[2,1],"counts":true}`。每批最多查 100 个不同的本机编号，也可改用重试键列表 `keys`。结果按原顺序逐题给出待确认、已确认和已回答人数，省去收件人名单。只有 `counts.answered` 等于 `total` 时，这一题才收齐了答复。
 
 **重开会话后，找不到原信编号和键怎么办？** 用原发件角色给 MCP `status` 传入 `{"open_questions":true}`，即可[查出还没收齐答复的原信](docs/adapters.md#which-of-my-questions-still-need-answers)。每封只列一次，结果和翻页编号都不带收件人姓名或号码。默认从最新的 20 封开始。将 `next_before` 作为 `before` 继续查更早的原信。

@@ -451,8 +451,11 @@ class CallTests(unittest.TestCase):
         (first, _, _), (second, _, _) = messages(self.a, host)
         left_reply = post(self.a, host, "Yes", first)
         peer.hangup(self.b, left)
+        self.assertEqual(peer.unconfirmed_reply_calls(self.a), [])
         self.assertEqual(peer.sync(self.a, host)["closed"], 1)
         right_reply = post(self.a, host, "Yes", second)
+        missing = [dict(call=host, closed_unconfirmed=1, reply_to=[first])]
+        self.assertEqual(peer.unconfirmed_reply_calls(self.a), missing)
         closed = dict(
             reply_to=first,
             status="answered",
@@ -475,6 +478,9 @@ class CallTests(unittest.TestCase):
             peer.outbox(self.a, host, reply_to=[first, second]),
             dict(statuses=[closed, active]),
         )
+        peer.hangup(self.c, right)
+        self.assertEqual(peer.sync(self.a, host)["closed"], 1)
+        self.assertEqual(peer.unconfirmed_reply_calls(self.a), missing)
 
     def test_lost_upload_response_can_be_confirmed_by_a_receipt(self):
         room, guest = self.connect()
