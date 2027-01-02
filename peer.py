@@ -1802,6 +1802,14 @@ def options():
         ),
     )
     inbox.add_argument(
+        "--reminder-status",
+        action="store_true",
+        help=(
+            "With --unanswered-ids, show the linked question's local ID and "
+            "reply status on guest reminders. Requires mail.db and phone.db."
+        ),
+    )
+    inbox.add_argument(
         "--reminder-ids",
         action="store_true",
         help=(
@@ -1935,6 +1943,11 @@ def options():
         parser.error("use --reminder-ids without host seat options")
     if args.command == "inbox" and args.reminder_ids and args.unanswered_ids:
         parser.error("choose --reminder-ids or --unanswered-ids")
+    if args.command == "inbox" and args.reminder_status:
+        if not args.unanswered_ids or args.seats:
+            parser.error(
+                "use --reminder-status with --unanswered-ids and no host seats"
+            )
     if args.command == "replies" and args.seats and args.replies_from is not None:
         parser.error("use --from-seat N instead of --from with --seats")
     if args.command == "outbox" and args.before is not None and not args.open_questions:
@@ -2077,7 +2090,7 @@ def seat_selection(db, room, args):
     return seats, sender
 
 
-def add_reminder_ids(db, room, page):
+def add_reminder_ids(db, room, page, *, include_status=False):
     """Resolve only guest-local originals on the same incoming connection."""
     ids = [row["id"] for row in page["messages"]]
     if (
@@ -2102,9 +2115,18 @@ def add_reminder_ids(db, room, page):
             (room, *ids),
         )
     )
+    states = {}
+    if include_status:
+        # Several reminders may refer to the same question, even on another page.
+        targets = list(dict.fromkeys(mid for mid in hints.values() if mid is not None))
+        if targets:
+            states = link.verified_incoming_states(db, room, "me", targets)
     for message in page["messages"]:
         if message["id"] in hints:
-            message["reminder_for"] = hints[message["id"]]
+            target = hints[message["id"]]
+            message["reminder_for"] = target
+            if include_status:
+                message["reminder_for_status"] = states.get(target)
 
 
 def unanswered_ids(db, page, seats):
@@ -2555,8 +2577,10 @@ def dispatch(db, args):
     if op == "inbox":
         check(args.call)
         ids_only = getattr(args, "unanswered_ids", False)
+        reminder_status = getattr(args, "reminder_status", False)
         check(not (ids_only and getattr(args, "reminder_ids", False)))
         seats, sender = seat_selection(db, room, args)
+        check(not reminder_status or (ids_only and seats is None))
         connection = getattr(args, "connection", None)
         selection = _connection_selection(db, room, connection, sender)
         page = link.handle(
@@ -2572,7 +2596,10 @@ def dispatch(db, args):
             ),
         )
         if ids_only:
-            return unanswered_ids(db, page, seats)
+            page = unanswered_ids(db, page, seats)
+            if reminder_status:
+                add_reminder_ids(db, room, page, include_status=True)
+            return page
         if getattr(args, "reminder_ids", False):
             check(seats is None)
             add_reminder_ids(db, room, page)
@@ -2726,7 +2753,11 @@ def main():
             args.command in ("outbox", "calls", "history", "guests")
             or (
                 args.command == "inbox"
-                and (args.connection is not None or args.reminder_ids)
+                and (
+                    args.connection is not None
+                    or args.reminder_ids
+                    or args.reminder_status
+                )
             )
             or (args.command in ("inbox", "replies") and args.seats)
         )
@@ -2825,6 +2856,12 @@ def main():
                 "Use an incoming ID for --reply-to or your own send for --id or --key."
             )
         if args.command == "inbox":
+            if args.reminder_status:
+                sys.exit(
+                    "Cannot verify reminder status. Check mail.db, phone.db, the call "
+                    "and page options. For a mailbox-only copy, omit --reminder-status "
+                    "and --connection."
+                )
             if args.reminder_ids:
                 sys.exit(
                     "Cannot read reminder IDs. Check both local databases, the call "

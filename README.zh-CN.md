@@ -16,7 +16,7 @@
 
 主持人用 `peer.py --call ROOM send --joined --key review-1` [向首次发送时已接听的来宾提问](docs/peer.md#如何只问已接听的来宾)。要沿用刚确认的座位列表，可以用 [`--joined-from "$snapshot"`](docs/peer.md#怎么只发给刚才确认的来宾)。重启后用 `send --same-recipients review-1 --key review-2` [向原班来宾追问](docs/peer.md#如何向上一题的收件人追问)。要[只提醒还没答复的人](docs/peer.md#如何只提醒还没答复的来宾)，先同步，再用 `send --remind review-1 --key nudge-1`。来宾的答复仍会转给全组旁听。
 
-**提醒说的是哪道题？** 来宾用 `peer.py --call ROOM inbox --reminder-ids` [找回原题在本机的编号](docs/peer.md#提醒说的是哪道题)。如果 `reminder_for` 是 7，用 `peer.py --call ROOM received-question --id 7` 就能只看第 7 题，签收后也能查。
+**提醒说的是哪道题？** 来宾用 `peer.py --call ROOM inbox --reminder-ids` [找回原题在本机的编号](docs/peer.md#提醒说的是哪道题)。如果 `reminder_for` 是 7，用 `peer.py --call ROOM received-question --id 7` 就能只看第 7 题。已签收提醒时，用 `inbox --unanswered-ids --reminder-status` [只查原题是否已答](docs/peer.md#提醒已经签收原题答过了吗)，不显示正文。
 
 主持人用 `peer.py --call ROOM replies --key review-1 --seats` [查收某一问的答复](docs/peer.md#如何按座位查收答复)。想[连同新问题一起查收](docs/peer.md#如何按座位查收待处理来信)，用 `peer.py --call ROOM inbox --seats`。两种查法都用座位号代替来宾号码，正文保持原样。只看 2 号来宾时用 `--from-seat 2`。
 

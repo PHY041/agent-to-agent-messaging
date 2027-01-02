@@ -1183,8 +1183,8 @@ def sent_replies(db, room, role, roles, limit, before):
     return result
 
 
-def _outstanding_ids(db, room, role, ids, *, replies):
-    """Recheck the exact handoff selection before fetching any message text."""
+def verified_incoming_states(db, room, role, ids, *, replies=False):
+    """Check local receipts against direct replies without reading message text."""
     marks = id_placeholders(ids)
     states = _addressed_states(
         db, room, ids, marks, role, kind="replies" if replies else "originals"
@@ -1199,7 +1199,6 @@ def _outstanding_ids(db, room, role, ids, *, replies):
             (room, role, *ids),
         )
     )
-    pending, skipped = [], []
     for mid in ids:
         require(
             states[mid] in ("pending", "acknowledged", "answered")
@@ -1207,9 +1206,17 @@ def _outstanding_ids(db, room, role, ids, *, replies):
             and (mid not in first or first[mid] > mid),
             "Inconsistent reply receipt",
         )
+    return states
+
+
+def _outstanding_ids(db, room, role, ids, *, replies):
+    """Recheck the exact handoff selection before fetching any message text."""
+    states = verified_incoming_states(db, room, role, ids, replies=replies)
+    pending, skipped = [], []
+    for mid in ids:
         # Acknowledging a reply removes it from resume. An acknowledged
         # original still needs an answer, even after another recipient replied.
-        handled = states[mid] != "pending" if replies else mid in first
+        handled = states[mid] != "pending" if replies else states[mid] == "answered"
         (skipped if handled else pending).append(mid)
     return pending, skipped
 
