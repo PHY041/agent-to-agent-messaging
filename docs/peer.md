@@ -94,6 +94,26 @@ Here a host sent one message to two guests. One copy is queued for a guest who h
 
 Reproduce the lost upload response and late join with the peer dependencies and Node 22.16+ installed. Run `python -B -m unittest tests.test_peer_retry tests.test_peer_calls -k test_calls_uploads_`. The tests use temporary profiles and a local relay over standard input and output.
 
+## Which replies lacked confirmation at hangup?
+
+If a guest hangs up, `calls --uploads` can be empty even when a reply lacks a receipt. Find these replies across the current profile without a call ID, message ID or retry key.
+
+```sh
+.venv/bin/python peer.py calls --unconfirmed-replies
+```
+
+```json
+[{"call":"ROOM","closed_unconfirmed":3,"reply_to":[7,12]}]
+```
+
+Three replies to two incoming messages lack confirmation. Each incoming ID appears once, even if you replied more than once. Calls and IDs follow the oldest matching local reply first. Use `call` and up to 100 IDs from its `reply_to` list per [delivery check](#how-do-i-check-replies-to-several-incoming-messages).
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --reply-to 7 12
+```
+
+Only direct replies you sent with stage `closed_unconfirmed` qualify. Originals, open connections and confirmed replies are excluded. Both commands read saved local state without printing message text, phone numbers or keys. They never sync or resend. A missing receipt leaves delivery uncertain. Check with the recipient before sending again.
+
 ## Which messages still need attention?
 
 To find pending direct messages across the local profile, omit `--call` and run
@@ -1481,6 +1501,26 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 按每场通话仍待处理的最早发信编号排序，每位收件人每条消息算一份，含自己发出的回复。已挂断的连接、已上传待回执、已确认收件和已回答的记录不计入。查询只读本机快照，不同步，不显示正文、号码或密钥。空列表时，仍可能有回执或旁听记录需要同步。
 
 要继续同步，用返回的通话编号替换 `python peer.py --call ROOM sync` 里的 ROOM，沿用原配置。若全部在等待配对，给来宾一点接听时间。上传结果未确认时不要直接重发。用 `calls --pending` 单独查待处理来信。
+
+### 哪些回信在挂断时还没收到投递确认？
+
+来宾挂断后，即使 `calls --uploads` 为空，也可能有回信缺少投递确认。用下面的命令查遍当前配置里的通话，无需先找通话编号、消息编号或重试键。
+
+```sh
+.venv/bin/python peer.py calls --unconfirmed-replies
+```
+
+```json
+[{"call":"ROOM","closed_unconfirmed":3,"reply_to":[7,12]}]
+```
+
+这里有 3 份回信缺少确认，分别对应 2 条来信。即使一条来信有多份回信，来信编号也只列一次。通话和来信编号都按最早一份符合条件的本机回信排序。用 `call` 替换下面的 `ROOM`，每次从该通话的 `reply_to` 中取最多 100 个编号[核对各份回信的投递阶段](#怎样一次查多条来信的回信进度)。
+
+```sh
+.venv/bin/python peer.py --call ROOM outbox --reply-to 7 12
+```
+
+只统计本机发出且状态为 `closed_unconfirmed` 的直接回复。原信、连接尚未关闭的回信和已有确认的回信均不计入。两条命令只读本机记录，不显示正文、电话号码或重试键，不同步也不重发。缺少确认时，对方仍可能已经收到，重发前请先核实。
 
 ### 哪些来信还待处理？
 

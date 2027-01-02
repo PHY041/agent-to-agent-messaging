@@ -1610,6 +1610,15 @@ def options():
         ),
     )
     view.add_argument(
+        "--unconfirmed-replies",
+        action="store_true",
+        help=(
+            "Find replies you sent whose connections closed without delivery "
+            "confirmation. Show counts and incoming IDs for outbox --reply-to. "
+            "No sync or resend."
+        ),
+    )
+    view.add_argument(
         "--uploads",
         action="store_true",
         help=(
@@ -2026,6 +2035,8 @@ def options():
         parser.error("omit --call for calls --pending or use --call ROOM inbox")
     if args.command == "calls" and args.unanswered and args.call:
         parser.error("omit --call or use --call ROOM inbox --unanswered-ids")
+    if args.command == "calls" and args.unconfirmed_replies and args.call:
+        parser.error("omit --call for calls --unconfirmed-replies")
     if args.command == "calls" and args.uploads and args.call:
         parser.error("omit --call for calls --uploads or use --call ROOM outbox")
     if args.command == "calls" and args.open_questions and args.call:
@@ -2470,6 +2481,46 @@ def upload_calls(db):
     return list(calls.values())
 
 
+def unconfirmed_reply_calls(db):
+    """Recover incoming IDs for replies still unconfirmed after hangup."""
+    # Check all deliveries before counting closed ones. An extra recipient
+    # with a different stage must not disappear behind a stage filter.
+    rows = db.execute(
+        f"""WITH replies AS (
+            SELECT m.room, m.id, m.reply_to, d.role, {OUTBOX_STAGE} AS stage
+            {OUTBOX_JOINS}
+            WHERE m.source='me' AND m.reply_to IS NOT NULL
+        )
+        SELECT a.room, a.reply_to, r.roles, p.source, received.status,
+               sum(a.stage='closed_unconfirmed'),
+               min(CASE WHEN a.stage='closed_unconfirmed' THEN a.id END) AS oldest,
+               min(CASE WHEN a.stage IS NOT NULL AND a.role=p.source AND a.id>p.id
+                        THEN 1 ELSE 0 END)
+        FROM replies a
+        LEFT JOIN rooms r ON r.name=a.room
+        LEFT JOIN messages p ON p.id=a.reply_to AND p.room=a.room
+            AND (p.reply_to IS NULL OR EXISTS (
+                SELECT 1 FROM messages q JOIN deliveries d ON d.message=q.id
+                WHERE q.id=p.reply_to AND q.id<p.id AND q.room=p.room
+                AND q.source='me' AND d.role=p.source AND d.status='answered'
+            ))
+        LEFT JOIN deliveries received ON received.message=p.id AND received.role='me'
+        GROUP BY a.room, a.reply_to ORDER BY oldest"""
+    )
+    calls = {}
+    for room, parent, raw, author, receipt, count, oldest, valid in rows:
+        roles = json.loads(raw)
+        check(isinstance(roles, list) and "me" in roles and author in roles)
+        check(valid and author != "me" and parent > 0 and receipt == "answered")
+        if oldest is None:
+            continue
+        if room not in calls:
+            calls[room] = dict(call=room, closed_unconfirmed=0, reply_to=[])
+        calls[room]["closed_unconfirmed"] += count
+        calls[room]["reply_to"].append(parent)
+    return list(calls.values())
+
+
 def open_question_calls(db):
     """Find unanswered original deliveries across a profile in one local read."""
     # Keep both sides of the receipt check. A reply from an unaddressed
@@ -2637,6 +2688,8 @@ def dispatch(db, args):
             return open_question_calls(db)
         if getattr(args, "uploads", False):
             return upload_calls(db)
+        if getattr(args, "unconfirmed_replies", False):
+            return unconfirmed_reply_calls(db)
         if getattr(args, "unanswered", False):
             return unanswered_calls(db, getattr(args, "connection", None))
         if getattr(args, "pending", False):

@@ -3911,6 +3911,105 @@ class PeerRetryTests(unittest.TestCase):
         self.cli(*read, profile=home, reject=True)
         self.assertFalse((home / "phone.db").exists())
 
+    def test_unconfirmed_reply_calls_order_by_first_unconfirmed_answer(self):
+        other = self.new_call()
+        with peer.transaction(self.db):
+            one = peer.post(self.db, self.room, "Same?", source="friend")
+            two = peer.post(self.db, self.room, "Same?", source="friend")
+            prompt = peer.post(self.db, other, "Question")
+            nested = peer.post(self.db, other, "Again?", prompt, "friend")
+            peer.post(self.db, other, "First", nested)
+            peer.post(self.db, self.room, "Second", two)
+            peer.post(self.db, self.room, "Third", one)
+            peer.post(self.db, self.room, "Follow up", two)
+            peer.post(self.db, self.room, "Unconfirmed original")
+        read = ("calls", "--unconfirmed-replies")
+        self.assertEqual(self.cli(*read), [])
+        with peer.transaction(self.db):
+            for room in (self.room, other):
+                peer.disable(self.db, peer.legs(self.db, room)[0])
+            self.assertEqual(self.cli(*read), [])
+        files = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [path.read_bytes() for path in files]
+        self.assertEqual(
+            self.cli(*read),
+            [
+                dict(call=other, closed_unconfirmed=1, reply_to=[nested]),
+                dict(call=self.room, closed_unconfirmed=3, reply_to=[two, one]),
+            ],
+        )
+        self.assertEqual([path.read_bytes() for path in files], before)
+        self.db.execute(
+            "UPDATE deliveries SET status='pending' WHERE message=?", (prompt,)
+        )
+        self.cli(*read, reject=True)
+
+    def test_unconfirmed_reply_calls_withhold_results_on_broken_routes(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            good = peer.post(self.db, self.room, "First?", source="friend")
+            peer.post(self.db, self.room, "Saved", good)
+            peer.disable(self.db, peer.legs(self.db, self.room)[0])
+            mid = peer.post(self.db, room, "Private", source=a["role"])
+            rid = peer.post(self.db, room, "Answer", mid)
+            peer.disable(self.db, a)
+        read = ("calls", "--unconfirmed-replies")
+        self.assertEqual(len(self.cli(*read)), 2)
+        self.db.execute(
+            "INSERT INTO deliveries VALUES(?,?,'acknowledged')", (rid, b["role"])
+        )
+        self.cli(*read, text="Private", reject=True)
+        self.db.execute(
+            "DELETE FROM deliveries WHERE message=? AND role=?", (rid, b["role"])
+        )
+        self.db.execute(
+            "UPDATE deliveries SET status='pending' WHERE message=?", (mid,)
+        )
+        self.cli(*read, text="Private", reject=True)
+        self.db.execute(
+            "UPDATE deliveries SET status='answered' WHERE message=?", (mid,)
+        )
+        self.db.execute("DELETE FROM phone.legs WHERE pair=?", (a["pair"],))
+        error = self.cli(*read, text="Private", reject=True)
+        for private in (room, self.room, a["number"], a["pair"]):
+            self.assertNotIn(private, error)
+
+    def test_unconfirmed_reply_calls_scan_once_without_text_or_keys(self):
+        with peer.transaction(self.db):
+            ids = []
+            for _ in range(105):
+                mid = peer.post(self.db, self.room, "Private", source="friend")
+                peer.post(self.db, self.room, "Answer", mid)
+                ids.append(mid)
+            peer.disable(self.db, peer.legs(self.db, self.room)[0])
+        self.assertEqual(
+            self.read_counts_without_message_text(peer.unconfirmed_reply_calls),
+            [dict(call=self.room, closed_unconfirmed=105, reply_to=ids)],
+        )
+
+    def test_unconfirmed_reply_calls_require_profile_scope_and_both_databases(self):
+        read = ("calls", "--unconfirmed-replies")
+        self.cli(*self.call, *read, reject=True)
+        for flags in (
+            ("--seats",),
+            ("--connection", "closed"),
+            ("--pending",),
+            ("--key", "test"),
+            ("--unanswered",),
+            ("--open-questions",),
+            ("--uploads",),
+        ):
+            with self.subTest(flags=flags):
+                self.cli(*read, *flags, reject=True)
+        profile = self.home / "missing"
+        self.assertEqual(self.cli(*read, profile=profile), [])
+        self.assertFalse(profile.exists())
+        profile.mkdir(mode=0o700)
+        (profile / "mail.db").write_bytes((self.home / "mail.db").read_bytes())
+        self.cli(*read, profile=profile, reject=True)
+        self.assertFalse((profile / "phone.db").exists())
+
     def test_calls_uploads_orders_by_oldest_remaining_send_across_calls(self):
         a, b, c = (
             self.dialed_leg(1),
