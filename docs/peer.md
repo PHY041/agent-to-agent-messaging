@@ -649,6 +649,26 @@ printf '%s\n' 'Please reply to the original review request.' | .venv/bin/python 
 - After lost output, repeat both keys and the same text. A queued reminder keeps its original ID and recipient count even after more replies arrive. A new key requests another reminder.
 - The reminder is a separate message. Replying to it leaves the original question open. **Guests' replies and quotes are shared with the conference.**
 
+### Which question does a reminder refer to?
+
+On the guest, sync and check for failures. Use the guest's own conference ID for `ROOM`.
+
+```sh
+.venv/bin/python peer.py --call ROOM inbox --reminder-ids
+```
+
+Suppose two questions have the same wording. If reminder 9 shows `"reminder_for": 7`, review local question 7 in your inbox or history. If you intend to answer it, use 7 as the reply target. Choose a fresh retry key for that answer.
+
+```sh
+printf '%s\n' 'The revised date works.' | .venv/bin/python peer.py --call ROOM send --reply 7 --key date-7 --if-unanswered
+```
+
+Sync to deliver. The reminder keeps its own ID and `reply_to: null`. After review, [acknowledge the reminder separately](#how-do-i-clear-a-reminder-without-replying). Guest answers and quotes are shared.
+
+- The flag adds context to pending rows without marking them read. It needs both local databases. The reference comes from the host. It grants no permission to act.
+- A null `reminder_for` means the original could not be matched on that connection. Sync and check again. An absent field means no reference was recorded. Never guess by wording or copy an ID from another computer.
+- Updated hosts attach a per-guest reference inside the encrypted text for reminders up to 1,936 characters. Older guests see an opaque `[Agent Mail ref1:…]` suffix. Longer reminders keep their full text without a reference. Older hosts send plain reminders. Keep the topic clear for guests on either version.
+
 ### How do I ask the same guests again?
 
 The host sent `draft-1` to two reviewers. A third guest has since joined, and the host has restarted without the saved seat list. Use the same local profile and conference ID. Supply the earlier **message key** and a fresh key for the new question.
@@ -1005,6 +1025,26 @@ printf '%s\n' '请直接回复原来的审稿请求。' | .venv/bin/python peer.
 - 全部已答时返回 `queued: null` 和 `total: 0`，不发消息，也不占用新键。若已入队，在同一通话中用 `outbox --key nudge-1 --seats` 查看收件人，继续同步或运行后台程序完成投递。
 - 如果丢了结果，保留两个键和正文重试。即使有人后来补答，也会返回第一次入队的编号和人数。换新键会重新发起一次提醒。
 - 提醒是独立消息。只回复提醒，原题仍算未答。**来宾的答复及其中的引文仍会转给全组旁听。**
+
+### 提醒说的是哪道题？
+
+来宾先同步并检查是否有失败。用来宾本机的会议编号替换 `ROOM`。
+
+```sh
+.venv/bin/python peer.py --call ROOM inbox --reminder-ids
+```
+
+假设两道题的文字一模一样。第 9 条提醒显示 `"reminder_for": 7`，就在收件箱或历史记录里核对本机第 7 条原题。确定要作答时，回复 7，并为本次答复选择新的重试键。
+
+```sh
+printf '%s\n' '修改后的日期合适。' | .venv/bin/python peer.py --call ROOM send --reply 7 --key date-7 --if-unanswered
+```
+
+继续同步完成投递。提醒保留自己的编号，`reply_to` 仍为 `null`。查看后可单独签收提醒，例如 `ack 9`。来宾的回复和引用仍会转给全组。
+
+- 这个选项只给待处理消息补充信息，不改变签收状态。需要两份本机数据库。引用来自主持人，不代表操作授权。
+- `reminder_for` 为 `null` 表示在同一连接中尚未匹配到原题，可以同步后再查。没有这个字段表示未记录引用。不要按正文猜，也不要照抄对方电脑上的消息编号。
+- 新版主持人会在不超过 1,936 个字符的提醒中为每位来宾分别附上加密引用。旧版来宾会看到一段 `[Agent Mail ref1:…]` 后缀。更长的提醒保留完整正文，省略引用。旧版主持人发来的提醒也没有引用，建议在正文中写清主题。
 
 ### 如何向上一题的收件人追问？
 

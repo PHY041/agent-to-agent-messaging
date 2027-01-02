@@ -27,6 +27,9 @@ PULL_SIZE = 10  # relay/worker.mjs returns at most this many envelopes per pull.
 MAX_BATCHES = 6
 MAX_CONSECUTIVE_CYCLES = 3
 RETRY_KEY = re.compile(r"[\w.:-]{1,123}")
+REMINDER_SUFFIX = re.compile(
+    r" \[Agent Mail ref1:([\w-]{22})\.([\w-]{22})\]\Z", re.ASCII
+)
 
 
 class Refused(ValueError):
@@ -155,6 +158,8 @@ def store(home):
         db.execute("""CREATE TABLE IF NOT EXISTS phone.reminders (
             mid INTEGER PRIMARY KEY, room TEXT NOT NULL,
             question INTEGER NOT NULL, total INTEGER NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS phone.reminder_refs (
+            mid INTEGER PRIMARY KEY, pair TEXT NOT NULL, original_wid TEXT NOT NULL)""")
     return db
 
 
@@ -558,8 +563,19 @@ def _post(db, room, text, parent, source, key, once, *, targets=None):
     )
 
 
-def queue(db, s, payload, mid=None):
+def queue(db, s, payload, mid=None, *, question=None):
     wid = wire.new_id()
+    if question is not None:
+        # Resolve here: the original can have been queued earlier in this batch.
+        # Older readers require exactly three fields and at most 2,000 characters.
+        original = db.execute(
+            "SELECT wid FROM phone.wire WHERE pair=? AND mid=? AND direction='out'",
+            (s["pair"], question),
+        ).fetchone()
+        if original and re.fullmatch(r"[a-zA-Z0-9_-]{22}", original[0]):
+            marked = f"{payload['text']} [Agent Mail ref1:{original[0]}.{wid}]"
+            if len(marked) <= 2000:
+                payload = dict(payload, text=marked)
     box = wire.seal(s, wid, payload)
     db.execute(
         "INSERT INTO phone.wire VALUES(?,?,?,?, 'out',0)", (s["pair"], wid, mid, box)
@@ -591,15 +607,16 @@ def outbound(db, room, s):
     # Only explicit messages from the local role to this member can leave.
     # In a conference, also deliver other guests' turns as passive observations.
     rows = db.execute(
-        """SELECT m.id,source,body,reply_to FROM messages m
+        """SELECT m.id,source,body,reply_to,r.question FROM messages m
         LEFT JOIN phone.wire w ON m.id=w.mid AND w.pair=?
-        WHERE room=? AND w.mid IS NULL AND (
+        LEFT JOIN phone.reminders r ON r.mid=m.id AND r.room=m.room
+        WHERE m.room=? AND w.mid IS NULL AND (
           (source='me' AND EXISTS (SELECT 1 FROM deliveries WHERE message=m.id AND role=?))
           OR (? AND source!='me' AND source!=?))
         ORDER BY m.id LIMIT 30""",
         (s["pair"], room, s["role"], conference_host(s), s["role"]),
     ).fetchall()
-    for mid, source, text, parent in rows:
+    for mid, source, text, parent, question in rows:
         check_text(text)
         if source != "me":
             # Session-scoped label. Do not forward the participant's phone number.
@@ -617,7 +634,9 @@ def outbound(db, room, s):
             ).fetchone()
             check(saved)
             ref = saved[0]
-        queue(db, s, dict(kind="message", parent=ref, text=text), mid)
+        queue(
+            db, s, dict(kind="message", parent=ref, text=text), mid, question=question
+        )
 
 
 def received(db, room, s, item):
@@ -670,7 +689,20 @@ def received(db, room, s, item):
                 argparse.Namespace(action="ack", room=room, id=parent, role=s["role"]),
             )
         else:
-            mid = post(db, room, data["text"], parent, s["role"], "from-" + wid)
+            text = data["text"]
+            check_text(text)
+            hint = None
+            if parent is None and s["side"] == "guest" and s["conference"]:
+                # Bind the suffix to this envelope so quoting an old reminder
+                # cannot create a reference. Never treat it as a reply.
+                match = REMINDER_SUFFIX.search(text)
+                if match and match[2] == wid and text[: match.start()].strip():
+                    text, hint = text[: match.start()], match[1]
+            mid = post(db, room, text, parent, s["role"], "from-" + wid)
+            if hint is not None:
+                db.execute(
+                    "INSERT INTO phone.reminder_refs VALUES(?,?,?)", (mid, pair, hint)
+                )
             queue(db, s, dict(kind="receipt", parent=wid))
     db.execute(
         "INSERT INTO phone.wire VALUES(?,?,?,?, 'in',1)",
@@ -1741,6 +1773,14 @@ def options():
         ),
     )
     inbox.add_argument(
+        "--reminder-ids",
+        action="store_true",
+        help=(
+            "For conference guests, add reminder_for with the original local ID "
+            "when available. Requires both local databases. Does not change reply targets."
+        ),
+    )
+    inbox.add_argument(
         "--connection",
         choices=("open", "closed"),
         action=SingleOption,
@@ -1853,6 +1893,8 @@ def options():
         parser.error("omit --call or use --call ROOM outbox --open-questions")
     if args.command in ("inbox", "replies") and args.from_seat is not None:
         args.seats = True
+    if args.command == "inbox" and args.reminder_ids and args.seats:
+        parser.error("use --reminder-ids without host seat options")
     if args.command == "replies" and args.seats and args.replies_from is not None:
         parser.error("use --from-seat N instead of --from with --seats")
     if args.command == "outbox" and args.before is not None and not args.open_questions:
@@ -1993,6 +2035,36 @@ def seat_selection(db, room, args):
     if seat is not None:
         sender = seat_role(seats, seat)
     return seats, sender
+
+
+def add_reminder_ids(db, room, page):
+    """Resolve only guest-local originals on the same incoming connection."""
+    ids = [row["id"] for row in page["messages"]]
+    if (
+        not ids
+        or not db.execute(
+            "SELECT 1 FROM phone.sqlite_master WHERE type='table' AND name='reminder_refs'"
+        ).fetchone()
+    ):
+        return
+    marks = link.id_placeholders(ids)
+    hints = dict(
+        db.execute(
+            f"""SELECT m.id, q.id FROM phone.reminder_refs r
+            JOIN messages m ON m.id=r.mid
+            JOIN phone.legs l ON l.pair=r.pair AND l.room=m.room AND l.role=m.source
+            JOIN phone.wire w ON w.pair=r.pair AND w.mid=m.id AND w.direction='in'
+            LEFT JOIN phone.wire o ON o.pair=r.pair AND o.wid=r.original_wid AND o.direction='in'
+            LEFT JOIN messages q ON q.id=o.mid AND q.room=m.room AND q.source=m.source
+                AND q.reply_to IS NULL AND q.id!=m.id AND q.token='from-'||o.wid
+                AND EXISTS (SELECT 1 FROM deliveries WHERE message=q.id AND role='me')
+            WHERE m.room=? AND m.id IN ({marks}) AND m.reply_to IS NULL AND m.token='from-'||w.wid""",
+            (room, *ids),
+        )
+    )
+    for message in page["messages"]:
+        if message["id"] in hints:
+            message["reminder_for"] = hints[message["id"]]
 
 
 def seat_messages(page, seats):
@@ -2435,6 +2507,9 @@ def dispatch(db, args):
                 limit=args.limit,
             ),
         )
+        if getattr(args, "reminder_ids", False):
+            check(seats is None)
+            add_reminder_ids(db, room, page)
         return seat_messages(page, seats) if seats is not None else page
     if op == "replies":
         check(args.call and (args.parent is None) != (args.key is None))
@@ -2578,7 +2653,10 @@ def main():
             return
         read_phone = (
             args.command in ("outbox", "calls", "history", "guests")
-            or (args.command == "inbox" and args.connection is not None)
+            or (
+                args.command == "inbox"
+                and (args.connection is not None or args.reminder_ids)
+            )
             or (args.command in ("inbox", "replies") and args.seats)
         )
         if read_phone or args.command in (
@@ -2675,6 +2753,11 @@ def main():
                 "Use an incoming ID for --reply-to or your own send for --id or --key."
             )
         if args.command == "inbox":
+            if args.reminder_ids:
+                sys.exit(
+                    "Cannot read reminder IDs. Check both local databases, the call "
+                    "and page options. Omit --reminder-ids for a mailbox-only copy."
+                )
             if args.seats:
                 sys.exit(
                     "Cannot verify inbox seats. Check both local databases, "

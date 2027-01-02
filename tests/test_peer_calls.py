@@ -2074,6 +2074,159 @@ class CallTests(unittest.TestCase):
         )
         self.assertEqual(messages(late, later), [])
 
+    def reminder_inbox(self, room, *flags):
+        argv = ["peer.py", "--home", str(self.root / "b"), "--call", room, "inbox"]
+        with (
+            patch("sys.argv", [*argv, "--reminder-ids", *flags]),
+            patch.object(peer, "request", side_effect=AssertionError),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            peer.main()
+        return json.loads(output.getvalue())
+
+    def test_reminder_context_resolves_only_the_same_pair_and_original(self):
+        host, guest, _ = self.one_joined_one_ringing()
+        peer.sync(self.a, host)
+        [leg] = [s for s in peer.legs(self.a, host) if s["ready"]]
+        post(self.b, guest, "Guest question")
+        peer.sync(self.b, guest)
+        peer.sync(self.a, host)
+        post(self.a, host, "Host answer", messages(self.a, host)[0][0])
+        peer.sync(self.a, host)
+        peer.sync(self.b, guest)
+        reply_id = messages(self.b, guest)[1][0]
+        reply_ref = self.b.execute(
+            "SELECT wid FROM phone.wire WHERE mid=?", (reply_id,)
+        ).fetchone()[0]
+        missing = wire.new_id()
+        copied = f"Literal [Agent Mail ref1:{missing}.{wire.new_id()}]"
+        for ref in (reply_ref, missing, None):
+            wid = wire.new_id()
+            text = f"Check [Agent Mail ref1:{ref}.{wid}]" if ref else copied
+            payload = dict(kind="message", parent=None, text=text)
+            peer.api(leg, "send", id=wid, box=wire.seal(leg, wid, payload))
+        peer.sync(self.b, guest)
+        rows = self.reminder_inbox(guest, "--after", str(reply_id))["messages"]
+        self.assertEqual([row["text"] for row in rows], ["Check", "Check", copied])
+        self.assertIsNone(rows[0]["reminder_for"])
+        self.assertIsNone(rows[1]["reminder_for"])
+        self.assertNotIn("reminder_for", rows[2])
+        self.assertEqual(peer.history(self.b, guest)["quarantined"], 0)
+
+    def test_reminder_context_waits_for_the_matching_incoming_envelope(self):
+        other, elsewhere = self.connect()
+        post(self.a, other, "Draft?")
+        peer.sync(self.a, other)
+        peer.sync(self.b, elsewhere)
+        other_id = messages(self.b, elsewhere)[0][0]
+        foreign = self.b.execute(
+            "SELECT wid FROM phone.wire WHERE mid=?", (other_id,)
+        ).fetchone()[0]
+        host, guest, _ = self.one_joined_one_ringing()
+        peer.sync(self.a, host)
+        [leg] = [s for s in peer.legs(self.a, host) if s["ready"]]
+        original = wire.new_id()
+        for ref in (foreign, original):
+            wid = wire.new_id()
+            payload = dict(
+                kind="message", parent=None, text=f"Check [Agent Mail ref1:{ref}.{wid}]"
+            )
+            peer.api(leg, "send", id=wid, box=wire.seal(leg, wid, payload))
+        peer.sync(self.b, guest)
+        before = self.reminder_inbox(guest)["messages"]
+        self.assertEqual([m["reminder_for"] for m in before], [None, None])
+        payload = dict(kind="message", parent=None, text="Draft?")
+        peer.api(leg, "send", id=original, box=wire.seal(leg, original, payload))
+        peer.sync(self.b, guest)
+        first, second, question = self.reminder_inbox(guest)["messages"]
+        self.assertEqual(first, before[0])
+        self.assertEqual(second, dict(before[1], reminder_for=question["id"]))
+
+    def test_reminder_context_stays_read_only_after_ack_restart_and_hangup(self):
+        host, _, _, guest, _ = self.conference()
+        peer.sync(self.a, host)
+        with peer.transaction(self.a):
+            peer.post(self.a, host, "Draft?", key="peer:first")
+            peer.remind(self.a, host, "peer:first", "peer:nudge", "Please check")
+        peer.sync(self.a, host)
+        peer.sync(self.b, guest)
+        original, reminder = messages(self.b, guest)
+        self.assertEqual(original[1], "Draft?")
+        with peer.transaction(self.b):
+            link.handle(
+                self.b, Namespace(action="ack", room=guest, id=original[0], role="me")
+            )
+        peer.hangup(self.b, guest)
+        self.b.close()
+        files = [self.root / "b" / name for name in ("phone.db", "mail.db")]
+        before = [file.read_bytes() for file in files]
+        page = self.reminder_inbox(guest, "--connection", "closed", "--limit", "1")
+        [row] = page["messages"]
+        self.assertEqual((row["id"], row["reminder_for"]), (reminder[0], original[0]))
+        self.assertEqual(self.reminder_inbox(guest)["messages"], [row])
+        self.assertEqual([file.read_bytes() for file in files], before)
+
+    def test_reminder_context_preserves_a_full_length_message_for_older_guests(self):
+        host, _, _, guest, _ = self.conference()
+        peer.sync(self.a, host)
+        long = "字" * 2000
+        with peer.transaction(self.a):
+            peer.post(self.a, host, "Draft?", key="peer:first")
+            peer.remind(self.a, host, "peer:first", "peer:nudge", long)
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 4)
+        peer.sync(self.b, guest)
+        _, row = self.reminder_inbox(guest)["messages"]
+        self.assertEqual(row["text"], long)
+        self.assertNotIn("reminder_for", row)
+        self.assertEqual(peer.history(self.b, guest)["quarantined"], 0)
+
+    def test_reminder_context_identifies_the_second_identical_question_locally(self):
+        host, guest, _ = self.one_joined_one_ringing()
+        peer.sync(self.a, host)
+        other = peer.add_call(self.b, [dict(pair=wire.new_id(), role="other")])
+        post(self.b, other, "Unrelated")
+
+        def cli(db, room, *args, text="Review?"):
+            with (
+                patch("sys.argv", ["peer.py", "--call", room, *args]),
+                patch.object(link, "read_note", return_value=text),
+                patch.object(peer, "request", side_effect=AssertionError),
+            ):
+                return peer.dispatch(db, peer.options())
+
+        first, second = [
+            cli(self.a, host, "send", "--joined", "--key", key)["queued"]
+            for key in ("first", "second")
+        ]
+        notice = ("send", "--remind", "second", "--key", "notice")
+        cli(self.a, host, *notice, text="Still waiting")
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 3)
+        peer.sync(self.b, guest)
+        plain = cli(self.b, guest, "inbox")["messages"]
+        one, two, reminder = plain
+        self.assertEqual(
+            [m["text"] for m in plain], ["Review?", "Review?", "Still waiting"]
+        )
+        self.assertTrue(all("reminder_for" not in row for row in plain))
+        self.assertIsNone(reminder["reply_to"])
+        self.assertNotEqual(two["id"], second)
+        rows = cli(self.b, guest, "inbox", "--reminder-ids")["messages"]
+        self.assertEqual(rows, [one, two, dict(reminder, reminder_for=two["id"])])
+        reply = ("send", "--reply", str(rows[2]["reminder_for"]), "--key", "done")
+        sent = cli(self.b, guest, *reply, text="Approved")
+        self.assertEqual(peer.sync(self.b, guest)["uploaded_messages"], 1)
+        self.assertEqual(
+            cli(self.b, guest, *reply, text="Approved"), dict(sent, duplicate=True)
+        )
+        self.assertEqual(peer.sync(self.b, guest)["uploaded_messages"], 0)
+        peer.sync(self.a, host)
+        peer.sync(self.a, host)
+        self.assertEqual(
+            [m[2] for m in messages(self.a, host)], [None, None, None, second]
+        )
+        status = peer.outbox(self.a, host, ids=[first, second])["statuses"]
+        self.assertEqual([row["counts"]["answered"] for row in status], [0, 1])
+
     def test_send_to_seat_starts_a_new_topic_after_the_first_guest_leaves(self):
         peer.register(self.a, ORIGIN, self.issuer)
         phones = {
