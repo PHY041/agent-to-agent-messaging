@@ -1786,11 +1786,19 @@ def options():
     inbox = subs.add_parser(
         "inbox",
         allow_abbrev=False,
-        help="Read pending questions and replies across one call",
+        help="Read pending mail or find unanswered questions in one call",
         description=(
             "Use --call ROOM before inbox. Read pending messages addressed to you "
-            "without syncing or changing receipts. Output includes text. "
+            "without syncing or changing receipts. Output includes text by default. "
             "Omit --after to revisit earlier pending items."
+        ),
+    )
+    inbox.add_argument(
+        "--unanswered-ids",
+        action="store_true",
+        help=(
+            "List local IDs and receipt states of pending or acknowledged originals "
+            "without text. Use received-question --unanswered --ids to recheck."
         ),
     )
     inbox.add_argument(
@@ -1925,6 +1933,8 @@ def options():
         args.seats = True
     if args.command == "inbox" and args.reminder_ids and args.seats:
         parser.error("use --reminder-ids without host seat options")
+    if args.command == "inbox" and args.reminder_ids and args.unanswered_ids:
+        parser.error("choose --reminder-ids or --unanswered-ids")
     if args.command == "replies" and args.seats and args.replies_from is not None:
         parser.error("use --from-seat N instead of --from with --seats")
     if args.command == "outbox" and args.before is not None and not args.open_questions:
@@ -2095,6 +2105,27 @@ def add_reminder_ids(db, room, page):
     for message in page["messages"]:
         if message["id"] in hints:
             message["reminder_for"] = hints[message["id"]]
+
+
+def unanswered_ids(db, page, seats):
+    """Expose only local IDs, receipt states and optional host seat numbers."""
+    ids = [row["id"] for row in page["messages"]]
+    if seats is not None and ids:
+        # As with a full seat view, the host must be the only recipient.
+        marks = link.id_placeholders(ids)
+        extra = db.execute(
+            f"SELECT 1 FROM deliveries WHERE message IN ({marks}) AND role<>'me' LIMIT 1",
+            ids,
+        ).fetchone()
+        check(extra is None)
+    messages = []
+    for row in page["messages"]:
+        item = dict(id=row["id"], status=row["status"])
+        if seats is not None:
+            check(row["source"] in seats)
+            item["seat"] = seats.index(row["source"]) + 1
+        messages.append(item)
+    return dict(page, messages=messages)
 
 
 def seat_messages(page, seats):
@@ -2523,6 +2554,8 @@ def dispatch(db, args):
         )
     if op == "inbox":
         check(args.call)
+        ids_only = getattr(args, "unanswered_ids", False)
+        check(not (ids_only and getattr(args, "reminder_ids", False)))
         seats, sender = seat_selection(db, room, args)
         connection = getattr(args, "connection", None)
         selection = _connection_selection(db, room, connection, sender)
@@ -2532,11 +2565,14 @@ def dispatch(db, args):
                 action="pending-inbox",
                 room=room,
                 role="me",
+                unanswered_ids=ids_only,
                 sender_selection=selection,
                 after=args.after,
                 limit=args.limit,
             ),
         )
+        if ids_only:
+            return unanswered_ids(db, page, seats)
         if getattr(args, "reminder_ids", False):
             check(seats is None)
             add_reminder_ids(db, room, page)

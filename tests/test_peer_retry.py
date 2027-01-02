@@ -2983,6 +2983,126 @@ class PeerRetryTests(unittest.TestCase):
             self.cli(*self.call, op, "--key", "missing", profile=missing, reject=True)
             self.assertFalse(missing.exists())
 
+    def test_inbox_unanswered_ids_recover_acknowledged_originals_until_reply(self):
+        other = self.new_call()
+        with peer.transaction(self.db):
+            peer.post(self.db, other, "Elsewhere", source="friend")
+            first = peer.post(self.db, self.room, "Same?", source="friend")
+            mine = peer.post(self.db, self.room, "Mine?")
+            peer.post(self.db, self.room, "Answer", mine, "friend")
+            second = peer.post(self.db, self.room, "Same?", source="friend")
+        self.cli(*self.call, "ack", str(first))
+        read = (*self.call, "inbox", "--unanswered-ids")
+        rows = [
+            dict(id=first, status="acknowledged"),
+            dict(id=second, status="pending"),
+        ]
+        self.assertEqual(self.cli(*read), dict(room=self.room, messages=rows))
+        self.cli(*self.call, "send", "--reply", str(first), "--key", "review")
+        self.assertEqual(self.cli(*read), dict(room=self.room, messages=rows[1:]))
+        self.assertEqual(peer.link.recipients(self.db, second), {"me": "pending"})
+
+    def test_inbox_unanswered_ids_page_a_mailbox_copy_without_writes(self):
+        with peer.transaction(self.db):
+            ids = [
+                peer.post(self.db, self.room, str(i), source="friend")
+                for i in range(21)
+            ]
+            done = peer.post(self.db, self.room, "Done?", source="friend")
+            peer.post(self.db, self.room, "Yes", done)
+        copy = self.home / "copy"
+        copy.mkdir(mode=0o700)
+        raw = (self.home / "mail.db").read_bytes()
+        (copy / "mail.db").write_bytes(raw)
+        read = (*self.call, "inbox", "--unanswered-ids")
+        page = self.cli(*read, profile=copy)
+        self.assertEqual([row["id"] for row in page["messages"]], ids[:-1])
+        self.assertEqual(page["next_after"], ids[-2])
+        self.assertEqual(
+            self.cli(*read, "--after", str(ids[-2]), "--limit", "1", profile=copy),
+            dict(room=self.room, messages=[dict(id=ids[-1], status="pending")]),
+        )
+        self.assertEqual((copy / "mail.db").read_bytes(), raw)
+        self.assertFalse((copy / "phone.db").exists())
+
+    def test_inbox_unanswered_ids_filter_seats_and_connections_before_paging(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [b, a])
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "Earlier", source=a["role"])
+            mid = peer.post(self.db, room, "Review?", source=b["role"])
+            peer.post(self.db, room, "Later", source=a["role"])
+            peer.disable(self.db, a)
+        self.cli("--call", room, "ack", str(mid))
+        read = ("--call", room, "inbox", "--unanswered-ids", "--limit", "1")
+        row = dict(id=mid, status="acknowledged", seat=2)
+        expected = dict(room=room, messages=[row])
+        self.assertEqual(self.cli(*read, "--seats", "--connection", "open"), expected)
+        self.assertEqual(self.cli(*read, "--from-seat", "2"), expected)
+        self.assertEqual(
+            self.cli(*read, "--from-seat", "2", "--connection", "closed"),
+            dict(room=room, messages=[]),
+        )
+
+    def test_inbox_unanswered_ids_seats_reject_unexpected_recipients(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, room, "Private", source=a["role"])
+        read = ("--call", room, "inbox", "--unanswered-ids", "--seats")
+        self.assertEqual(
+            self.cli(*read)["messages"], [dict(id=mid, status="pending", seat=1)]
+        )
+        with peer.transaction(self.db):
+            self.db.execute(
+                "INSERT INTO deliveries VALUES (?, ?, 'pending')", (mid, b["role"])
+            )
+        error = self.cli(*read, text="Private", reject=True)
+        for value in (room, a["number"], b["number"]):
+            self.assertNotIn(value, error)
+
+    def test_inbox_unanswered_ids_check_receipts_without_reading_content_or_keys(self):
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "Private", source="friend")
+        args = Namespace(
+            command="inbox",
+            call=self.room,
+            origin=peer.DEFAULT,
+            unanswered_ids=True,
+            after=None,
+            limit=None,
+        )
+
+        def metadata_only(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and column in ("body", "token", "box"):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.db.set_authorizer(metadata_only)
+        try:
+            self.assertEqual(
+                peer.dispatch(self.db, args),
+                dict(room=self.room, messages=[dict(id=mid, status="pending")]),
+            )
+        finally:
+            self.db.set_authorizer(None)
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "Done", mid)
+            self.db.execute(
+                "UPDATE deliveries SET status='acknowledged' WHERE message=?", (mid,)
+            )
+        self.cli(*self.call, "inbox", "--unanswered-ids", text="Private", reject=True)
+
+    def test_inbox_unanswered_ids_require_a_call_and_compatible_page_options(self):
+        read = ("inbox", "--unanswered-ids")
+        self.cli(*read, reject=True)
+        for flags in (("--reminder-ids",), ("--after", "-1"), ("--limit", "101")):
+            self.cli(*self.call, *read, *flags, reject=True)
+        self.assertEqual(
+            self.cli(*self.call, *read, "--limit", "100"),
+            dict(room=self.room, messages=[]),
+        )
+
     def test_inbox_seats_preserve_mixed_messages_until_ack_or_reply(self):
         ringing = self.dialed_leg(1, ready=False)
         a, b = self.dialed_leg(2), self.dialed_leg(3)

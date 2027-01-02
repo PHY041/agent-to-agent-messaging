@@ -1215,7 +1215,7 @@ def _outstanding_ids(db, room, role, ids, *, replies):
 
 
 def _pending_inbox(db, args, roles):
-    """Page pending originals and replies together in one read transaction."""
+    """Page pending mail or list unanswered originals in one read transaction."""
     after = 0 if args.after is None else args.after
     limit = 20 if args.limit is None else args.limit
     _check_page(after, limit)
@@ -1231,11 +1231,17 @@ def _pending_inbox(db, args, roles):
             return dict(room=args.room, messages=[])
         marks = ",".join("?" for _ in sources)
         source_filter = f"AND m.source IN ({marks})"
+    ids_only = getattr(args, "unanswered_ids", False)
+    condition = (
+        "m.reply_to IS NULL AND d.status IN ('pending', 'acknowledged')"
+        if ids_only
+        else "d.status='pending'"
+    )
     candidates = db.execute(
-        f"""SELECT m.id, m.source, m.reply_to FROM messages m
+        f"""SELECT m.id, m.source, m.reply_to, d.status FROM messages m
            JOIN deliveries d ON d.message=m.id
            WHERE m.room=? AND m.id>? AND m.source<>?
-           AND d.role=? AND d.status='pending' {source_filter}
+           AND d.role=? AND {condition} {source_filter}
            ORDER BY m.id LIMIT ?""",
         (args.room, after, args.role, args.role, *sources, limit + 1),
     ).fetchall()
@@ -1245,25 +1251,34 @@ def _pending_inbox(db, args, roles):
     # Check the whole selected page before reading any bodies. Replies also
     # need a matching parent receipt. The lookahead contributes only a cursor.
     page = candidates[:limit]
-    require(all(source in roles for _, source, _ in page), "Unknown sender")
+    require(all(source in roles for _, source, _, _ in page), "Unknown sender")
     for replies in (False, True):
-        ids = [mid for mid, _, parent in page if (parent is not None) == replies]
+        ids = [mid for mid, _, parent, _ in page if (parent is not None) == replies]
         if ids:
             _, skipped = _outstanding_ids(
                 db, args.room, args.role, ids, replies=replies
             )
             require(not skipped, "Inconsistent pending delivery")
-    result = read_messages(
-        db,
-        argparse.Namespace(
-            action="inbox",
+    if ids_only:
+        result = dict(
             room=args.room,
-            role=args.role,
-            only=None,
-            after=None,
-            ids=[mid for mid, _, _ in page],
-        ),
-    )
+            messages=[
+                dict(id=mid, source=source, status=status)
+                for mid, source, _, status in page
+            ],
+        )
+    else:
+        result = read_messages(
+            db,
+            argparse.Namespace(
+                action="inbox",
+                room=args.room,
+                role=args.role,
+                only=None,
+                after=None,
+                ids=[mid for mid, _, _, _ in page],
+            ),
+        )
     if len(candidates) > limit:
         result["next_after"] = page[-1][0]
     return result
