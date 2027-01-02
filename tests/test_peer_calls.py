@@ -2074,15 +2074,97 @@ class CallTests(unittest.TestCase):
         )
         self.assertEqual(messages(late, later), [])
 
-    def reminder_inbox(self, room, *flags):
+    def reminder_inbox(self, room, *flags, status=False, reject=False):
         argv = ["peer.py", "--home", str(self.root / "b"), "--call", room, "inbox"]
+        mode = (
+            ("--unanswered-ids", "--reminder-status") if status else ("--reminder-ids",)
+        )
         with (
-            patch("sys.argv", [*argv, "--reminder-ids", *flags]),
+            patch("sys.argv", [*argv, *mode, *flags]),
             patch.object(peer, "request", side_effect=AssertionError),
             redirect_stdout(io.StringIO()) as output,
         ):
+            if reject:
+                with self.assertRaises(SystemExit) as error:
+                    peer.main()
+                self.assertNotEqual(error.exception.code, 0)
+                self.assertEqual(output.getvalue(), "")
+                return
             peer.main()
         return json.loads(output.getvalue())
+
+    def guest_with_two_reminders(self):
+        host, _, _, guest, _ = self.conference()
+        peer.sync(self.a, host)
+        with peer.transaction(self.a):
+            peer.post(self.a, host, "Draft?", key="peer:first")
+            for key in ("peer:one", "peer:two"):
+                peer.remind(self.a, host, "peer:first", key, "Please check")
+        peer.sync(self.a, host)
+        peer.sync(self.b, guest)
+        return guest, [row[0] for row in messages(self.b, guest)]
+
+    def test_reminder_status_tracks_one_original_across_pages_and_local_reply(self):
+        guest, [original, first, second] = self.guest_with_two_reminders()
+        pending = dict(id=original, status="pending")
+        notice = dict(
+            id=first,
+            status="pending",
+            reminder_for=original,
+            reminder_for_status="pending",
+        )
+        page = self.reminder_inbox(guest, "--limit", "2", status=True)
+        self.assertEqual(
+            page, dict(room=guest, messages=[pending, notice], next_after=first)
+        )
+        with peer.transaction(self.b):
+            link.handle(
+                self.b,
+                Namespace(
+                    action="ack-many", room=guest, role="me", ids=[original, first]
+                ),
+            )
+        tail = self.reminder_inbox(
+            guest, "--after", str(page["next_after"]), status=True
+        )
+        later = dict(notice, id=second, reminder_for_status="acknowledged")
+        self.assertEqual(tail, dict(room=guest, messages=[later]))
+
+        # A queued answer counts locally even before sync. Both reminders remain.
+        post(self.b, guest, "Done", original)
+        rows = self.reminder_inbox(guest, status=True)["messages"]
+        self.assertEqual(
+            rows,
+            [
+                dict(notice, status="acknowledged", reminder_for_status="answered"),
+                dict(later, reminder_for_status="answered"),
+            ],
+        )
+
+    def test_reminder_status_rejects_an_answered_receipt_without_a_reply(self):
+        guest, [original, _, _] = self.guest_with_two_reminders()
+        self.assertEqual(len(self.reminder_inbox(guest, status=True)["messages"]), 3)
+        with peer.transaction(self.b):
+            self.b.execute(
+                "UPDATE deliveries SET status='answered' WHERE message=?", (original,)
+            )
+        self.reminder_inbox(guest, status=True, reject=True)
+
+    def test_reminder_status_follows_only_the_direct_reference(self):
+        host, _, _, guest, _ = self.conference()
+        peer.sync(self.a, host)
+        with peer.transaction(self.a):
+            peer.post(self.a, host, "Draft?", key="peer:first")
+            peer.remind(self.a, host, "peer:first", "peer:one", "Please check")
+            peer.remind(self.a, host, "peer:one", "peer:two", "Any updates?")
+        peer.sync(self.a, host)
+        peer.sync(self.b, guest)
+        original, first, _ = messages(self.b, guest)
+        post(self.b, guest, "Done", original[0])
+        one, two = self.reminder_inbox(guest, status=True)["messages"]
+        self.assertEqual(one["reminder_for_status"], "answered")
+        self.assertEqual(two["reminder_for"], first[0])
+        self.assertEqual(two["reminder_for_status"], "pending")
 
     def test_reminder_context_resolves_only_the_same_pair_and_original(self):
         host, guest, _ = self.one_joined_one_ringing()
@@ -2135,12 +2217,35 @@ class CallTests(unittest.TestCase):
         peer.sync(self.b, guest)
         before = self.reminder_inbox(guest)["messages"]
         self.assertEqual([m["reminder_for"] for m in before], [None, None])
+        unresolved = self.reminder_inbox(guest, status=True)["messages"]
+        self.assertEqual(
+            unresolved,
+            [
+                dict(
+                    id=m["id"],
+                    status="pending",
+                    reminder_for=None,
+                    reminder_for_status=None,
+                )
+                for m in before
+            ],
+        )
         payload = dict(kind="message", parent=None, text="Draft?")
         peer.api(leg, "send", id=original, box=wire.seal(leg, original, payload))
         peer.sync(self.b, guest)
         first, second, question = self.reminder_inbox(guest)["messages"]
         self.assertEqual(first, before[0])
         self.assertEqual(second, dict(before[1], reminder_for=question["id"]))
+        resolved = self.reminder_inbox(guest, status=True)["messages"]
+        self.assertEqual(resolved[0], unresolved[0])
+        self.assertEqual(
+            resolved[1],
+            dict(
+                unresolved[1],
+                reminder_for=question["id"],
+                reminder_for_status="pending",
+            ),
+        )
 
     def test_reminder_context_stays_read_only_after_ack_restart_and_hangup(self):
         host, _, _, guest, _ = self.conference()
@@ -2164,6 +2269,10 @@ class CallTests(unittest.TestCase):
         [row] = page["messages"]
         self.assertEqual((row["id"], row["reminder_for"]), (reminder[0], original[0]))
         self.assertEqual(self.reminder_inbox(guest)["messages"], [row])
+        reopened = self.reminder_inbox(
+            guest, "--connection", "closed", "--after", str(original[0]), status=True
+        )
+        self.assertEqual(reopened["messages"][0]["reminder_for_status"], "acknowledged")
         self.assertEqual([file.read_bytes() for file in files], before)
 
     def test_peer_received_question_reopens_an_acknowledged_reminder_target(self):

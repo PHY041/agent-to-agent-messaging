@@ -3103,6 +3103,78 @@ class PeerRetryTests(unittest.TestCase):
             dict(room=self.room, messages=[]),
         )
 
+    def test_reminder_status_requires_unanswered_ids_and_both_databases(self):
+        read = (*self.call, "inbox", "--reminder-status")
+        self.cli(*read, reject=True)
+        for flags in (("--seats",), ("--from-seat", "1"), ("--reminder-ids",)):
+            self.cli(*read, "--unanswered-ids", *flags, reject=True)
+        copy = self.home / "copy"
+        copy.mkdir(mode=0o700)
+        (copy / "mail.db").write_bytes((self.home / "mail.db").read_bytes())
+        error = self.cli(
+            *read, "--unanswered-ids", "--connection", "open", profile=copy, reject=True
+        )
+        self.assertIn("phone.db", error)
+        self.assertIn("--connection", error)
+        self.assertFalse((copy / "phone.db").exists())
+
+    def test_reminder_status_keeps_unlinked_rows_on_older_profiles(self):
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "Private", source="friend")
+            self.db.execute("DROP TABLE phone.reminder_refs")
+        files = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [file.read_bytes() for file in files]
+        self.assertEqual(
+            self.cli(*self.call, "inbox", "--unanswered-ids", "--reminder-status"),
+            dict(room=self.room, messages=[dict(id=mid, status="pending")]),
+        )
+        self.assertEqual([file.read_bytes() for file in files], before)
+
+    def test_reminder_status_reads_no_bodies_boxes_or_leg_state(self):
+        pair = peer.legs(self.db, self.room)[0]["pair"]
+        ref, notice = peer.wire.new_id(), peer.wire.new_id()
+        with peer.transaction(self.db):
+            for wid in (ref, notice):
+                mid = peer.post(
+                    self.db, self.room, "Private", source="friend", key="from-" + wid
+                )
+                self.db.execute(
+                    "INSERT INTO phone.wire VALUES (?,?,?,'private','in',1)",
+                    (pair, wid, mid),
+                )
+            self.db.execute(
+                "INSERT INTO phone.reminder_refs VALUES (?,?,?)", (mid, pair, ref)
+            )
+        args = Namespace(
+            command="inbox",
+            call=self.room,
+            origin=peer.DEFAULT,
+            unanswered_ids=True,
+            reminder_status=True,
+            after=None,
+            limit=None,
+        )
+
+        def metadata_only(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and column in ("body", "box", "state"):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.db.set_authorizer(metadata_only)
+        try:
+            question, reminder = peer.dispatch(self.db, args)["messages"]
+        finally:
+            self.db.set_authorizer(None)
+        self.assertEqual(
+            reminder,
+            dict(
+                id=mid,
+                status="pending",
+                reminder_for=question["id"],
+                reminder_for_status="pending",
+            ),
+        )
+
     def test_inbox_seats_preserve_mixed_messages_until_ack_or_reply(self):
         ringing = self.dialed_leg(1, ready=False)
         a, b = self.dialed_leg(2), self.dialed_leg(3)

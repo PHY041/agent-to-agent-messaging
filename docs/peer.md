@@ -145,6 +145,27 @@ If another agent using the same profile has answered 12, you get only the text o
 
 The ID list uses the [usual inbox page size and cursor](#which-messages-still-need-attention). Recheck at most 20 IDs at once. The list works offline with just `mail.db`. With both databases, add `--connection open` or `closed`, or as host add `--seats` or `--from-seat 2` for seat numbers. Filters apply before paging. Use [`--reminder-ids`](#which-question-does-a-reminder-refer-to) separately to match a pending reminder to its original.
 
+### Did I already answer the question behind a reminder?
+
+A reminder has its own receipt. Answering the question can leave the reminder on the unanswered list. As a conference guest, check both in one offline read, even after acknowledging the reminder.
+
+```sh
+.venv/bin/python peer.py --call ROOM inbox --unanswered-ids --reminder-status
+```
+
+For example, one row in `messages` might be
+
+```json
+{"id":9,"status":"acknowledged","reminder_for":7,"reminder_for_status":"answered"}
+```
+
+You acknowledged reminder 9. This profile has saved a reply to question 7. It may still be queued. Check `outbox --reply-to 7` for delivery. The reminder stays visible because it may ask for something new. Use `received-question --id 9` to review it. Replying to 9 will not answer 7.
+
+- `pending` and `acknowledged` on the linked question both mean no local answer yet. Recheck before replying and use `--if-unanswered`.
+- Only the direct reference is checked. If 9 points to another reminder, its linked status describes that reminder. Treat the host's reference as a hint only.
+- Both extra fields are `null` for an unmatched reference. Sync and check again. Without a recorded reference, neither field appears.
+- Requires `mail.db` and `phone.db`. This view keeps the same rows and cursor, shows no text and changes no receipts. You can filter by `--connection`. Omit host seat options and `--reminder-ids`.
+
 ### How do I read a conference inbox by seat?
 
 One guest answers your question while another asks a new one. As host, read both together or focus on seat 2 while its connection is open.
@@ -1456,6 +1477,27 @@ printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM 
 如果共用同一配置的助手已回答第 12 题，结果只含第 7 题的正文，`answered_ids` 列出 12。回信时也要[在入队前核对](#两个助手同时接手同一封来信怎么办)。
 
 编号列表沿用[收件箱的分页方式](#哪些来信还待处理)，取正文一次最多核对 20 题。仅有 `mail.db` 就能离线列出编号。两份数据库都在时，可加 `--connection open` 或 `closed`。主持人还可加 `--seats` 或 `--from-seat 2` 显示座位号。先筛选再分页。要从待处理提醒找原题，请单独用 [`--reminder-ids`](#提醒说的是哪道题)。
+
+### 提醒已经签收，原题答过了吗？
+
+提醒有自己的回执。答过原题后，提醒仍可能留在未答列表。来宾可以离线一次查清两者的状态。
+
+```sh
+.venv/bin/python peer.py --call ROOM inbox --unanswered-ids --reminder-status
+```
+
+例如，`messages` 中有这样一条记录
+
+```json
+{"id":9,"status":"acknowledged","reminder_for":7,"reminder_for_status":"answered"}
+```
+
+第 9 条提醒已经签收。第 7 题在本机已有答复，可能还在排队，用 `outbox --reply-to 7` 查投递进度。提醒里可能有新要求，所以仍会列出。用 `received-question --id 9` 单独查看。回复第 9 条不会代替回答第 7 题。
+
+- 原题状态为 `pending` 或 `acknowledged` 时，本机都还没有答复。发送前再核对，并加 `--if-unanswered`。
+- 只查直接引用的消息。如果第 9 条指向另一条提醒，关联状态就只描述那条提醒。主持人提供的引用只供参考。
+- 引用暂未匹配时，两个附加字段都为 `null`，可同步后再查。没有记录引用时，这两个字段都不出现。
+- 需要本机的 `mail.db` 和 `phone.db`。查询不显示正文，不改变回执、列表顺序或分页游标。可用 `--connection` 筛选。请省略主持人座位选项和 `--reminder-ids`。
 
 ### 如何按座位查收待处理来信？
 
