@@ -534,6 +534,105 @@ class PeerRetryTests(unittest.TestCase):
             self.assertEqual(list(profile.iterdir()), [profile / name])
             self.assertEqual((profile / name).read_bytes(), raw)
 
+    def saved_seats(self, *legs):
+        room = peer.add_call(self.db, list(legs))
+        self.db.execute("INSERT INTO phone.dial_keys VALUES ('review',?)", (room,))
+        return room, self.cli("calls", "--key", "review", "--seats")
+
+    def test_send_joined_from_keeps_the_reviewed_seats_before_the_first_send(self):
+        guests = [self.dialed_leg(i, ready=i in (2, 4)) for i in range(1, 6)]
+        room, saved = self.saved_seats(*reversed(guests))
+        peer.disable(self.db, guests[0])
+        peer.save(self.db, dict(guests[2], ready=True))
+        call = ("--call", room)
+        send = (*call, "send", "--key", "first", "--joined-from")
+        original = json.dumps(saved)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(self.cli, *send, original) for _ in range(2)]
+        self.assertCountEqual(
+            [a.result() for a in attempts],
+            [dict(queued=1, duplicate=flag, total=2) for flag in (False, True)],
+        )
+        refreshed = self.cli("calls", "--key", "review", "--seats")
+        self.cli(*send, json.dumps(refreshed), reject=True)
+        self.cli(*send, original, text="changed", reject=True)
+        self.cli(*call, "send", "--joined", "--key", "first", reject=True)
+        self.assertEqual(
+            set(peer.link.recipients(self.db, 1)), {guests[i]["role"] for i in (1, 3)}
+        )
+        self.assertEqual(len(peer.history(self.db, room)["messages"]), 1)
+        self.assertEqual(self.cli(*call, "outbox")["queued"], 2)
+
+    def test_send_joined_from_rejects_empty_or_lost_seats_without_a_partial_send(self):
+        a, b = [self.dialed_leg(i, ready=False) for i in (1, 2)]
+        room, empty = self.saved_seats(a, b)
+        send = ("--call", room, "send", "--key", "review", "--joined-from")
+        for guest in (a, b):
+            peer.save(self.db, dict(guest, ready=True))
+        both = json.dumps(self.cli("calls", "--key", "review", "--seats"))
+        self.cli(*send, json.dumps(empty), reject=True)
+        peer.disable(self.db, a)
+        self.cli(*send, both, reject=True)
+        self.assertEqual(peer.history(self.db, room)["messages"], [])
+        one = json.dumps(self.cli("calls", "--key", "review", "--seats"))
+        self.cli(*send, one, lose=True)
+        self.assertEqual(self.cli(*send, one), dict(queued=1, duplicate=True, total=1))
+        self.assertEqual(peer.link.recipients(self.db, 1), {b["role"]: "pending"})
+
+    def test_send_joined_from_checks_the_call_and_entire_saved_list(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2, ready=False)
+        room, saved = self.saved_seats(a, b)
+        row = saved[0]
+        left, right = row["guests"]
+        send = ("--call", room, "send", "--joined-from")
+        other = peer.add_call(self.db, [self.dialed_leg(3), self.dialed_leg(4)])
+        for bad in (
+            [],
+            [row, row],
+            [dict(row, call=other)],
+            [dict(row, closed=False)],
+            [dict(row, awaiting_retry=1)],
+            [dict(row, extra="unexpected")],
+            [dict(row, guests=[left])],
+            [dict(row, guests=[right, left])],
+            [dict(row, guests=[left, left])],
+            [dict(row, guests=[dict(left, seat=True), right])],
+            [dict(row, guests=[left, dict(right, state="joined")])],
+            [dict(row, guests=[left, dict(right, state="unknown")])],
+        ):
+            error = self.cli(*send, json.dumps(bad), "--key", "first", reject=True)
+            for value in (room, a["number"], "unexpected"):
+                self.assertNotIn(value, error)
+        raw = json.dumps(saved)
+        duplicate = raw.replace('"seat": 1', '"seat": 2, "seat": 1')
+        for invalid in ("", "not json", duplicate, raw + " " * 4096):
+            self.cli(*send, invalid, "--key", "first", reject=True)
+        self.assertEqual(peer.history(self.db, room)["messages"], [])
+        self.assertEqual(
+            self.cli(*send, raw, "--key", "first"),
+            dict(queued=1, duplicate=False, total=1),
+        )
+
+    def test_send_joined_from_requires_a_single_destination_call_and_key(self):
+        room, saved = self.saved_seats(self.dialed_leg(1), self.dialed_leg(2))
+        destination = ("--joined-from", json.dumps(saved))
+        send = ("--call", room, "send", *destination)
+        self.cli("send", *destination, "--key", "ask", reject=True)
+        self.cli(*send, reject=True)
+        for option in (
+            destination,
+            ("--joined",),
+            ("--to-seat", "2"),
+            ("--to", "other"),
+            ("--reply", "1"),
+            ("--if-unanswered",),
+        ):
+            self.cli(*send, "--key", "ask", *option, reject=True)
+        self.assertEqual(peer.history(self.db, room)["messages"], [])
+        self.assertEqual(
+            self.cli(*send, "--key", "ask"), dict(queued=1, duplicate=False, total=2)
+        )
+
     def test_send_joined_recovers_the_original_audience_after_a_late_join(self):
         a, b, closed = [self.dialed_leg(i) for i in range(1, 4)]
         later = self.dialed_leg(4, ready=False)

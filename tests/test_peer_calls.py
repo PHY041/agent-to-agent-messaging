@@ -1876,6 +1876,54 @@ class CallTests(unittest.TestCase):
         peer.sync(self.a, host)
         self.assertEqual(cli(*read)["guests"], [dict(seat=waiting, state="joined")])
 
+    def test_send_joined_from_excludes_a_guest_who_joins_before_the_first_send(self):
+        peer.register(self.a, ORIGIN, self.issuer)
+        (low, late), (high, early) = sorted(
+            (peer.register(db, ORIGIN, self.issuer), db) for db in (self.b, self.c)
+        )
+        host = peer.dial(self.a, ORIGIN, [high, low], key="team")
+
+        def join(db):
+            [(ring, _)] = peer.incoming(db, ORIGIN)
+            return peer.answer(db, ORIGIN, ring["id"], conference=True)
+
+        def cli(*args):
+            with (
+                patch("sys.argv", ["peer.py", "--origin", ORIGIN, *args]),
+                patch.object(link, "read_note", return_value="Review?"),
+                patch.object(peer, "request", side_effect=AssertionError),
+            ):
+                return peer.dispatch(self.a, peer.options())
+
+        guest = join(early)
+        self.assertEqual(peer.sync(self.a, host)["connected"], 1)
+        snapshot = json.dumps(cli("calls", "--key", "team", "--seats"))
+        later = join(late)
+        self.assertEqual(peer.sync(self.a, host)["connected"], 2)
+        send = ("--call", host, "send", "--joined-from", snapshot, "--key", "review")
+        first = cli(*send)
+        self.assertEqual(first, dict(queued=1, duplicate=False, total=1))
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 1)
+        peer.sync(early, guest)
+        peer.sync(late, later)
+        self.assertEqual(messages(late, later), [])
+        [(local, text, parent)] = messages(early, guest)
+        self.assertEqual((text, parent), ("Review?", None))
+        post(early, guest, "Done", local)
+        peer.sync(early, guest)
+        self.a.close()
+        self.a = self.phone("a")
+        self.assertEqual(cli(*send), dict(first, duplicate=True))
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 0)
+        self.assertEqual(messages(self.a, host)[-1][1:], ("Done", first["queued"]))
+        peer.sync(self.a, host)
+        peer.sync(early, guest)
+        peer.sync(late, later)
+        self.assertEqual(len(messages(early, guest)), 2)
+        self.assertEqual(messages(late, later), [])
+        [view] = peer.history(late, later)["observations"]
+        self.assertEqual((view["seat"], view["text"]), (2, "Done"))
+
     def test_send_joined_retries_original_audience_after_restart_and_late_join(self):
         host, guest, pair = self.one_joined_one_ringing()
         peer.sync(self.a, host)

@@ -630,6 +630,26 @@ Plain `run` can start the next cycle immediately to forward it. For manual sync,
 
 **Can we start before everyone picks up?** Yes. If two guests have joined and a third is still ringing, the host can forward the first two guests’ replies in an early cycle. That cycle counts the third guest in `waiting` without checking their status or sending them text. The host checks new acceptances at the next regular poll. If `--cycles` runs out first, sync again. After accepting, the late guest can receive earlier turns.
 
+### How do I keep the guest list I reviewed?
+
+Two reviewers have joined when you check the call. A third joins while you draft the question. To ask just the first two, keep the host's original seat list. Use the dial key from the first call and review the result before sending.
+
+```sh
+snapshot="$(.venv/bin/python peer.py calls --key review-1 --seats)"
+printf '%s\n' "$snapshot"
+```
+
+Replace `ROOM` with the saved `call` ID. Keep the double quotes around `$snapshot`. Use a new message key for the question.
+
+```sh
+printf '%s\n' 'Check the release notes.' | .venv/bin/python peer.py --call ROOM send --joined-from "$snapshot" --key draft-1
+.venv/bin/python peer.py --call ROOM outbox --key draft-1 --seats
+```
+
+- Only seats marked `joined` in that list receive the question. If no seats were selected or any selected guest is no longer paired, the whole send fails. A later arrival does not replace a guest who left.
+- Keep the original JSON, room, message key and text for retries. An identical retry returns the original ID with `duplicate: true`. If you lost the result, check the outbox before retrying. Use [`--joined`](#how-do-i-ask-only-the-guests-who-have-joined) for a new question when you want the list at send time.
+- Use only the host's own reviewed output. The client checks the room, seat order and current pairing. It cannot verify who created the JSON. Treat it like an explicit [seat selection](#how-do-i-start-a-new-topic-by-seat). **Replies and quoted text are still shared with other guests.** Use a direct call for private discussion.
+
 ### How do I ask only the guests who have joined?
 
 Suppose two reviewers have joined and a third invitation is still ringing. The host can start the review without copying guest numbers. Replace `ROOM` with the local conference ID. Sync first to refresh the host's view and check for failures.
@@ -934,6 +954,26 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 `rate_limited` 已计入拨号结果的 `awaiting_retry` 或多人同步结果的 `failed`，请勿重复相加。其他已接听的来宾可以继续对话。普通超时和其他 HTTP 错误不会增加这个数字。值为零时省略该字段。
 
 后台每轮以最后一次同步为准。只剩一条活动连接时，遇到 429 的 `sync` 仍会报错退出，后台程序会在标准错误中提示。待接来电数和消息队列也有[上限](#relay-limits-and-privacy)，仅凭 429 无法确定具体原因或恢复时间。
+
+### 怎么只发给刚才确认的来宾？
+
+查座位时两位来宾已接听，写问题时第三位也加入了。要只问前两位，主持人可以用首次拨号时的键保存座位列表，先核对名单。
+
+```sh
+snapshot="$(.venv/bin/python peer.py calls --key review-1 --seats)"
+printf '%s\n' "$snapshot"
+```
+
+用结果中的 `call` 编号替换 `ROOM`，保留 `$snapshot` 两边的双引号。问题另选一个新消息键。
+
+```sh
+printf '%s\n' '请检查发布说明。' | .venv/bin/python peer.py --call ROOM send --joined-from "$snapshot" --key draft-1
+.venv/bin/python peer.py --call ROOM outbox --key draft-1 --seats
+```
+
+- 只向保存时标为 `joined` 的座位提问。当时无人配对，或任何一位选中的来宾已断开配对，整次发送都会失败。后来接听的人不会自动补位。
+- 重试时沿用原来的 JSON、通话、消息键和正文。重复请求会返回原编号和 `duplicate: true`。结果丢失时先用第二条命令看投递记录。如果新问题要按发送时的名单选人，用 [`--joined`](#如何只问已接听的来宾)。
+- 只用主持人自己查出并确认过的名单。客户端会核对通话、座位顺序和当前配对状态，无法验证这段 JSON 来自谁。**来宾的回复和其中引用的内容仍会转给其他来宾。** 私密讨论请另开一对一通话。
 
 ### 如何只问已接听的来宾？
 
