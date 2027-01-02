@@ -2669,6 +2669,72 @@ class PeerRetryTests(unittest.TestCase):
         self.cli(*read, "--ids", *ids, reject=True)
         self.assertEqual([f.read_bytes() for f in files], before)
 
+    def test_peer_received_question_unanswered_preserves_both_orders_after_ack(self):
+        with peer.transaction(self.db):
+            a, b, c, d = [
+                peer.post(self.db, self.room, text, source="friend")
+                for text in ("First", "Second", "Third", "Fourth")
+            ]
+            for mid in (a, c):
+                peer.post(self.db, self.room, "Done", mid)
+        self.cli(*self.call, "ack", str(d))
+        files = [self.home / name for name in ("mail.db", "phone.db")]
+        before = [f.read_bytes() for f in files]
+        read = (*self.call, "received-question", "--unanswered", "--ids")
+        self.assertEqual(
+            self.cli(*read, *map(str, (c, d, a, b))),
+            dict(
+                messages=[dict(id=d, text="Fourth"), dict(id=b, text="Second")],
+                answered_ids=[c, a],
+            ),
+        )
+        self.assertEqual([f.read_bytes() for f in files], before)
+
+    def test_peer_received_question_unanswered_rechecks_a_saved_id_after_commit(self):
+        with peer.transaction(self.db):
+            mid = peer.post(self.db, self.room, "Review?", source="friend")
+        read = (*self.call, "received-question", "--id", str(mid))
+        row = dict(id=mid, text="Review?")
+        with peer.transaction(self.db):
+            peer.post(self.db, self.room, "Handled", mid)
+            self.assertEqual(
+                self.cli(*read, "--unanswered"), dict(messages=[row], answered_ids=[])
+            )
+        self.assertEqual(
+            self.cli(*read, "--unanswered"), dict(messages=[], answered_ids=[mid])
+        )
+        self.assertEqual(self.cli(*read), row)
+
+    def test_peer_received_question_unanswered_skips_decoding_answered_text(self):
+        with peer.transaction(self.db):
+            done = peer.post(self.db, self.room, "Done?", source="friend")
+            todo = peer.post(self.db, self.room, "Next?", source="friend")
+            peer.post(self.db, self.room, "Yes", done)
+            self.db.execute(
+                "UPDATE messages SET body=CAST(x'80' AS TEXT) WHERE id=?", (done,)
+            )
+        read = (*self.call, "received-question", "--ids", str(done), str(todo))
+        self.assertEqual(
+            self.cli(*read, "--unanswered"),
+            dict(messages=[dict(id=todo, text="Next?")], answered_ids=[done]),
+        )
+        self.cli(*read, reject=True)
+
+    def test_peer_received_question_unanswered_validates_even_skipped_ids(self):
+        other = self.new_call()
+        with peer.transaction(self.db):
+            todo = peer.post(self.db, self.room, "Private", source="friend")
+            done = peer.post(self.db, self.room, "Handled", source="friend")
+            peer.post(self.db, self.room, "Answer", done)
+            foreign = peer.post(self.db, other, "Elsewhere", source="friend")
+            peer.post(self.db, other, "Done", foreign)
+        read = (*self.call, "received-question", "--unanswered", "--ids", str(done))
+        self.assertEqual(self.cli(*read), dict(messages=[], answered_ids=[done]))
+        self.cli(*read, str(todo), str(foreign), text="Private", reject=True)
+        self.db.execute("UPDATE messages SET source='unknown' WHERE id=?", (done,))
+        self.cli(*read, str(todo), text="Private", reject=True)
+        self.cli(*read, text="Handled", reject=True)
+
     def test_peer_received_question_requires_exact_ids_and_a_call(self):
         with peer.transaction(self.db):
             mid = str(peer.post(self.db, self.room, "Original", source="friend"))

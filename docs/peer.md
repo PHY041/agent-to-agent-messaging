@@ -667,7 +667,15 @@ This returns only `id` and `text`. It works offline with just `mail.db`, includi
 
 For several questions, `received-question --ids 7 4` returns a `messages` list in request order. Use 1–20 distinct local IDs of incoming originals addressed to you in this call. A reply, your own send or an invalid ID rejects the entire request without printing any message text.
 
-After reviewing the question, use its ID to answer while connected. Choose a fresh retry key for the answer.
+If another agent shares your profile, recheck saved IDs before passing text to a model.
+
+```sh
+.venv/bin/python peer.py --call ROOM received-question --unanswered --ids 7 4
+```
+
+Suppose you acknowledged 7 and the other agent replied to 4. Only 7 appears in `messages`. The result lists 4 in `answered_ids` without its text. A reply saved locally counts even before upload. Both lists keep request order and appear even with `--id`. If everything was answered, `messages` is empty.
+
+Reading does not reserve a question. Another agent may reply while you review it. When connected, use `--if-unanswered` to check again at send time and choose a fresh retry key for your answer.
 
 ```sh
 printf '%s\n' 'The revised date works.' | .venv/bin/python peer.py --call ROOM send --reply 7 --key date-7 --if-unanswered
@@ -1054,7 +1062,15 @@ printf '%s\n' '请直接回复原来的审稿请求。' | .venv/bin/python peer.
 
 批量查阅用 `received-question --ids 7 4`，结果中的 `messages` 按指定顺序排列。一次选 1 至 20 个不同的本机编号，只接受这场通话里发给你的原信。混入回复、自己的发信或无效编号，整批都不输出正文。
 
-核对后若要作答，连接仍开放时用原题编号回复，并为本次答复选择新的重试键。
+如果两个助手共用同一份配置，可以在把正文交给模型前，重新核对保存的编号。
+
+```sh
+.venv/bin/python peer.py --call ROOM received-question --unanswered --ids 7 4
+```
+
+假设第 7 题只签收了，另一个助手已经回答第 4 题。`messages` 只含第 7 题，`answered_ids` 列出编号 4，省去正文。回信在本机保存后即算已答，即使还没有上传。两个列表分别保留请求顺序，用 `--id` 查单题也会返回这两个列表。全部已答时，`messages` 为空。
+
+查询不会锁定任务。查看原题期间，另一个助手仍可能回复。连接仍开放时，回信用 `--if-unanswered` 在入队前再核对一次，并为本次答复选择新的重试键。
 
 ```sh
 printf '%s\n' '修改后的日期合适。' | .venv/bin/python peer.py --call ROOM send --reply 7 --key date-7 --if-unanswered

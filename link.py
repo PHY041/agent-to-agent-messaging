@@ -999,14 +999,16 @@ def _read_questions(db, args, roles):
     selected = [mid] if ids is None else ids
     require(isinstance(selected, list), "Use a list of message IDs")
     marks = id_placeholders(selected, limit=SENT_QUESTION_LIMIT)
+    answered_ids = None
     if args.action == "sent-question":
         query = f"""SELECT id, body FROM messages
             WHERE room=? AND source=? AND reply_to IS NULL AND id IN ({marks})"""
         unavailable = "Original unavailable for this sender"
     else:
-        # Verify every original and receipt before reading any bodies. Keep
-        # both the outstanding and the completed IDs in this read-only view.
-        _outstanding_ids(db, room, role, selected, replies=False)
+        # Check every sender and receipt before omitting answered originals.
+        outstanding, answered = _outstanding_ids(
+            db, room, role, selected, replies=False
+        )
         senders = db.execute(
             f"SELECT source FROM messages WHERE room=? AND id IN ({marks})",
             (room, *selected),
@@ -1015,6 +1017,11 @@ def _read_questions(db, args, roles):
             all(sender in roles and sender != role for (sender,) in senders),
             "Invalid sender",
         )
+        if getattr(args, "unanswered", False):
+            selected, answered_ids = outstanding, answered
+            if not selected:
+                return dict(messages=[], answered_ids=answered_ids)
+            marks = id_placeholders(selected, limit=SENT_QUESTION_LIMIT)
         query = f"""SELECT m.id, m.body FROM messages m
             JOIN deliveries d ON d.message=m.id
             WHERE m.room=? AND d.role=? AND m.reply_to IS NULL AND m.id IN ({marks})"""
@@ -1023,6 +1030,9 @@ def _read_questions(db, args, roles):
     require(len(bodies) == len(selected), unavailable)
     data = dict(messages=[dict(id=i, text=bodies[i]) for i in selected])
     require(valid_sent_questions(data, selected), "Invalid original message")
+    if answered_ids is not None:
+        data["answered_ids"] = answered_ids
+        return data
     return data["messages"][0] if ids is None else data
 
 

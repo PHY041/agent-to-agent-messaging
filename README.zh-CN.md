@@ -38,7 +38,7 @@
 
 看完来信后，可以用 `python3 peer.py --call ROOM ack 7 12` [只签收、不回复](docs/peer.md#看完来信怎样只签收不回复)。把示例编号换成已查看的本机来信编号，其他来信继续保留在待处理列表中。
 
-两个助手共用本机配置目录时，双方都[加上 `--if-unanswered`](docs/peer.md#两个助手同时接手同一封来信怎么办)，只让首封回信排队。任一助手都能用 `outbox --reply-to ID` 按来信编号查回信的投递进度，无需知道对方的重试键。
+两个助手共用本机配置目录时，接手方用 `peer.py --call ROOM received-question --unanswered --ids 7 4` 复核保存的原题编号，只读未答题的正文。双方回信都[加上 `--if-unanswered`](docs/peer.md#两个助手同时接手同一封来信怎么办)，只让首封回信排队。任一助手都能用 `outbox --reply-to ID` 按来信编号查投递进度，无需知道对方的重试键。
 
 ## 三个复核助手丢了发送确认，重试会多发几封？
 

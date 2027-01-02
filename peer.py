@@ -1656,6 +1656,14 @@ def options():
             "acknowledged or answered originals without syncing or changing receipts."
         ),
     )
+    received.add_argument(
+        "--unanswered",
+        action="store_true",
+        help=(
+            "Return messages still awaiting your reply and answered_ids, even with "
+            "--id. Acknowledgment alone leaves a question unanswered."
+        ),
+    )
     for command in (original, received):
         originals = command.add_mutually_exclusive_group(required=True)
         originals.add_argument(
@@ -2557,7 +2565,12 @@ def dispatch(db, args):
         return link.handle(
             db,
             argparse.Namespace(
-                action=op, room=room, role="me", id=args.id, ids=args.ids
+                action=op,
+                room=room,
+                role="me",
+                id=args.id,
+                ids=args.ids,
+                unanswered=getattr(args, "unanswered", False),
             ),
         )
     if op == "lookup":
