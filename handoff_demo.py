@@ -68,9 +68,38 @@ def explain_demo(report, language):
     return "\n".join(lines)
 
 
-def run_demo(history=0):
+def run_conversation(language):
+    """Display the two verified inbox reads from the disposable demo."""
+    report = run_demo(conversation=language)
+    question = report["selected_question"]
+    reply = report["selected_reply"]
+    if language == "zh":
+        return (
+            f"Planner（发起人）  {question['text']}\n"
+            f"Reviewer（复核人） {reply['text']}\n\n"
+            f"重启后，Planner 找回了第 {reply['reply_to']} 题的回信。\n"
+            "Reviewer 重试了一次，信箱里仍只有一封回信。\n\n"
+            "本机模拟，使用预设消息，无需 AI 账号。"
+        )
+    return (
+        f"Planner   {question['text']}\n"
+        f"Reviewer  {reply['text']}\n\n"
+        f"After restart, Planner found the reply to question #{reply['reply_to']}.\n"
+        "Reviewer retried. Only one reply was stored.\n\n"
+        "Local simulation with scripted messages. No AI account required."
+    )
+
+
+def run_demo(history=0, *, conversation=None):
     """All steps after fixture setup use separate, short-lived processes."""
     require(0 <= history <= 500, "Use 0 to 500 previous replies")
+    require(
+        conversation is None or (conversation in ("en", "zh") and not history),
+        "Use the conversation demo on its own",
+    )
+    zh = conversation == "zh"
+    draft = "这份草稿可以发布了吗？" if zh else "Can we publish the draft?"
+    answer = "请先核对总数。" if zh else "Please verify the totals."
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         mail = isolated_mailbox(root)
@@ -87,12 +116,26 @@ def run_demo(history=0):
             "editor",
             "--key",
             "draft",
-            body="Can we publish the draft?",
+            body=draft,
         )["id"]
+        if conversation:
+            received = mail("inbox", "demo", "--as", "reviewer", "--only", str(mid))
+            [original] = received["messages"]
+            require(
+                original
+                == dict(
+                    id=mid,
+                    source="planner",
+                    to=["reviewer", "editor"],
+                    reply_to=None,
+                    text=draft,
+                ),
+                "Wrong review request",
+            )
         mail("ack", "demo", str(mid), "--as", "editor")
         args = ("reply", "demo", str(mid), "--as", "reviewer", "--key", "review")
-        response = mail(*args, body="Please verify the totals.")
-        retry = mail(*args, body="Please verify the totals.")
+        response = mail(*args, body=answer)
+        retry = mail(*args, body=answer)
         question = mail(
             "send",
             "demo",
@@ -102,7 +145,7 @@ def run_demo(history=0):
             "planner",
             "--key",
             "source",
-            body="Which source should I check?",
+            body="我该核对哪个来源？" if zh else "Which source should I check?",
         )
 
         # Resume with just the address. No cursor or previous IDs are available.
@@ -126,10 +169,12 @@ def run_demo(history=0):
             and note["source"] == "reviewer"
             and note["to"] == ["planner"]
             and note["reply_to"] == mid
-            and note["text"] == "Please verify the totals.",
+            and note["text"] == answer,
             "Wrong reply",
         )
         result = dict(resume=view, selected_reply=note, retry="deduplicated")
+        if conversation:
+            result["selected_question"] = original
         if history:
             full = mail("inbox", "demo", "--as", "planner")
             require(

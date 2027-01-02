@@ -9,16 +9,34 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import mail_check
 from handoff_demo import explain_demo, run_demo
 from link import main
 
 
+CONVERSATIONS = (
+    ("README.md", "en", "Can we publish the draft?", "Please verify the totals."),
+    ("README.zh-CN.md", "zh", "这份草稿可以发布了吗？", "请先核对总数。"),
+)
+
+
 class SourceTests(unittest.TestCase):
     """Check a downloaded source tree without relying on Git or installed SDKs."""
 
     root = Path(__file__).resolve().parents[1]
+
+    def test_readmes_open_with_the_conversation_and_one_command(self):
+        for page, language, question, answer in CONVERSATIONS:
+            with self.subTest(page=page):
+                lines = (self.root / page).read_text(encoding="utf-8").splitlines()[:20]
+                preview = "\n".join(lines)
+                self.assertIn(question, preview)
+                self.assertIn(answer, preview)
+                self.assertLess(preview.index(question), preview.index(answer))
+                suffix = " zh" if language == "zh" else ""
+                self.assertIn("python3 link.py demo --chat" + suffix, lines)
 
     def test_guides_include_the_files_they_link_to(self):
         for page in (
@@ -115,16 +133,21 @@ class SourceTests(unittest.TestCase):
 
 
 class DemoTest(unittest.TestCase):
-    def test_standalone_without_site_packages(self):
+    def standalone(self, *options):
         with TemporaryDirectory() as folder:
             root = Path(folder).resolve()
+            marker = root / "demo.db"
+            marker.write_bytes(b"untouched")
             result = subprocess.run(
                 [
                     sys.executable,
+                    "-X",
+                    "utf8",
                     "-B",
                     "-S",
                     str(Path(__file__).resolve().parents[1] / "link.py"),
                     "demo",
+                    *options,
                 ],
                 cwd=root,
                 env=mail_check.isolated_env(root),
@@ -133,7 +156,13 @@ class DemoTest(unittest.TestCase):
                 timeout=25,
                 check=True,
             )
-        report = json.loads(result.stdout)
+            self.assertEqual(result.stderr, b"")
+            self.assertEqual(list(root.iterdir()), [marker])
+            self.assertEqual(marker.read_bytes(), b"untouched")
+            return result.stdout.decode("utf-8")
+
+    def test_standalone_without_site_packages(self):
+        report = json.loads(self.standalone())
         self.assertEqual(report["retry"], "deduplicated")
         self.assertEqual(
             report["resume"]["totals"], dict(incoming=1, waiting_on=1, replies=1)
@@ -141,6 +170,78 @@ class DemoTest(unittest.TestCase):
         self.assertNotIn("text", json.dumps(report["resume"]))
         self.assertEqual(report["selected_reply"]["reply_to"], 1)
         self.assertNotIn("json_bytes", report)
+
+    def test_conversation_shows_one_exchange_before_recovery_and_retry(self):
+        default = self.standalone("--chat")
+        for _, language, question, answer in CONVERSATIONS:
+            with self.subTest(language=language):
+                text = self.standalone("--chat", language)
+                prompt, response, *details = [s for s in text.splitlines() if s.strip()]
+                self.assertIn("Planner", prompt)
+                self.assertIn(question, prompt)
+                self.assertIn("Reviewer", response)
+                self.assertIn(answer, response)
+                self.assertEqual(text.count(answer), 1)
+                if language == "en":
+                    self.assertEqual(text, default)
+                    checks = (
+                        "restart",
+                        "retried",
+                        "only one reply",
+                        "local simulation",
+                        "no ai account",
+                    )
+                else:
+                    checks = (
+                        "重启",
+                        "重试",
+                        "只有一封回信",
+                        "本机模拟",
+                        "无需 ai 账号",
+                    )
+                explanation = "\n".join(details).lower()
+                for phrase in checks:
+                    self.assertIn(phrase, explanation)
+
+    def test_conversation_does_not_print_an_unverified_exchange(self):
+        def changed_inbox(root):
+            mail = mail_check.isolated_mailbox(root)
+
+            def call(*args, **kwargs):
+                result = mail(*args, **kwargs)
+                if args[0] == "inbox" and args[3] == "reviewer":
+                    result["messages"][0]["text"] = "Different question"
+                return result
+
+            return call
+
+        with (
+            patch("handoff_demo.isolated_mailbox", changed_inbox),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaisesRegex(ValueError, "Wrong review request"),
+        ):
+            main(["demo", "--chat"])
+        self.assertEqual(output.getvalue(), "")
+
+    def test_conversation_rejects_other_modes_and_caller_mail(self):
+        for args in (
+            ["--db", "private.db", "demo", "--chat"],
+            ["demo", "--chat", "invalid"],
+            ["demo", "--chat", "--explain"],
+            ["demo", "--chat", "--history", "0"],
+            ["demo", "--chat", "--file"],
+            ["demo", "--chat", "--file-peer"],
+            ["demo", "--chat", "--shared-folder"],
+        ):
+            with self.subTest(args=args):
+                with (
+                    redirect_stderr(io.StringIO()),
+                    redirect_stdout(io.StringIO()) as output,
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    main(args)
+                self.assertEqual(error.exception.code, 2)
+                self.assertEqual(output.getvalue(), "")
 
     def test_explain_shows_roles_ids_and_retry_without_the_reply_body(self):
         with redirect_stdout(io.StringIO()) as output:

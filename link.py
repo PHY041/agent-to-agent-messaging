@@ -207,6 +207,14 @@ def cli():
     )
     example = demo.add_mutually_exclusive_group()
     example.add_argument(
+        "--chat",
+        nargs="?",
+        choices=("en", "zh"),
+        const="en",
+        help="Show a scripted local question and answer, then verify restart and retry. "
+        "No AI account needed. Use alone, without --explain.",
+    )
+    example.add_argument(
         "--history",
         type=int,
         help="Add 0-500 previously acknowledged replies",
@@ -1786,7 +1794,13 @@ def main(argv=None):
                 print(explain_file_demo(result, args.explain))
                 return
         elif args.action == "demo":
-            from handoff_demo import explain_demo, run_demo
+            from handoff_demo import explain_demo, run_conversation, run_demo
+
+            if args.chat:
+                if args.explain:
+                    parser.error("choose --chat or --explain")
+                print(run_conversation(args.chat))
+                return
 
             result = run_demo(args.history or 0)
             if args.explain:
