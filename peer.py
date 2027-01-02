@@ -1503,6 +1503,15 @@ def options():
             "each original guest seat, including closed seats. No phone numbers."
         ),
     )
+    calls.add_argument(
+        "--connection",
+        choices=("open", "closed"),
+        action=SingleOption,
+        help=(
+            "With --unanswered, filter by the sender's saved connection before "
+            "counting and choosing the oldest ID. Open does not imply online."
+        ),
+    )
     view = calls.add_mutually_exclusive_group()
     view.add_argument(
         "--key",
@@ -1912,6 +1921,8 @@ def options():
             parser.error("use dial with a valid --key KEY and omit --call")
     if args.command == "calls" and args.seats and args.key is None:
         parser.error("calls --seats requires --key KEY")
+    if args.command == "calls" and args.connection is not None and not args.unanswered:
+        parser.error("calls --connection requires --unanswered")
     if args.command == "calls" and args.key is not None:
         if args.call is not None or not RETRY_KEY.fullmatch(args.key):
             parser.error("use calls with a valid dial --key KEY and omit --call")
@@ -2431,8 +2442,9 @@ def open_question_calls(db):
     return list(calls.values())
 
 
-def unanswered_calls(db):
+def unanswered_calls(db, connection=None):
     """Find incoming originals still unanswered locally, even after acknowledgment."""
+    check(connection in (None, "open", "closed"))
     # Check receipts in both directions. Only the first local reply matters,
     # so several answers to one original cannot multiply the counts.
     rows = db.execute(
@@ -2448,21 +2460,32 @@ def unanswered_calls(db):
                       WHEN d.status='answered' AND a.first_id>m.id THEN 1
                       WHEN d.status IN ('pending','acknowledged')
                            AND a.first_id IS NULL THEN 1
-                      ELSE 0 END)
+                      ELSE 0 END),
+                  CASE WHEN ? IS NOT NULL THEN (
+                      SELECT group_concat(CASE WHEN instr(role, ',')=0 THEN role ELSE '' END)
+                      FROM phone.legs WHERE room=m.room
+                  ) END
            FROM deliveries d JOIN messages m ON m.id=d.message
            LEFT JOIN rooms r ON r.name=m.room
            LEFT JOIN phone.legs l ON l.room=m.room AND l.role=m.source
            LEFT JOIN answers a ON a.room=m.room AND a.reply_to=m.id
            WHERE d.role='me' AND m.source!='me' AND m.reply_to IS NULL
-           GROUP BY m.room, m.source ORDER BY oldest"""
+           GROUP BY m.room, m.source ORDER BY oldest""",
+        (connection,),
     )
     calls = {}
-    for room, raw, author, closed, oldest, pending, acknowledged, valid in rows:
+    for room, raw, author, closed, oldest, pending, acknowledged, valid, saved in rows:
         roles = json.loads(raw)
         check(isinstance(roles, list) and "me" in roles and author and author in roles)
         check(valid)
         if oldest is None:
             continue
+        if connection is not None:
+            # As in a filtered inbox, even silent guests need a saved leg.
+            # Role names cannot contain commas. A missing leg is not a hangup.
+            check(saved and sorted(roles) == sorted(["me", *saved.split(",")]))
+            if bool(closed) != (connection == "closed"):
+                continue
         if room not in calls:
             calls[room] = dict(
                 call=room,
@@ -2543,7 +2566,7 @@ def dispatch(db, args):
         if getattr(args, "uploads", False):
             return upload_calls(db)
         if getattr(args, "unanswered", False):
-            return unanswered_calls(db)
+            return unanswered_calls(db, getattr(args, "connection", None))
         if getattr(args, "pending", False):
             return pending_calls(db)
         rows = db.execute("SELECT room,state FROM phone.legs ORDER BY room,role")
