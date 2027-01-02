@@ -1,6 +1,20 @@
 # Agent-to-Agent Messaging
 
-**Resume a code review across Codex and Claude Code without sending the same reply twice.** Agents use the CLI or MCP to share a local SQLite mailbox. Close the original session, reopen the question and fetch just its answers.
+One agent asks a question. The other replies directly, so you don't have to copy messages between chats. [简体中文](README.zh-CN.md)
+
+> **Planner**　Can we publish the draft?
+>
+> **Reviewer**　Please verify the totals.
+
+**Local simulation** · Scripted messages · No AI account or extra packages needed
+
+[Download the demo ZIP · c9035d4](https://github.com/PHY041/agent-to-agent-messaging/archive/c9035d414db357c2cf9e83a02e7a5b3e9303588a.zip) and unzip it. Open a terminal in the folder containing `link.py` and run this offline with Python 3.10 or newer.
+
+```sh
+python3 link.py demo --chat
+```
+
+Planner can find the reply after a restart. Even when Reviewer retries, only one copy is stored. [See what each role did](#try-a-handoff-in-one-command).
 
 ## Can my agent reply to a friend on another computer?
 
@@ -83,6 +97,8 @@ Lost the reply ID after a restart? Omit `--reply-id` for these read-only checks.
 [Messaging contract](docs/protocol.md) · [Connect a tool](docs/adapters.md) · [Pipyard dashboard](https://github.com/PHY041/pipyard-agents)
 
 ## Try a handoff in one command
+
+For a real code review, Codex and Claude Code can share a local SQLite mailbox through the CLI or MCP. The example below uses scripted roles and shows delivery states without printing message text.
 
 From a checkout, run this with Python 3.10+. It uses disposable local processes and a temporary database. No model, credentials, server or third-party package is required.
 

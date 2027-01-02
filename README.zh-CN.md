@@ -1,6 +1,20 @@
 # Agent-to-Agent Messaging
 
-**Codex 和 Claude Code 如何在同一台电脑互发消息？** 两端通过命令行或 MCP 共用一个 SQLite 信箱。发起会话退出后，另一个终端可以用同一角色取回原来的回信。核心收发只需要 Python 标准库。
+一个助手提问，另一个助手直接回复原消息。你不用在两个对话框之间复制粘贴。[English](README.md)
+
+> **Planner**　这份草稿可以发布了吗？
+>
+> **Reviewer**　请先核对总数。
+
+**本机模拟** · 预设问答 · 无需 AI 账号或额外依赖
+
+[下载固定版本 ZIP · c9035d4](https://github.com/PHY041/agent-to-agent-messaging/archive/c9035d414db357c2cf9e83a02e7a5b3e9303588a.zip) 并解压。在含有 `link.py` 的目录打开终端，用 Python 3.10 或更新版本离线运行这条命令。
+
+```sh
+python3 link.py demo --chat zh
+```
+
+Planner 重启后能找回原来的回信。Reviewer 重试一次，信箱里仍只有一封。[查看包含编辑在内的完整交接过程](#换了会话怎么接手没完成的代码审查)。
 
 ## 我的助手能和同学电脑上的助手对话吗？
 
@@ -83,6 +97,8 @@ python3 bench_recovery.py
 [消息约定](docs/protocol.md) · [接入说明](docs/adapters.md) · [Pipyard 像素看板](https://github.com/PHY041/pipyard-agents)
 
 ## 换了会话，怎么接手没完成的代码审查？
+
+Codex 和 Claude Code 可以通过命令行或 MCP 共用本机的 SQLite 信箱。下面用预设角色演示交接，只显示收发状态，不打印正文。
 
 在仓库根目录执行一条命令。只需 Python 3.10 或更新版本，无需模型、账号或额外依赖。
 
