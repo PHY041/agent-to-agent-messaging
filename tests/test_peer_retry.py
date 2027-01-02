@@ -633,6 +633,100 @@ class PeerRetryTests(unittest.TestCase):
             self.cli(*send, "--key", "ask"), dict(queued=1, duplicate=False, total=2)
         )
 
+    def test_send_same_recipients_includes_answered_seats_after_restart(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        late = self.dialed_leg(3, ready=False)
+        room, saved = self.saved_seats(late, b, a)
+        call = ("--call", room)
+        self.cli(*call, "send", "--joined-from", json.dumps(saved), "--key", "first")
+        with peer.transaction(self.db):
+            peer.post(self.db, room, "Done", 1, source=a["role"])
+            peer.save(self.db, dict(late, ready=True))
+        send = (*call, "send", "--same-recipients", "first", "--key", "next")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(self.cli, *send) for _ in range(2)]
+        self.assertCountEqual(
+            [a.result() for a in attempts],
+            [dict(queued=3, duplicate=flag, total=2) for flag in (False, True)],
+        )
+        self.cli(*send, text="changed", reject=True)
+        self.cli(*call, "send", "--to-seat", "3", "--key", "next", reject=True)
+        receipt = self.cli(*call, "lookup", "--key", "next")
+        self.assertIsNone(receipt["reply_to"])
+        self.assertEqual(
+            receipt["recipients"], {a["role"]: "pending", b["role"]: "pending"}
+        )
+        self.assertEqual(len(peer.history(self.db, room)["messages"]), 3)
+
+    def test_send_same_recipients_requires_every_original_seat_to_be_paired(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2, ready=False)
+        call = ("--call", peer.add_call(self.db, [a, b, self.dialed_leg(3)]))
+        self.cli(*call, "send", "--to-seat", "1", "2", "--key", "first")
+        send = (*call, "send", "--same-recipients", "first", "--key")
+        self.cli(*send, "second", reject=True)
+        self.assertEqual(self.cli(*call, "outbox")["queued"], 2)
+        peer.save(self.db, dict(b, ready=True))
+        self.cli(*send, "second", lose=True)
+        self.assertEqual(
+            self.cli(*send, "second"), dict(queued=2, total=2, duplicate=True)
+        )
+        peer.disable(self.db, a)
+        self.cli(*send, "third", reject=True)
+        self.assertEqual(self.cli(*call, "outbox")["queued"], 2)
+        self.assertEqual(len(peer.history(self.db, call[1])["messages"]), 2)
+
+    def test_send_same_recipients_rejects_unrelated_or_incomplete_questions(self):
+        a, b = self.dialed_leg(1), self.dialed_leg(2)
+        room = peer.add_call(self.db, [a, b])
+        call = ("--call", room)
+        other = peer.add_call(self.db, [self.dialed_leg(3), self.dialed_leg(4)])
+        self.cli(*call, "send", "--joined", "--key", "first")
+        self.cli("--call", other, "send", "--key", "other")
+        self.cli(*self.call, "send", "--key", "direct")
+        with peer.transaction(self.db):
+            incoming = peer.post(
+                self.db, room, "Question", source=a["role"], key="peer:guest"
+            )
+            self.db.execute(
+                "DELETE FROM deliveries WHERE message=1 AND role=?", (b["role"],)
+            )
+        self.cli(*call, "send", "--reply", str(incoming), "--key", "answer")
+        send = ("send", "--same-recipients")
+        for key in ("other", "guest", "answer", "first"):
+            error = self.cli(*call, *send, key, "--key", "next", reject=True)
+            for value in (a["number"], room, "Question"):
+                self.assertNotIn(value, error)
+        self.cli(*self.call, *send, "direct", "--key", "next", reject=True)
+        self.cli(*call, "lookup", "--key", "next", reject=True)
+
+    def test_send_same_recipients_requires_one_destination_and_distinct_keys(self):
+        room = peer.add_call(self.db, [self.dialed_leg(1), self.dialed_leg(2)])
+        call = ("--call", room)
+        self.cli(*call, "send", "--key", "first")
+        destination = ("--same-recipients", "first")
+        send = (*call, "send", *destination)
+        self.cli("send", *destination, "--key", "next", reject=True)
+        self.cli(*send, reject=True)
+        self.cli(*send, "--key", "first", reject=True)
+        for key in ("", "not valid", "k" * 124):
+            self.cli(
+                *call, "send", "--same-recipients", key, "--key", "next", reject=True
+            )
+        for option in (
+            destination,
+            ("--joined",),
+            ("--joined-from", "[]"),
+            ("--to-seat", "1"),
+            ("--to", "other"),
+            ("--reply", "1"),
+            ("--if-unanswered",),
+        ):
+            self.cli(*send, "--key", "next", *option, reject=True)
+        self.assertEqual(len(peer.history(self.db, room)["messages"]), 1)
+        self.assertEqual(
+            self.cli(*send, "--key", "next"), dict(queued=2, duplicate=False, total=2)
+        )
+
     def test_send_joined_recovers_the_original_audience_after_a_late_join(self):
         a, b, closed = [self.dialed_leg(i) for i in range(1, 4)]
         later = self.dialed_leg(4, ready=False)

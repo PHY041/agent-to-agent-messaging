@@ -1398,7 +1398,12 @@ def retry_token(args):
     if key is None:
         check(args.command != "lookup")
         return None
-    check(args.call and RETRY_KEY.fullmatch(key))
+    check(args.call)
+    return message_token(key)
+
+
+def message_token(key):
+    check(RETRY_KEY.fullmatch(key))
     # Leave room for the namespace in link.py's 128-character key limit.
     # In particular, never consume the automatic responder's auto-* budget.
     return "peer:" + key
@@ -1545,6 +1550,15 @@ def options():
             "With --call ROOM and --key KEY, pass the saved JSON from calls "
             "--key DIAL_KEY --seats. Ask only guests paired in that snapshot. "
             "All selected seats must still be paired. Guest replies are shared."
+        ),
+    )
+    destination.add_argument(
+        "--same-recipients",
+        action=SingleOption,
+        metavar="QUESTION_KEY",
+        help=(
+            "With --call ROOM and a new --key KEY, ask the same guests as an "
+            "earlier host question. All must still be paired. Guest replies are shared."
         ),
     )
     destination.add_argument(
@@ -1813,6 +1827,7 @@ def options():
         or getattr(args, "to_seat", None) is not None
         or getattr(args, "joined", False)
         or getattr(args, "joined_from", None) is not None
+        or getattr(args, "same_recipients", None) is not None
     )
     if args.call == "" or (needs_call and not args.call):
         parser.error("specify --call ROOM before the command, using the ID from calls")
@@ -1854,6 +1869,15 @@ def options():
         if args.counts and args.id is None and args.ids is None and args.key is None:
             parser.error(
                 "outbox --counts requires --id, --ids, --key, --uploads or --open-questions"
+            )
+    if args.command == "send" and args.same_recipients is not None:
+        if (
+            not RETRY_KEY.fullmatch(args.same_recipients)
+            or not RETRY_KEY.fullmatch(args.key or "")
+            or args.same_recipients == args.key
+        ):
+            parser.error(
+                "--same-recipients requires a question key and a different --key KEY"
             )
     if args.command == "send" and not RETRY_KEY.fullmatch(args.key or ""):
         if args.joined_from is not None:
@@ -2025,8 +2049,8 @@ def snapshot_targets(db, room, raw):
     return targets
 
 
-def joined_targets(db, room, key):
-    """Select once under the send lock. A retry cannot add a late guest."""
+def joined_targets(db, room, key, *, reuse=False):
+    """Only a first --joined send may select the current group."""
     joined = [
         guest["role"]
         for guest in guest_list(db, room)["guests"]
@@ -2034,16 +2058,21 @@ def joined_targets(db, room, key):
     ]
     check(joined)
     previous = db.execute(
-        """SELECT m.id, j.total FROM messages m
+        """SELECT m.id, m.reply_to, j.total FROM messages m
            LEFT JOIN phone.joined_sends j ON j.room=m.room AND j.mid=m.id
            WHERE m.room=? AND m.source='me' AND m.token=?""",
         (room, key),
     ).fetchone()
     if previous is None:
+        check(not reuse)
         return joined
-    mid, total = previous
-    original = list(link.recipients(db, mid))
-    check(len(original) == total and set(original) <= set(joined))
+    mid, parent, total = previous
+    check(parent is None)
+    original = list(_outbox_recipients(db, room, mid=mid)[mid])
+    # Explicit seat selections and broadcasts have no --joined count.
+    if not reuse or total is not None:
+        check(len(original) == total)
+    check(set(original) <= set(joined))
     return original
 
 
@@ -2387,19 +2416,27 @@ def dispatch(db, args):
         joined = getattr(args, "joined", False)
         snapshot = getattr(args, "joined_from", None)
         selected = getattr(args, "to_seat", None)
-        if joined or selected is not None or snapshot is not None:
+        previous = getattr(args, "same_recipients", None)
+        selectors = sum(
+            (joined, selected is not None, snapshot is not None, previous is not None)
+        )
+        if selectors:
             check(
                 key is not None
                 and targets is None
                 and args.reply is None
                 and not guarded
-                and sum((joined, selected is not None, snapshot is not None)) == 1
+                and selectors == 1
             )
+        if previous is not None:
+            check(previous != args.key)
         check(args.reply is None or args.reply > 0)
         text = link.read_note()
         with transaction(db):
             if joined:
                 targets = joined_targets(db, room, key)
+            elif previous is not None:
+                targets = joined_targets(db, room, message_token(previous), reuse=True)
             elif snapshot is not None:
                 targets = snapshot_targets(db, room, snapshot)
             elif selected is not None:
@@ -2417,7 +2454,7 @@ def dispatch(db, args):
             receipt = dict(queued=result["id"])
             if key is not None:
                 receipt["duplicate"] = result["duplicate"]
-            if joined or snapshot is not None:
+            if joined or snapshot is not None or previous is not None:
                 receipt["total"] = len(targets)
             if joined and not result["duplicate"]:
                 db.execute(
@@ -2595,6 +2632,12 @@ def main():
                 "No receipt verified. Check the profile, call and original retry key."
             )
         if args.command == "send":
+            if args.same_recipients is not None:
+                sys.exit(
+                    "Send not confirmed. Check outbox --key QUESTION_KEY --seats "
+                    "for a host question in this call. All recipients must still be paired. "
+                    "Check outbox --key KEY --seats before retrying with both keys and the same text."
+                )
             if args.joined_from is not None:
                 sys.exit(
                     "Send not confirmed. Use the original calls --key DIAL_KEY --seats "

@@ -630,6 +630,19 @@ Plain `run` can start the next cycle immediately to forward it. For manual sync,
 
 **Can we start before everyone picks up?** Yes. If two guests have joined and a third is still ringing, the host can forward the first two guests’ replies in an early cycle. That cycle counts the third guest in `waiting` without checking their status or sending them text. The host checks new acceptances at the next regular poll. If `--cycles` runs out first, sync again. After accepting, the late guest can receive earlier turns.
 
+### How do I ask the same guests again?
+
+The host sent `draft-1` to two reviewers. A third guest has since joined, and the host has restarted without the saved seat list. Use the same local profile and conference ID. Supply the earlier **message key** and a fresh key for the new question.
+
+```sh
+printf '%s\n' 'Is the revised date correct?' | .venv/bin/python peer.py --call ROOM send --same-recipients draft-1 --key draft-2
+.venv/bin/python peer.py --call ROOM outbox --key draft-2 --seats
+```
+
+- This queues a separate question for every original recipient, including reviewers who already answered. No later guests are added. **Guest answers and quotes are still shared with the group.**
+- The original must be a host question in this call. A reply key won't work. If any recipient is still ringing or has left, nothing new is queued. Pairing reflects the host's last local state. Use `sync` or the background worker for delivery.
+- If the result was lost, check the second command first. Retry with the same two keys and text. While everyone remains paired, an identical retry returns the same ID and `duplicate: true`.
+
 ### How do I keep the guest list I reviewed?
 
 Two reviewers have joined when you check the call. A third joins while you draft the question. To ask just the first two, keep the host's original seat list. Use the dial key from the first call and review the result before sending.
@@ -954,6 +967,19 @@ printf '%s\n' '我看过第三稿了。' | .venv/bin/python peer.py --call ROOM 
 `rate_limited` 已计入拨号结果的 `awaiting_retry` 或多人同步结果的 `failed`，请勿重复相加。其他已接听的来宾可以继续对话。普通超时和其他 HTTP 错误不会增加这个数字。值为零时省略该字段。
 
 后台每轮以最后一次同步为准。只剩一条活动连接时，遇到 429 的 `sync` 仍会报错退出，后台程序会在标准错误中提示。待接来电数和消息队列也有[上限](#relay-limits-and-privacy)，仅凭 429 无法确定具体原因或恢复时间。
+
+### 如何向上一题的收件人追问？
+
+主持人把 `draft-1` 发给两位审稿人，第三位后来才加入。即使重启后丢了座位列表，只要仍用原来的本机配置和通话编号，就能用上一题的**消息键**选人，再给新问题取一个新键。
+
+```sh
+printf '%s\n' '修改后的日期对吗？' | .venv/bin/python peer.py --call ROOM send --same-recipients draft-1 --key draft-2
+.venv/bin/python peer.py --call ROOM outbox --key draft-2 --seats
+```
+
+- 新问题单独编号，发给上一题的全部收件人，包括已经答过的人。后来加入的人不会被追加。**来宾的答复和其中引用的内容仍会转给全组旁听。**
+- 原消息必须是主持人在这场通话中发起的问题，不能用回复的键。任何一位原收件人尚未接听或已经退出，整批都不会入队。配对状态以主持人本机上次同步为准，投递仍需运行 `sync` 或后台程序。
+- 如果丢了发送结果，先用第二条命令检查。重试时保留两个消息键和正文。原收件人仍全部配对时，重复请求返回原编号和 `duplicate: true`。
 
 ### 怎么只发给刚才确认的来宾？
 

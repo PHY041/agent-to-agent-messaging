@@ -1972,6 +1972,50 @@ class CallTests(unittest.TestCase):
                 expected,
             )
 
+    def test_send_same_recipients_reopens_original_group_after_late_join(self):
+        host, guest, pair = self.one_joined_one_ringing()
+        self.assertEqual(peer.sync(self.a, host)["connected"], 1)
+
+        def send(text, *options):
+            argv = ["peer.py", "--home", str(self.root / "a"), "--call", host]
+            with (
+                patch("sys.argv", [*argv, "send", *options]),
+                patch.object(link, "read_note", return_value=text),
+                patch.object(peer, "request", side_effect=AssertionError),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                peer.main()
+            return json.loads(output.getvalue())
+
+        first = send("Draft?", "--joined", "--key", "first")
+        self.assertEqual(first, dict(queued=1, duplicate=False, total=1))
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 1)
+        peer.sync(self.b, guest)
+        later = peer.answer(self.c, ORIGIN, pair, conference=True)
+        self.assertEqual(peer.sync(self.a, host)["connected"], 2)
+        self.a.close()
+        followup = ("Final?", "--same-recipients", "first", "--key", "second")
+        second = send(*followup)
+        self.assertEqual(second, dict(queued=2, duplicate=False, total=1))
+        self.a = self.phone("a")
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 1)
+        self.assertEqual(send(*followup), dict(second, duplicate=True))
+        self.assertEqual(peer.sync(self.a, host)["uploaded_messages"], 0)
+        peer.sync(self.b, guest)
+        originals = messages(self.b, guest)
+        self.assertEqual(
+            [m[1:] for m in originals], [("Draft?", None), ("Final?", None)]
+        )
+        post(self.b, guest, "Approved", originals[1][0])
+        peer.sync(self.b, guest)
+        peer.sync(self.a, host)
+        self.assertEqual(messages(self.a, host)[-1][1:], ("Approved", second["queued"]))
+        peer.sync(self.a, host)
+        peer.sync(self.c, later)
+        self.assertEqual(messages(self.c, later), [])
+        [view] = peer.history(self.c, later)["observations"]
+        self.assertEqual(view["text"], "Approved")
+
     def test_send_to_seat_starts_a_new_topic_after_the_first_guest_leaves(self):
         peer.register(self.a, ORIGIN, self.issuer)
         phones = {
